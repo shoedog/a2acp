@@ -143,6 +143,7 @@ pub struct InboundServer {
     /// supervisor covers disconnect/latch during the stream — so this is a GUARD,
     /// not a removed path.
     cancelled_peers: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
+    warm_tasks: bridge_coordinator::dispatch::WarmTaskBindings,
     pending_cold: Arc<std::sync::Mutex<HashMap<TaskId, PendingCold>>>,
     fallback_cancels:
         Arc<std::sync::Mutex<HashMap<TaskId, Arc<bridge_coordinator::dispatch::ColdAbortControl>>>>,
@@ -197,6 +198,7 @@ impl InboundServer {
             delegation,
             local_source_label: local_source_label.into(),
             cancelled_peers: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
+            warm_tasks: Default::default(),
             pending_cold: Default::default(),
             fallback_cancels: Default::default(),
             allowed_cwd_root: None,
@@ -1552,7 +1554,7 @@ where
             // Checkout has already transitioned this exact generation/operation
             // to Running. Arm its sole completion owner before identity minting
             // or any other fallible setup so every early return settles it.
-            let warm_guard = completion.unwrap_or_else(|| {
+            let mut warm_guard = completion.unwrap_or_else(|| {
                 WarmCompletionGuard::finish_owner(
                     sm,
                     ctx.clone(),
@@ -1589,6 +1591,7 @@ where
                     used = w.used, size = w.size, fraction = w.fraction, threshold = w.threshold,
                     "usage_threshold_warn");
             }
+            srv.warm_tasks.bind(routed.task.clone(), &mut warm_guard);
             Some(Ok(LocalDispatch {
                 usage: None,
                 backend: turn.backend,
@@ -6654,6 +6657,9 @@ async fn cancel_task(
 }
 
 async fn cancel_admitted_task(srv: Arc<InboundServer>, id: Value, task: TaskId) -> Response {
+    // Snapshot before store awaits. A late cancel cannot follow a reused task id
+    // to a different operation.
+    let warm = srv.warm_tasks.target(&task);
     let control = srv
         .bindings()
         .lock()
@@ -6755,6 +6761,16 @@ async fn cancel_admitted_task(srv: Arc<InboundServer>, id: Value, task: TaskId) 
     // Cx1: a fan-out task has BOTH a Kiro session AND a peer, so the peer-only
     // branch (used for plain delegate) would LOSE the Kiro cancel — branch on
     // is_fanout to cancel both, each guarded by its per-source key.
+    if let Some(target) = warm {
+        if let Err(error) = target.cancel(srv.session_manager()).await {
+            return bridge_err_to_jsonrpc(id, &error);
+        }
+        return jsonrpc_ok(
+            id,
+            json!({ "task": { "id": task.as_str(), "state": "TASK_STATE_CANCELED" } }),
+        );
+    }
+
     if srv.store.is_fanout(&task).await.unwrap_or(false) {
         // Fan-out: cancel the Kiro session immediately by its known id (never
         // awaiting the peer), AND the peer (latched if not yet known). The
@@ -15795,6 +15811,89 @@ mod tests {
         }
         assert_eq!(backend.releases.load(Ordering::SeqCst), 1);
         assert!(sm.status(&context).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn issue275_warm_cancel_reaches_only_nondefault_owner() {
+        let a = FakeBackend::new();
+        let b = FakeBackend::new();
+        let registry = FakeRegistry::with_entries(
+            "a",
+            vec![
+                (bare_entry("a"), a.clone() as Arc<dyn AgentBackend>),
+                (bare_entry("b"), b.clone() as Arc<dyn AgentBackend>),
+            ],
+        );
+        let coord = test_coordinator(
+            registry,
+            Arc::new(FakeStore::default()),
+            Arc::new(AutoApprove),
+        );
+        let srv = Arc::new(InboundServer::from_coordinator(
+            coord,
+            Arc::new(RegistryRoute {
+                default: AgentId::parse("a").unwrap(),
+            }),
+            Arc::new(AlwaysGrant),
+            "http://localhost:8080",
+            Arc::new(NoDelegation),
+            "a",
+        ));
+        let context = ContextId::parse("ctx-warm-cancel").unwrap();
+        let routed = RoutedCall {
+            task: TaskId::parse("task-warm-cancel").unwrap(),
+            session: SessionId::parse("session-warm-cancel").unwrap(),
+            parts: vec![Part { text: "go".into() }],
+            target: RouteTarget::Local(AgentId::parse("b").unwrap()),
+            default_route_deferred: false,
+            auth: AuthContext::new(CallerId::parse("anon").unwrap()),
+            overrides: None,
+            traceparent: None,
+            prompt_id: None,
+            context_id: Some(context.clone()),
+            fork_from: None,
+            agent_explicit: false,
+            session_cwd: None,
+            liveness: Default::default(),
+        };
+
+        let dispatch = warm_local_dispatch(
+            &srv,
+            &AgentId::parse("b").unwrap(),
+            &routed,
+            direct_diagnostic_observer(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let resp = router(srv.clone())
+            .oneshot(post_request(
+                methods::CANCEL_TASK,
+                json!({"taskId":routed.task.as_str()}),
+                "1.0",
+            ))
+            .await
+            .unwrap();
+        assert!(body_string(resp).await.contains("TASK_STATE_CANCELED"));
+        assert!(b.cancelled.load(Ordering::SeqCst));
+        assert!(!a.cancelled.load(Ordering::SeqCst));
+        let stale = srv.warm_tasks.target(&routed.task).unwrap();
+        b.cancelled.store(false, Ordering::SeqCst);
+        let next = warm_local_dispatch(
+            &srv,
+            &AgentId::parse("b").unwrap(),
+            &routed,
+            direct_diagnostic_observer(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(dispatch);
+        assert!(srv.warm_tasks.target(&routed.task).is_some());
+        let _ = stale.cancel(srv.session_manager()).await;
+        assert!(!b.cancelled.load(Ordering::SeqCst));
+        drop(next);
+        assert!(srv.warm_tasks.target(&routed.task).is_none());
     }
 
     #[tokio::test]

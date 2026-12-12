@@ -254,10 +254,49 @@ impl DetachedWarmCleanup {
     }
 }
 
+/// Task routing for live warm turns. The session manager owns the backend and
+/// registry lease and validates both generation and operation before cancellation.
+#[derive(Clone, Default)]
+pub struct WarmTaskBindings(Arc<std::sync::Mutex<HashMap<TaskId, WarmCancelTarget>>>);
+
+#[derive(Clone)]
+pub struct WarmCancelTarget {
+    ctx: ContextId,
+    generation: SessionGeneration,
+    op: OperationId,
+}
+
+impl WarmCancelTarget {
+    pub async fn cancel(&self, manager: &SessionManager) -> Result<(), BridgeError> {
+        manager
+            .cancel_turn_current(&self.ctx, self.generation, &self.op)
+            .await
+    }
+}
+
+impl WarmTaskBindings {
+    pub fn target(&self, task: &TaskId) -> Option<WarmCancelTarget> {
+        self.0.lock().unwrap().get(task).cloned()
+    }
+
+    pub fn bind(&self, task: TaskId, guard: &mut WarmCompletionGuard) {
+        self.0.lock().unwrap().insert(
+            task.clone(),
+            WarmCancelTarget {
+                ctx: guard.ctx.clone(),
+                generation: guard.generation,
+                op: guard.op.clone(),
+            },
+        );
+        guard.binding = Some((self.clone(), task));
+    }
+}
+
 /// One owner for the current warm turn's terminal state. `observe_exit` is
 /// synchronous so a structured failure arms expiry before any formatting,
 /// persistence, flush, lock, or other cancellation point.
 pub struct WarmCompletionGuard {
+    binding: Option<(WarmTaskBindings, TaskId)>,
     sm: Arc<SessionManager>,
     ctx: ContextId,
     generation: SessionGeneration,
@@ -283,6 +322,7 @@ impl WarmCompletionGuard {
         diagnostic: Arc<dyn DiagnosticObserver>,
     ) -> Self {
         Self {
+            binding: None,
             sm,
             ctx,
             generation,
@@ -305,6 +345,7 @@ impl WarmCompletionGuard {
         diagnostic: Arc<dyn DiagnosticObserver>,
     ) -> Self {
         Self {
+            binding: None,
             sm,
             ctx,
             generation,
@@ -536,6 +577,16 @@ async fn record_cleanup_transition(
 
 impl Drop for WarmCompletionGuard {
     fn drop(&mut self) {
+        if let Some((bindings, task)) = self.binding.take() {
+            let mut map = bindings.0.lock().unwrap();
+            if map.get(&task).is_some_and(|target| {
+                target.op == self.op
+                    && target.ctx == self.ctx
+                    && target.generation == self.generation
+            }) {
+                map.remove(&task);
+            }
+        }
         if !self.armed {
             return;
         }

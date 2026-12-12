@@ -1046,3 +1046,35 @@ async fn a_burst_of_healthy_forks_longer_than_one_deadline_all_fork() {
     );
     assert_eq!(fake.fork_params.lock().unwrap().len(), 8);
 }
+
+#[tokio::test]
+async fn issue275_fresh_configuration_timeout_releases_unpublished_session() {
+    for held in ["mode", "model", "effort"] {
+        let (fake, backend) = connect_closing(AcpConfig {
+            fork_timeout: SHORT_FORK_TIMEOUT,
+            ..AcpConfig::default()
+        })
+        .await;
+        let session = key("fresh");
+        configure(&backend, &session, full_config()).await;
+        *fake.held_config.lock().unwrap() = Some(held);
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            backend.prompt(&session, vec![Part { text: "go".into() }]),
+        )
+        .await
+        .expect("bounded configuration");
+        let Err(error) = result else {
+            panic!("stalled {held} allowed prompt")
+        };
+        assert!(
+            format!("{error:?}").contains("acp.config.timeout"),
+            "{error:?}"
+        );
+        assert!(fake.prompt_sessions.lock().unwrap().is_empty());
+        backend.release_session(&session).await;
+        assert!(fake.entries("close:").contains(&"close:mint-0".to_owned()));
+        configure(&backend, &session, full_config()).await;
+        assert_eq!(turn(&backend, &session).await, "answer from mint-1");
+    }
+}

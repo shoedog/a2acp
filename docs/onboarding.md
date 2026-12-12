@@ -327,6 +327,14 @@ dropping that request drops the local leg, which cancels its ACP prompt. A strea
 Served workflows ignore all three: their node turns follow the frozen workflow policy above and keep the
 workflow's 2-hour cutoff, whatever the client asked.
 
+### Warm turn setup and cancellation
+
+After an adapter replies to `session/new`, ordinary ACP mode, model and effort configuration
+share a 60-second deadline. A stall returns `acp.config.timeout` before the prompt is sent.
+A disconnect during a fresh checkout releases its configuration claim. `CancelTask` on a
+running warm turn uses its context, generation and operation to reach the owning agent,
+including when another agent is the default.
+
 ### Forking a warm context: `a2a-bridge.fork_from`
 
 Build one warm conversation once, then branch it into many independent ones that each start with the same

@@ -884,26 +884,26 @@ impl ForkSourceRef {
     }
 }
 
-/// The owner of a fork target's `Configuring` handle while its setup is in flight. It is bound to
+/// The owner of a new or forked context's `Configuring` handle while its setup is in flight. It is bound to
 /// the exact claim (handle id and claim op), and settles through the same checked cleanup whether
 /// setup fails, or the caller's future is dropped before setup settles: that cleanup removes the
-/// target if it is still ours, releases the backend session when the fork was sent, and frees the
+/// target if it is still ours, releases any potentially created backend session, and frees the
 /// context id with its registry lease. A dropped guard that is still armed runs it on a detached
 /// task; settle paths run it inline and then disarm.
-struct ForkTargetGuard {
+struct SetupGuard {
     by_context: Arc<Mutex<SessionTable>>,
     backend: Arc<dyn AgentBackend>,
     target: ContextId,
     handle: SessionHandleId,
     claim: OperationId,
     session: SessionId,
-    /// `session/fork` may have been sent, so the backend session may exist and must be released
+    /// Setup may have reached the adapter, so the backend session may exist and must be released
     /// rather than merely forgotten.
-    forked: bool,
+    release_required: bool,
     armed: bool,
 }
 
-impl ForkTargetGuard {
+impl SetupGuard {
     async fn cleanup(
         by_context: &Mutex<SessionTable>,
         backend: &dyn AgentBackend,
@@ -911,7 +911,7 @@ impl ForkTargetGuard {
         handle: &SessionHandleId,
         claim: &OperationId,
         session: &SessionId,
-        forked: bool,
+        release_required: bool,
     ) {
         let mut tab = by_context.lock().await;
         let ours = matches!(
@@ -926,7 +926,7 @@ impl ForkTargetGuard {
         // `Expiring` holds the id against a re-claim until the backend session is gone.
         tab.get_mut(target).expect("ours").state = SessionState::Expiring;
         drop(tab);
-        if forked {
+        if release_required {
             backend.release_session(session).await;
         } else {
             backend.forget_session(session).await;
@@ -947,13 +947,13 @@ impl ForkTargetGuard {
             &self.handle,
             &self.claim,
             &self.session,
-            self.forked,
+            self.release_required,
         )
         .await;
     }
 }
 
-impl Drop for ForkTargetGuard {
+impl Drop for SetupGuard {
     fn drop(&mut self) {
         if !self.armed {
             return;
@@ -967,7 +967,7 @@ impl Drop for ForkTargetGuard {
         let handle = self.handle.clone();
         let claim = self.claim.clone();
         let session = self.session.clone();
-        let forked = self.forked;
+        let release_required = self.release_required;
         runtime.spawn(async move {
             Self::cleanup(
                 &by_context,
@@ -976,7 +976,7 @@ impl Drop for ForkTargetGuard {
                 &handle,
                 &claim,
                 &session,
-                forked,
+                release_required,
             )
             .await;
         });
@@ -1831,14 +1831,14 @@ impl SessionManager {
         // From here the target's `Configuring` handle has an owner that outlives this future: a
         // caller dropped mid-setup (a client that disconnected) still gets the target removed, its
         // backend session released and its id freed.
-        let mut guard = ForkTargetGuard {
+        let mut guard = SetupGuard {
             by_context: self.by_context.clone(),
             backend: backend.clone(),
             target: target.clone(),
             handle: handle_id.clone(),
             claim: claim.clone(),
             session: backend_session.clone(),
-            forked: false,
+            release_required: false,
             armed: true,
         };
         let setup = match backend
@@ -1860,7 +1860,7 @@ impl SessionManager {
                 })
             }
             Ok(()) => {
-                guard.forked = true;
+                guard.release_required = true;
                 match backend
                     .fork_session(&plan.source.session, &backend_session)
                     .await
@@ -1884,7 +1884,7 @@ impl SessionManager {
         );
         if !still_ours {
             drop(tab);
-            if guard.forked {
+            if guard.release_required {
                 backend.release_session(&backend_session).await;
             }
             guard.armed = false;
@@ -2301,6 +2301,18 @@ impl SessionManager {
         );
         drop(tab);
 
+        // Configuration may leave a partial session even if the caller disconnects.
+        // Keep the claim through the second await (reacquiring the table lock).
+        let mut guard = SetupGuard {
+            by_context: self.by_context.clone(),
+            backend: backend.clone(),
+            target: ctx.clone(),
+            handle: handle_id.clone(),
+            claim: claim.clone(),
+            session: backend_session.clone(),
+            release_required: true,
+            armed: true,
+        };
         let cfg = backend
             .configure_session(&backend_session, &SessionSpec { config: eff, cwd })
             .await;
@@ -2312,6 +2324,7 @@ impl SessionManager {
         // separately below) so settle is the sole owner of tearing the claim down. This is what keeps a
         // deferred release from ever racing the `configure_session` call above.
         let mut tab = self.by_context.lock().await;
+        guard.armed = false;
         let still_ours = matches!(
             tab.get(ctx),
             Some(h) if h.id == handle_id
@@ -2345,14 +2358,15 @@ impl SessionManager {
             // before the possibly-slow release so unrelated contexts are never blocked by it.
             tab.get_mut(ctx).expect("still_ours").state = SessionState::Expiring;
             drop(tab);
-            if cfg.is_ok() {
-                backend.release_session(&backend_session).await;
-            }
-            {
-                let mut tab = self.by_context.lock().await;
-                if let Some(h) = tab.remove(ctx) {
-                    drop(h.lease);
-                }
+            // The settled claim now owns cleanup. Dropping this waiter must
+            // neither interrupt a release nor start a second one.
+            guard.release_required = cfg.is_ok();
+            let cleanup = tokio::spawn(async move { guard.abandon().await });
+            if cleanup.await.is_err() {
+                return (
+                    Err(BridgeError::agent_crashed("session cleanup task failed")),
+                    Vec::new(),
+                );
             }
             return (
                 match cfg {
@@ -9629,6 +9643,71 @@ mod tests {
         assert_eq!(backend.configured(), vec!["ctx-cfg-force-clear-g0"]);
         assert_eq!(backend.releases(), vec!["ctx-cfg-force-clear-g0"]);
         assert!(manager.status(&c).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn issue275_abandoned_configuration_releases_only_its_claim() {
+        let backend = Arc::new(FakeBackend::new("ok"));
+        let registry = Arc::new(FakeRegistry::new(fake_entry("codex"), backend.clone()));
+        let manager = Arc::new(SessionManager::new(registry, Duration::from_secs(30)));
+        let c = ctx("cfg-drop");
+        let _gate = backend.block_next_configure();
+        let request = {
+            let (m, c) = (manager.clone(), c.clone());
+            tokio::spawn(async move { m.checkout_turn(&c, agent(), None, None).await.map(|_| ()) })
+        };
+        backend.wait_for_configure().await;
+        assert_eq!(manager.status(&c).await.unwrap().state, "configuring");
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while manager.status(&c).await.is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("abandoned claim must not strand context");
+        assert_eq!(backend.releases(), ["ctx-cfg-drop-g0"]);
+        manager
+            .checkout_turn(&c, agent(), None, None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn issue275_disconnect_during_deferred_release_does_not_strand_context() {
+        let backend = Arc::new(FakeBackend::new("ok"));
+        let registry = Arc::new(FakeRegistry::new(fake_entry("codex"), backend.clone()));
+        let manager = Arc::new(SessionManager::new(registry, Duration::from_secs(30)));
+        let c = ctx("cfg-drop");
+        let gate = backend.block_next_configure();
+        let request = {
+            let (m, c) = (manager.clone(), c.clone());
+            tokio::spawn(async move { m.checkout_turn(&c, agent(), None, None).await.map(|_| ()) })
+        };
+        backend.wait_for_configure().await;
+        assert_eq!(manager.status(&c).await.unwrap().state, "configuring");
+        manager.cancel(&c).await.unwrap();
+        let release = backend.block_next_release();
+        gate.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), backend.wait_for_release())
+            .await
+            .unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        let _ = release.send(());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while manager.status(&c).await.is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("abandoned claim must not strand context");
+        assert_eq!(backend.releases(), ["ctx-cfg-drop-g0"]);
+        manager
+            .checkout_turn(&c, agent(), None, None)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
