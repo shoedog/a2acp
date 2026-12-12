@@ -69,6 +69,21 @@ fake adapter. With the option on, one served fixed-`PONG` turn passed on codex-a
 serve; one `prism-mcp` instead of two, freed about 60 s after release), and the codex host lane of the
 2026-10-13 provider refresh below passed on codex-acp 2.2.2 with the option on.
 
+## Provider refresh — 2026-12-11 (bridge 0.4.0)
+
+The reader and its derived toolchain pin Codex ACP 2.14.0 with Codex 0.177.3,
+Claude ACP 0.117.1 with its required Agent SDK 0.3.341 (Claude Code 2.1.341),
+OpenCode 1.19.6 and Kiro CLI 3.10.2. The Kiro archive digests come from the
+[stable manifest](https://prod.download.cli.kiro.dev/stable/latest/manifest.json).
+
+Host catalog probes on macOS returned 46 Codex, 14 Claude and 426 OpenCode entries.
+All three advertised session fork. Kiro discovery failed with a login requirement.
+The previous Kiro probe timed out. Neither result establishes a version regression.
+The Linux arm64 reader and toolchain built locally. Provider turns on host and in containers
+are **UNKNOWN** for these pins. The November results below apply only to their original
+artifacts. Keep the prior images and host package set together for rollback. The promoted
+compatibility manifest remains unchanged pending separate live verification.
+
 ## Provider refresh — 2026-11-10 (claude-agent-acp 0.106.0, codex-acp 2.6.0, OpenCode 1.19.5, Kiro CLI 3.2.0)
 
 Motive: bring every adapter and agent CLI to its latest release before the session-fork release. claude-agent-acp

@@ -7,7 +7,15 @@ release (see [`docs/adr/`](docs/adr/) for the full architectural record).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-11
+
 ### Changed
+
+- Refreshed the shared reader and implementor harnesses for serve, CLI and MCP.
+  Codex ACP 2.14.0 uses Codex 0.177.3. Claude ACP 0.117.1 uses Agent SDK 0.3.341
+  with Claude Code 2.1.341. OpenCode is 1.19.6 and Kiro CLI is 3.10.2.
+  See [compatibility](docs/compatibility.md) for verification limits.
+
 
 - Bundled SQLite is now 3.54.1 (`rusqlite` 0.41, `libsqlite3-sys` 0.39), clearing RUSTSEC-2026-0459 (CVE-2026-119375,
   uninitialized page-cache memory returned when a database is opened with a sibling `-wal` file of a different page
