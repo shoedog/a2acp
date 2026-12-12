@@ -4,6 +4,11 @@ targets = []
 
 [advisories]
 yanked = "deny"
+# Owner approved 2026-12-12. Both a2a-lf and bridge-controller require chrono.
+# Remove when both migrate or RustSec withdraws the maintenance notice.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained with no patched release. Only this maintenance notice is exempt." },
+]
 
 [licenses]
 allow = [
