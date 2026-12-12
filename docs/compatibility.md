@@ -69,6 +69,29 @@ fake adapter. With the option on, one served fixed-`PONG` turn passed on codex-a
 serve; one `prism-mcp` instead of two, freed about 60 s after release), and the codex host lane of the
 2026-10-13 provider refresh below passed on codex-acp 2.2.2 with the option on.
 
+## Operator verification — 2026-12-12 (bridge 0.4.0)
+
+The release binary from PR #278 (main tree `fc541b7a`, binary SHA-256
+`77998141c12e3a43ec52e50910dfe1ac6c7cdc314d29a569395f7bcc0bd466a6`) ran five
+fixed PONG probes with the December 11 pins and one prompt per lane. All five ended
+with `completed` and `end_turn`, with no tool events. Only exact PONG counts as a pass.
+The Linux arm64 reader image was
+`sha256:79d9372e1402c89920b011740199ceac397d36edd34f166668fceed3409ecf9f`.
+Codex 0.177.3 is an explicit override outside Codex ACP 2.14.0's declared `^0.176.0`.
+
+| Lane | Model and effort | Result | Attempt |
+|---|---|---|---|
+| macOS Codex | gpt-6.1-terra low | **FAIL** 204 bytes | `smoke-21342-sn6m6opp` |
+| macOS Claude | haiku low | **FAIL** 111 bytes | `smoke-22006-o22rqxrp` |
+| macOS OpenCode | opencode-go/gpt-5.6-luna | **PASS** | `smoke-22393-nbc8tetp` |
+| Reader Codex | gpt-6.1-terra low | **PASS** | `smoke-22734-w8s65uup` |
+| Reader Claude | haiku low | **PASS** | `smoke-23211-9cwa17wp` |
+| macOS Kiro | No login | **UNKNOWN** | No attempt |
+
+No retries. The two host failures report `smoke.not_exact_pong`. The receipts do not
+identify the extra text or establish its origin. These probes do not cover later dependency
+or warm-session changes. No compatibility baseline was promoted.
+
 ## Provider refresh — 2026-12-11 (bridge 0.4.0)
 
 The reader and its derived toolchain pin Codex ACP 2.14.0 with Codex 0.177.3,
@@ -79,8 +102,7 @@ OpenCode 1.19.6 and Kiro CLI 3.10.2. The Kiro archive digests come from the
 Host catalog probes on macOS returned 46 Codex, 14 Claude and 426 OpenCode entries.
 All three advertised session fork. Kiro discovery failed with a login requirement.
 The previous Kiro probe timed out. Neither result establishes a version regression.
-The Linux arm64 reader and toolchain built locally. Provider turns on host and in containers
-are **UNKNOWN** for these pins. The November results below apply only to their original
+The Linux arm64 reader and toolchain built locally. Provider turns were **UNKNOWN** at build time. See the December 12 results above. The November results below apply only to their original
 artifacts. Keep the prior images and host package set together for rollback. The promoted
 compatibility manifest remains unchanged pending separate live verification.
 
