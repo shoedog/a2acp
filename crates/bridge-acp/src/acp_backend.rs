@@ -1438,6 +1438,7 @@ pub struct AcpConfig {
     /// adapter returned is released with the target (closed with `session/close` when the adapter
     /// advertises it), and the fork is refused with
     /// `fork_timeout`. Defaults to [`DEFAULT_FORK_TIMEOUT`]; tests override it to a short value.
+    /// Ordinary mints use the same budget for mode, model and effort after session/new.
     pub fork_timeout: std::time::Duration,
     /// Reaper for a containerized agent's `docker run` container (`:ro` sandbox). `None` for local-process
     /// and in-process (test) backends — reaping is then a no-op.
@@ -6203,6 +6204,10 @@ impl AcpBackend {
                 let unavailable_for_init = Arc::clone(&self.unavailable);
                 #[cfg(test)]
                 let fail_deferred_cancel_send = Arc::clone(&self.fail_deferred_cancel_send);
+                let config_budget = self
+                    .config
+                    .as_ref()
+                    .map_or(DEFAULT_FORK_TIMEOUT, |cfg| cfg.fork_timeout);
                 let fork_deadline = fork.as_ref().map(|fork| fork.deadline);
                 let task = tokio::spawn(async move {
                     let _init_guard = init_guard;
@@ -6299,124 +6304,75 @@ impl AcpBackend {
                             )
                             .await?;
 
-                        // (2) set_mode — HARD error, configured INSIDE the closure (before
-                        // returning the id). The operator asked for a specific mode; if the
-                        // agent REJECTS the mode id we FAIL session setup. Because this
-                        // `?`-returns from the task before publishing the id, so the
-                        // `OnceCell` stays UNINITIALIZED and the next `ensure_session`
-                        // re-runs the full mint+configure rather than seeing a committed-but-
-                        // unconfigured session and silently proceeding in the WRONG mode.
-                        // (No prompt is sent on a failed setup, so the minted-then-abandoned
-                        // agent session does no uncontrolled work.)
-                        if let Some(mode) = mode.as_deref() {
-                            lifecycle
-                                .record(
-                                    DiagnosticPhase::ConfigApply,
-                                    PhaseStatus::Started,
-                                    Some(DiagnosticOperation::Mode),
-                                    None,
-                                    None,
-                                )
-                                .await?;
-                            if let Err(error) = cx
-                                .send_request(Self::set_mode_request(id.clone(), mode))
-                                .block_task()
-                                .await
-                            {
-                                return Err(lifecycle
-                                    .failure(
+                        let mut operation = DiagnosticOperation::Mode;
+                        let configure = async {
+                            // (2) set_mode — HARD error, configured INSIDE the closure (before
+                            // returning the id). The operator asked for a specific mode; if the
+                            // agent REJECTS the mode id we FAIL session setup. Because this
+                            // `?`-returns from the task before publishing the id, so the
+                            // `OnceCell` stays UNINITIALIZED and the next `ensure_session`
+                            // re-runs the full mint+configure rather than seeing a committed-but-
+                            // unconfigured session and silently proceeding in the WRONG mode.
+                            // (No prompt is sent on a failed setup, so the minted-then-abandoned
+                            // agent session does no uncontrolled work.)
+                            if let Some(mode) = mode.as_deref() {
+                                lifecycle
+                                    .record(
                                         DiagnosticPhase::ConfigApply,
-                                        Some(DiagnosticPhase::SessionCreate),
-                                        DiagnosticFailureClass::Model,
-                                        FailureDisposition::Fatal,
-                                        "acp.config.mode_rejected",
-                                        "ACP mode configuration was rejected",
-                                        Some(error.to_string()),
-                                        false,
-                                        None,
+                                        PhaseStatus::Started,
                                         Some(DiagnosticOperation::Mode),
                                         None,
+                                        None,
                                     )
-                                    .await);
-                            }
-                            lifecycle
-                                .record(
-                                    DiagnosticPhase::ConfigApply,
-                                    PhaseStatus::Completed,
-                                    Some(DiagnosticOperation::Mode),
-                                    None,
-                                    None,
-                                )
-                                .await?;
-                        }
-
-                        // (3) model remains hard. (4) effort remains best-effort, but is
-                        // observed as its own typed operation after model settles.
-                        let mut refreshed_surface = ConfigSurface::new(opts0, models0);
-                        let fold_model_effort = refreshed_surface.supports_effort_model_ids()
-                            && model.is_some()
-                            && effort.is_some();
-                        let model_phase_effort = if fold_model_effort { effort } else { None };
-                        // Always validate the advertised/current model surface. With no
-                        // pin this still rejects a bridge-blocked current model, matching
-                        // the pre-observation safety contract.
-                        lifecycle
-                            .record(
-                                DiagnosticPhase::ConfigApply,
-                                PhaseStatus::Started,
-                                Some(DiagnosticOperation::Model),
-                                None,
-                                None,
-                            )
-                            .await?;
-                        match Self::apply_model_effort(
-                            &cx,
-                            &id,
-                            &agent_id_for_mint,
-                            &refreshed_surface,
-                            model.as_deref(),
-                            model_phase_effort,
-                            ApplyPurpose::Mint,
-                        )
-                        .await
-                        {
-                            Ok((surface, _)) => refreshed_surface = surface,
-                            Err(
-                                ApplyConfigError::NotAdvertised(error)
-                                | ApplyConfigError::Rejected(error),
-                            ) => {
-                                return Err(lifecycle
-                                    .failure(
+                                    .await?;
+                                if let Err(error) = cx
+                                    .send_request(Self::set_mode_request(id.clone(), mode))
+                                    .block_task()
+                                    .await
+                                {
+                                    return Err(lifecycle
+                                        .failure(
+                                            DiagnosticPhase::ConfigApply,
+                                            Some(DiagnosticPhase::SessionCreate),
+                                            DiagnosticFailureClass::Model,
+                                            FailureDisposition::Fatal,
+                                            "acp.config.mode_rejected",
+                                            "ACP mode configuration was rejected",
+                                            Some(error.to_string()),
+                                            false,
+                                            None,
+                                            Some(DiagnosticOperation::Mode),
+                                            None,
+                                        )
+                                        .await);
+                                }
+                                lifecycle
+                                    .record(
                                         DiagnosticPhase::ConfigApply,
-                                        Some(DiagnosticPhase::SessionCreate),
-                                        DiagnosticFailureClass::Model,
-                                        FailureDisposition::Fatal,
-                                        "acp.config.model_rejected",
-                                        "ACP model configuration failed",
-                                        Some(error.to_string()),
-                                        false,
+                                        PhaseStatus::Completed,
+                                        Some(DiagnosticOperation::Mode),
                                         None,
-                                        Some(DiagnosticOperation::Model),
                                         None,
                                     )
-                                    .await);
+                                    .await?;
                             }
-                        }
-                        lifecycle
-                            .record(
-                                DiagnosticPhase::ConfigApply,
-                                PhaseStatus::Completed,
-                                Some(DiagnosticOperation::Model),
-                                model.is_none().then_some("acp.config.model_validated"),
-                                None,
-                            )
-                            .await?;
-                        if effort.is_some() && !fold_model_effort {
+
+                            // (3) model remains hard. (4) effort remains best-effort, but is
+                            // observed as its own typed operation after model settles.
+                            let mut refreshed_surface = ConfigSurface::new(opts0, models0);
+                            let fold_model_effort = refreshed_surface.supports_effort_model_ids()
+                                && model.is_some()
+                                && effort.is_some();
+                            let model_phase_effort = if fold_model_effort { effort } else { None };
+                            operation = DiagnosticOperation::Model;
+                            // Always validate the advertised/current model surface. With no
+                            // pin this still rejects a bridge-blocked current model, matching
+                            // the pre-observation safety contract.
                             lifecycle
                                 .record(
                                     DiagnosticPhase::ConfigApply,
                                     PhaseStatus::Started,
-                                    Some(DiagnosticOperation::Effort),
+                                    Some(DiagnosticOperation::Model),
                                     None,
                                     None,
                                 )
@@ -6426,8 +6382,8 @@ impl AcpBackend {
                                 &id,
                                 &agent_id_for_mint,
                                 &refreshed_surface,
-                                None,
-                                effort,
+                                model.as_deref(),
+                                model_phase_effort,
                                 ApplyPurpose::Mint,
                             )
                             .await
@@ -6443,12 +6399,12 @@ impl AcpBackend {
                                             Some(DiagnosticPhase::SessionCreate),
                                             DiagnosticFailureClass::Model,
                                             FailureDisposition::Fatal,
-                                            "acp.config.effort_rejected",
-                                            "ACP effort configuration failed",
+                                            "acp.config.model_rejected",
+                                            "ACP model configuration failed",
                                             Some(error.to_string()),
                                             false,
                                             None,
-                                            Some(DiagnosticOperation::Effort),
+                                            Some(DiagnosticOperation::Model),
                                             None,
                                         )
                                         .await);
@@ -6458,12 +6414,93 @@ impl AcpBackend {
                                 .record(
                                     DiagnosticPhase::ConfigApply,
                                     PhaseStatus::Completed,
-                                    Some(DiagnosticOperation::Effort),
-                                    Some("acp.config.effort_settled"),
+                                    Some(DiagnosticOperation::Model),
+                                    model.is_none().then_some("acp.config.model_validated"),
                                     None,
                                 )
                                 .await?;
-                        }
+                            if effort.is_some() && !fold_model_effort {
+                                operation = DiagnosticOperation::Effort;
+                                lifecycle
+                                    .record(
+                                        DiagnosticPhase::ConfigApply,
+                                        PhaseStatus::Started,
+                                        Some(DiagnosticOperation::Effort),
+                                        None,
+                                        None,
+                                    )
+                                    .await?;
+                                match Self::apply_model_effort(
+                                    &cx,
+                                    &id,
+                                    &agent_id_for_mint,
+                                    &refreshed_surface,
+                                    None,
+                                    effort,
+                                    ApplyPurpose::Mint,
+                                )
+                                .await
+                                {
+                                    Ok((surface, _)) => refreshed_surface = surface,
+                                    Err(
+                                        ApplyConfigError::NotAdvertised(error)
+                                        | ApplyConfigError::Rejected(error),
+                                    ) => {
+                                        return Err(lifecycle
+                                            .failure(
+                                                DiagnosticPhase::ConfigApply,
+                                                Some(DiagnosticPhase::SessionCreate),
+                                                DiagnosticFailureClass::Model,
+                                                FailureDisposition::Fatal,
+                                                "acp.config.effort_rejected",
+                                                "ACP effort configuration failed",
+                                                Some(error.to_string()),
+                                                false,
+                                                None,
+                                                Some(DiagnosticOperation::Effort),
+                                                None,
+                                            )
+                                            .await);
+                                    }
+                                }
+                                lifecycle
+                                    .record(
+                                        DiagnosticPhase::ConfigApply,
+                                        PhaseStatus::Completed,
+                                        Some(DiagnosticOperation::Effort),
+                                        Some("acp.config.effort_settled"),
+                                        None,
+                                    )
+                                    .await?;
+                            }
+                            Ok::<_, BridgeError>(refreshed_surface)
+                        };
+                        // Forks already share a deadline with session/fork. Fresh mints
+                        // get one configuration budget, independent of cold start time.
+                        let refreshed_surface = if fork_deadline.is_some() {
+                            configure.await?
+                        } else {
+                            match tokio::time::timeout(config_budget, configure).await {
+                                Ok(result) => result?,
+                                Err(_) => {
+                                    return Err(lifecycle
+                                        .failure(
+                                            DiagnosticPhase::ConfigApply,
+                                            Some(DiagnosticPhase::SessionCreate),
+                                            DiagnosticFailureClass::Timeout,
+                                            FailureDisposition::RetrySameTarget,
+                                            "acp.config.timeout",
+                                            "ACP session configuration timed out",
+                                            None,
+                                            false,
+                                            None,
+                                            Some(operation),
+                                            None,
+                                        )
+                                        .await)
+                                }
+                            }
+                        };
                         *entry.config_surface.lock().expect("config_surface lock") =
                             Some(refreshed_surface);
 
