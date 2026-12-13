@@ -88,12 +88,14 @@ pub fn tool_schemas() -> Vec<Value> {
         }),
         json!({
             "name": "continue",
-            "description": "Continue an existing warm context.",
+            "description": "Continue an existing warm context. Optional model and effort changes persist on the same session when confirmed by the adapter.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "input": { "type": "string" },
                     "context": { "type": "string" },
+                    "model": { "type": "string" },
+                    "effort": { "type": "string" },
                     "execution_id": { "type": "string", "pattern": "^exec-[0-9a-f]{32}$" },
                     "attempt_id": { "type": "string", "pattern": "^attempt-[0-9a-f]{32}$" }
                 },

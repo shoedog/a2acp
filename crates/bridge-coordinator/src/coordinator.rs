@@ -71,10 +71,332 @@ impl bridge_core::attempt_activity::AttemptRecorder for ReplayActivity {
         self.inner.record(phase, reason, advance)
     }
     fn mark_overflowed(&self) {
+        self.effects.store(true, Ordering::Release);
         self.inner.mark_overflowed();
     }
     fn tally(&self) -> Option<bridge_core::attempt_activity::ActivityTally> {
         self.inner.tally()
+    }
+}
+
+// Cancellation can drop the caller while the session owner is still applying
+// a model. Only the provider-poll boundary can disprove non-dispatch.
+struct PendingSwitch {
+    store: Arc<dyn bridge_core::task_store::TaskStore>,
+    id: bridge_core::ids::AttemptId,
+    observed: Arc<AtomicBool>,
+    armed: bool,
+}
+impl Drop for PendingSwitch {
+    fn drop(&mut self) {
+        if !self.armed || self.observed.load(Ordering::Acquire) {
+            return;
+        }
+        let store = self.store.clone();
+        let id = self.id.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if store
+                    .update_usage_attempt_v1(id.as_str(), false, None, true)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("could not settle canceled model switch preparation");
+                }
+            });
+        }
+    }
+}
+
+// A rejected direct prompt may advance within its original operation only.
+// This owner never resolves another adapter or checks out a second context.
+type RetainedRecorder = Arc<
+    dyn Fn(bridge_core::terminal_evidence::TurnEvidenceBinding) -> Arc<dyn TerminalEvidenceSink>
+        + Send
+        + Sync,
+>;
+struct RetainedChain {
+    record: RetainedRecorder,
+    run: std::sync::Mutex<Option<bridge_core::fallback_runtime::FrozenFallbackInvocationV1>>,
+    manager: Arc<crate::session_manager::SessionManager>,
+    registry: Arc<dyn AgentRegistry>,
+    entry: Arc<bridge_core::domain::AgentEntry>,
+    accounting: bridge_core::accounting::AccountingV1,
+    history: Arc<dyn bridge_core::workflow_history::WorkflowHistoryStore>,
+    owner: bridge_core::ids::AttemptIdentity,
+    meta: TurnMeta,
+    fingerprint: bridge_core::session_fingerprint::SessionSpecFingerprint,
+    backend: Arc<dyn AgentBackend>,
+    abort: CancellationToken,
+}
+
+#[async_trait::async_trait]
+impl bridge_core::translator::RetainedPrompt for RetainedChain {
+    async fn open(
+        &self,
+        backend: &bridge_core::accounting_backend::AccountingBackendV1,
+        session: &SessionId,
+        parts: Vec<Part>,
+        usage: bridge_core::translator::PreparedAccountingTurnV1,
+        observers: &mut BackendObservers,
+        context: &mut TurnContext,
+    ) -> Result<BackendStream, AccountingFailureV1> {
+        use bridge_core::routing::ExclusionEvidenceV1::Excluded;
+        use bridge_core::translator::AccountingSelectionV1;
+        let mut run = self
+            .run
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or(BridgeError::InvalidStateTransition)?;
+        let mut fp = self.fingerprint.clone();
+        let mut attr = usage.attribution().clone();
+        let effects = Arc::new(AtomicBool::new(false));
+        observers.activity = Arc::new(ReplayActivity {
+            inner: observers.activity.clone(),
+            effects: effects.clone(),
+        });
+        let mut result = backend
+            .prompt_prepared_v1(
+                session,
+                parts.clone(),
+                usage.into_attempt(),
+                Some(observers.clone()),
+            )
+            .await;
+        loop {
+            let mut failure = match result {
+                Ok(stream) => return Ok(stream),
+                Err(f) => f,
+            };
+            let Some(model) = fp.config.model.as_deref() else {
+                return Err(failure);
+            };
+            let current = || {
+                self.registry
+                    .entry_snapshot(&fp.agent)
+                    .is_some_and(|e| Arc::ptr_eq(&e, &self.entry))
+            };
+            if failure.persistence.is_some()
+                || failure.replay.prompt_acceptance != Excluded
+                || failure.replay.effects != Excluded
+                || self.abort.is_cancelled()
+                || !current()
+                || effects.load(Ordering::Acquire)
+                || !matches!(
+                    tokio::time::timeout(
+                        std::time::Duration::from_secs(60),
+                        self.backend.rejected_turn_drained(session, model)
+                    )
+                    .await,
+                    Ok(true)
+                )
+                || observers.terminal_evidence.deliverable_final_present()
+                || effects.load(Ordering::Acquire)
+            {
+                return Err(failure);
+            }
+            failure = failure.with_checked_cleanup(Ok(
+                bridge_core::ports::BackendCleanupDispositionV1::Complete,
+            ));
+            let (next, candidate) =
+                run.transition(failure.clone(), self.abort.is_cancelled(), |next| {
+                    if next.agent != fp.agent || next.model == model || !current() {
+                        return Err(BridgeError::ConfigMismatch {
+                            field: "fallback authority",
+                        });
+                    }
+                    Ok(next.clone())
+                })?;
+            run = next;
+            let scope = run.scope_guard();
+            if !scope() || !self.manager.live_poll_allowed(&self.meta, session, &fp) {
+                return Err(failure);
+            }
+            attr.effective_model = Some(candidate.model.clone());
+            let selection = AccountingSelectionV1::new(self.owner.clone(), attr.clone())?;
+            let id = selection.concrete.clone();
+            let prepared = match selection.start(&self.accounting).await {
+                Ok(p) => p,
+                Err(e) => {
+                    failure.persistence = Some(e);
+                    return Err(failure);
+                }
+            };
+            let observed = Arc::new(AtomicBool::new(false));
+            let mut pending = PendingSwitch {
+                store: self.accounting.store.clone(),
+                id,
+                observed: observed.clone(),
+                armed: true,
+            };
+            if self.abort.is_cancelled()
+                || !scope()
+                || !current()
+                || effects.load(Ordering::Acquire)
+                || self
+                    .manager
+                    .switch_live(&self.meta, session, &fp, &candidate.model)
+                    .await
+                    .is_err()
+            {
+                let settled = failure.settle(Some(prepared)).await;
+                pending.armed = false;
+                return Err(settled);
+            }
+            fp.config.model = Some(candidate.model);
+            context.model = fp.config.model.clone();
+            if let Err(error) = self
+                .history
+                .mark_prompt_acceptance(&self.owner.attempt_id, "dispatch_uncertain")
+                .await
+            {
+                failure.persistence = Some(BridgeError::DurableEvidenceUnavailable {
+                    reason: error.reason.as_str(),
+                });
+                let settled = failure.settle(Some(prepared)).await;
+                pending.armed = false;
+                return Err(settled);
+            }
+            self.backend
+                .configure_turn(session, self.meta.clone())
+                .await;
+
+            let guard = {
+                let (sm, meta, id, pin, abort, registry, entry, effects) = (
+                    self.manager.clone(),
+                    self.meta.clone(),
+                    session.clone(),
+                    fp.clone(),
+                    self.abort.clone(),
+                    self.registry.clone(),
+                    self.entry.clone(),
+                    effects.clone(),
+                );
+                move || {
+                    if abort.is_cancelled()
+                        || effects.load(Ordering::Acquire)
+                        || !scope()
+                        || !registry
+                            .entry_snapshot(&pin.agent)
+                            .is_some_and(|e| Arc::ptr_eq(&e, &entry))
+                        || !sm.live_poll_allowed(&meta, &id, &pin)
+                    {
+                        return Err(BridgeError::SessionExpired);
+                    }
+                    Ok(None)
+                }
+            };
+            let nonce = match bridge_core::attestation::generate_nonce() {
+                Ok(nonce) => nonce,
+                Err(error) => {
+                    failure.persistence = Some(error);
+                    let settled = failure.settle(Some(prepared)).await;
+                    pending.armed = false;
+                    return Err(settled);
+                }
+            };
+            let binding = bridge_core::terminal_evidence::TurnEvidenceBinding {
+                generation: self.meta.generation.saturating_add(1),
+                session_id: session.as_str().to_owned(),
+                turn_id: self.meta.turn_id.as_str().to_owned(),
+                attempt_id: self.owner.attempt_id.as_str().to_owned(),
+                marker_nonce: bridge_core::attestation::nonce_hex(&nonce),
+            };
+            let record = self.record.clone();
+            let activity = observers.activity.clone();
+            let poll = Arc::new(ProviderPollBackend {
+                guard: std::sync::Mutex::new(Some(Arc::new(guard))),
+                inner: self.backend.clone(),
+                observed: observed.clone(),
+                pending: std::sync::Mutex::new(Some(Box::new(move || (activity, record(binding))))),
+                served_binding: None,
+                leg: Default::default(),
+                evidence: observers.terminal_evidence.clone(),
+                effects: effects.clone(),
+            });
+            result = bridge_core::accounting_backend::AccountingBackendV1::new(poll.clone())
+                .prompt_prepared_v1(
+                    session,
+                    parts.clone(),
+                    prepared.with_provider_poll(observed.clone()).into_attempt(),
+                    Some(observers.clone()),
+                )
+                .await;
+            pending.armed = false;
+            if let Some((_, sink)) = poll.leg.get() {
+                observers.terminal_evidence = sink.clone();
+            }
+            if !observed.load(Ordering::Acquire) {
+                if let Err(setup) = result {
+                    failure.persistence = setup.persistence.or_else(|| {
+                        (!matches!(setup.original, BridgeError::SessionExpired))
+                            .then_some(setup.original)
+                    });
+                }
+                return Err(failure);
+            }
+        }
+    }
+}
+
+impl Coordinator {
+    pub fn retained_chain_enabled(&self) -> bool {
+        !self.mcp_fallback.is_empty()
+            && !self.has_budget_policy()
+            && self.registry.supports_admitted_resolution()
+            && self.accounting.is_some()
+            && self.workflow_history.is_some()
+    }
+
+    pub async fn retained_prompt(
+        &self,
+        meta: Option<&TurnMeta>,
+        attempt: Option<&DirectAttemptHandle>,
+        backend: &Arc<dyn AgentBackend>,
+        abort: &CancellationToken,
+    ) -> Option<Arc<dyn bridge_core::translator::RetainedPrompt>> {
+        if !self.retained_chain_enabled() {
+            return None;
+        }
+        let meta = meta?;
+        let fp = self.session_manager.retained_fingerprint(meta).await?;
+        let config = &fp.config;
+        let source = self
+            .mcp_fallback
+            .iter()
+            .find(|chain| {
+                chain.source.agent == fp.agent
+                    && Some(&chain.source.model) == config.model.as_ref()
+                    && chain.steps.first().is_some_and(|s| s.agent == fp.agent)
+            })?
+            .source
+            .clone();
+        let overrides = AgentOverride {
+            model: config.model.clone(),
+            effort: config.effort,
+            mode: config.mode.clone(),
+        };
+        let cwd = fp.cwd.as_deref().map(SessionCwd::parse).transpose().ok()?;
+        let entry = self.admit_served_candidate(&source, &overrides, cwd.as_ref())?;
+        let run = bridge_core::fallback_runtime::FrozenFallbackInvocationV1::freeze(
+            self.mcp_fallback.clone(),
+            source,
+        )?;
+        Some(Arc::new(RetainedChain {
+            record: Arc::new(attempt?.barrier.retained_leg_recorder()),
+            run: std::sync::Mutex::new(Some(run)),
+            manager: self.session_manager.clone(),
+            registry: self.registry.clone(),
+            entry,
+            accounting: self.accounting.clone()?,
+            history: self.workflow_history.as_ref()?.as_ref().ok()?.clone(),
+            owner: attempt?.identity.clone(),
+            meta: meta.clone(),
+            fingerprint: fp,
+            backend: backend.clone(),
+            abort: abort.clone(),
+        }))
     }
 }
 
@@ -1529,9 +1851,8 @@ impl Coordinator {
             }
         }
         let mut candidate_selected = false;
-        let mut result = self
-            .prompt_once(p.clone(), &mut attempt, Default::default())
-            .await;
+        let mut result =
+            Box::pin(self.prompt_once(p.clone(), &mut attempt, Default::default())).await;
         loop {
             let failure = match result {
                 Ok(output) => return Ok(output),
@@ -1571,9 +1892,7 @@ impl Coordinator {
             p.model = Some(candidate.model);
             p.context = Some(self.mint_context_id());
             let observed = Arc::new(AtomicBool::new(false));
-            result = self
-                .prompt_once(p.clone(), &mut attempt, observed.clone())
-                .await;
+            result = Box::pin(self.prompt_once(p.clone(), &mut attempt, observed.clone())).await;
             // Preparation failures cannot replace the preceding provider failure.
             // Accounting persistence still takes precedence at projection.
             if let Err(setup) = &result {
@@ -1606,31 +1925,61 @@ impl Coordinator {
             .clone()
             .unwrap_or_else(|| self.registry.default_id());
         let ctx = p.context.clone().unwrap_or_else(|| self.mint_context_id());
-        if let Some(attempt) = attempt.as_mut() {
-            attempt.usage = self
-                .prepare_usage(
-                    attempt.identity.clone(),
-                    &agent,
-                    Some(&p.agent_override()),
-                    None,
-                    "direct",
-                    None,
-                )
+        let overrides = p.agent_override();
+        let pin = if p.context.is_some() {
+            self.session_manager
+                .retained_selection(&ctx, &overrides)
                 .await
-                .map_err(AccountingFailureV1::from)?;
+                .filter(|pin| {
+                    pin.intended.agent == agent
+                        && pin.intended.cwd.as_deref() == cwd.as_ref().map(SessionCwd::as_str)
+                        && overrides
+                            .mode
+                            .as_ref()
+                            .is_none_or(|m| Some(m) == pin.intended.config.mode.as_ref())
+                })
+        } else {
+            None
+        };
+        if let Some(attempt) = attempt.as_mut() {
+            attempt.usage = match &pin {
+                Some(pin) => {
+                    self.prepare_usage_selection(
+                        attempt.identity.clone(),
+                        agent.as_str().to_owned(),
+                        Some(pin.intended.config.clone()),
+                        "direct",
+                        None,
+                    )
+                    .await?
+                }
+                None => {
+                    self.prepare_usage(
+                        attempt.identity.clone(),
+                        &agent,
+                        Some(&overrides),
+                        None,
+                        "direct",
+                        None,
+                    )
+                    .await?
+                }
+            };
         }
         let diagnostic = direct_diagnostic_observer();
-        let turn = match self
-            .session_manager
-            .checkout_turn_observed(
-                &ctx,
-                agent,
-                Some(p.agent_override()),
-                cwd,
-                diagnostic.clone(),
-            )
-            .await
-        {
+        let checkout = match pin {
+            Some(pin) => {
+                self.session_manager
+                    .checkout_retained(&ctx, &pin, diagnostic.clone())
+                    .await
+            }
+            None => {
+                self.session_manager
+                    .checkout_turn_observed(&ctx, agent, Some(overrides), cwd, diagnostic.clone())
+                    .await
+            }
+        };
+        let turn = match checkout {
             Ok(turn) => turn,
             Err(error) => {
                 return Err(Self::settle_preparation_failure(attempt.as_mut(), error).await)
@@ -1657,7 +2006,7 @@ impl Coordinator {
 
     /// Continue an EXISTING warm context. Unlike `prompt`, this REUSES the context's stored fingerprint
     /// (agent/config/cwd) instead of re-deriving it from params: the `continue` surface advertises only
-    /// `{input, context}`, so omitted agent/cwd/overrides must NOT be read as a config change (which
+    /// `{input, context, model?, effort?}`, so omitted agent/cwd/overrides must NOT be read as a config change (which
     /// `checkout_turn` rejects as `ConfigMismatch`). A context that was never minted → `SessionNotFound`.
     #[cfg(test)]
     pub async fn continue_turn(&self, p: OpParams) -> Result<TurnOutput, BridgeError> {
@@ -1718,25 +2067,46 @@ impl Coordinator {
             .context
             .clone()
             .ok_or(BridgeError::InvalidRequest { field: "context" })?;
+        let selection = AgentOverride {
+            model: p.model,
+            effort: p.effort,
+            mode: None,
+        };
         if self.has_budget_policy() {
-            let claim = self.session_manager.claim_existing_turn(&ctx).await;
+            let claim = self
+                .session_manager
+                .claim_existing_selection(&ctx, selection)
+                .await;
             return self.collect_governed(ctx, p.input, attempt, claim).await;
         }
         let diagnostic = direct_diagnostic_observer();
+        let pin = self
+            .session_manager
+            .retained_selection(&ctx, &selection)
+            .await;
         if let Some(attempt) = attempt.as_mut() {
-            let unknown = AgentId::parse("unknown")?;
             attempt.usage = self
-                .prepare_usage(
+                .prepare_usage_selection(
                     attempt.identity.clone(),
-                    &unknown,
-                    None,
-                    Some(&ctx),
+                    pin.as_ref().map_or_else(
+                        || "unknown".into(),
+                        |p| p.intended.agent.as_str().to_owned(),
+                    ),
+                    pin.as_ref().map(|p| p.intended.config.clone()),
                     "direct",
                     None,
                 )
                 .await?;
         }
-        let turn = match self.session_manager.checkout_existing_turn(&ctx).await {
+        let checkout = match pin {
+            Some(pin) => {
+                self.session_manager
+                    .checkout_retained(&ctx, &pin, diagnostic.clone())
+                    .await
+            }
+            None => Err(BridgeError::SessionNotFound),
+        };
+        let turn = match checkout {
             Ok(turn) => turn,
             Err(error) => {
                 return Err(Self::settle_preparation_failure(attempt.as_mut(), error).await)
@@ -2035,22 +2405,29 @@ impl Coordinator {
             &prefix_attestation_request,
         );
 
+        let meta = TurnMeta {
+            context_id: ctx.clone(),
+            generation: turn.generation.get(),
+            op: turn.op.clone(),
+            turn_id: obs_ctx.turn_id.clone(),
+            // Direct prompts have no per-node config surface (§6):
+            // sanitization is permanently Off here.
+            requested_mode: HarvestSanitizationMode::Off,
+            prefix_attestation_request: prefix_attestation_request.clone(),
+            liveness: bridge_core::turn_liveness::TurnLivenessRequestV1::default(),
+        };
         turn.backend
-            .configure_turn(
-                &turn.session,
-                TurnMeta {
-                    context_id: ctx.clone(),
-                    generation: turn.generation.get(),
-                    op: turn.op.clone(),
-                    turn_id: obs_ctx.turn_id.clone(),
-                    // Direct prompts have no per-node config surface (§6):
-                    // sanitization is permanently Off here.
-                    requested_mode: HarvestSanitizationMode::Off,
-                    prefix_attestation_request: prefix_attestation_request.clone(),
-                    liveness: bridge_core::turn_liveness::TurnLivenessRequestV1::default(),
-                },
-            )
+            .configure_turn(&turn.session, meta.clone())
             .await;
+        let retained = if turn.seed.is_none()
+            && turn.injects.is_empty()
+            && !attempt.as_ref().is_some_and(|a| a.fallback_pending)
+        {
+            self.retained_prompt(Some(&meta), attempt.as_deref(), &turn.backend, &turn.abort)
+                .await
+        } else {
+            None
+        };
 
         let mut pending_leg = None;
         let (activity_recorder, terminal_evidence) = match attempt.as_mut() {
@@ -2129,7 +2506,8 @@ impl Coordinator {
             }
             Some(usage) => Translator::for_turn(backend.clone(), Some(usage)),
             None => Translator::new(), // Explicit compatibility entry without installed accounting.
-        };
+        }
+        .with_retained_prompt(retained);
         let harvest_audit_store: Arc<dyn bridge_core::harvest::HarvestAuditStore> = Arc::new(
             bridge_core::task_store::TaskStoreHarvestAuditStore::new(self.task_store.clone()),
         );
@@ -5797,7 +6175,7 @@ mod tests {
     #[tokio::test]
     async fn continue_inherits_stored_cwd_fingerprint() {
         // s8 T10 review BLOCKER: a context minted by `run` WITH a cwd must be continuable with the
-        // advertised `{input, context}` shape. `continue` omits cwd/agent/overrides, so it must reuse
+        // advertised `{input, context, model?, effort?}` shape. `continue` omits cwd/agent/overrides, so it must reuse
         // the context's STORED fingerprint — NOT re-derive (cwd=None) and trip `ConfigMismatch{cwd}`.
         let backend = Arc::new(ScriptedBackend::new("continued"));
         let registry: Arc<dyn AgentRegistry> = Arc::new(FakeRegistry {

@@ -869,6 +869,28 @@ impl DirectAttemptBarrier {
         })
     }
 
+    /// Lazily promote the original direct sink only on the first successor poll.
+    pub fn retained_leg_recorder(
+        &self,
+    ) -> impl Fn(
+        crate::terminal_evidence::TurnEvidenceBinding,
+    ) -> std::sync::Arc<dyn crate::terminal_evidence::TerminalEvidenceSink>
+           + Send
+           + Sync
+           + use<> {
+        let legs = self.multi_provider_legs.clone();
+        let source = self.terminal_evidence.clone();
+        use crate::terminal_evidence::TerminalEvidenceSink;
+        let once = std::sync::Once::new();
+        move |binding| {
+            once.call_once(|| {
+                source.close();
+                legs.attach(source.clone());
+            });
+            legs.register(source.capability(), Some(binding))
+        }
+    }
+
     pub fn terminal_evidence_sink(
         &self,
     ) -> std::sync::Arc<dyn crate::terminal_evidence::TerminalEvidenceSink> {
@@ -956,13 +978,14 @@ impl DirectAttemptBarrier {
         let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
         // Multi-provider attempts read their sealed per-leg aggregation; the
         // single-provider path keeps its one attempt-owned sink.
-        let mut counts = if self.multi_provider {
+        let multi_provider = self.multi_provider || self.multi_provider_legs.counts().reached > 1;
+        let mut counts = if multi_provider {
             self.multi_provider_legs.close_all();
             self.multi_provider_legs.counts()
         } else {
             crate::terminal_evidence::TerminalEvidenceCounts::default()
         };
-        let single_leg = if self.multi_provider {
+        let single_leg = if multi_provider {
             self.multi_provider_legs.single_turn()
         } else {
             None
@@ -975,7 +998,7 @@ impl DirectAttemptBarrier {
             ordered_notifications_drained,
             deliverable_final_present,
             child_liveness,
-        ) = if self.multi_provider {
+        ) = if multi_provider {
             match single_leg {
                 // Exactly one reached provider leg: its exact evidence
                 // projects through the unchanged single-turn contract.
@@ -1031,7 +1054,7 @@ impl DirectAttemptBarrier {
                 ),
             )
         };
-        if !self.multi_provider && self.prompt_acceptance == "dispatch_uncertain" {
+        if !multi_provider && self.prompt_acceptance == "dispatch_uncertain" {
             counts.reached = 1;
             match completeness {
                 crate::terminal_evidence::EvidenceCompleteness::Complete => counts.valid = 1,
@@ -1069,7 +1092,7 @@ impl DirectAttemptBarrier {
         // Attempt-level aggregate rows (multi-provider without exactly one
         // reached leg) cannot claim one adapter's capability: zero reached
         // legs are `not_applicable`; several stay `unknown` with counts.
-        let aggregate_legs = self.multi_provider && single_leg.is_none();
+        let aggregate_legs = multi_provider && single_leg.is_none();
         let effective_outcome = resolution
             .as_ref()
             .map_or(outcome, |resolved| resolved.outcome.as_str());

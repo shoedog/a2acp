@@ -338,12 +338,28 @@ pub async fn settle_usage_preparation_v1<T>(
     }
 }
 
+/// A retained owner may switch models only while opening a prompt. Once
+/// a stream is returned it is consumed exactly once by the normal translator.
+#[async_trait::async_trait]
+pub trait RetainedPrompt: Send + Sync {
+    async fn open(
+        &self,
+        backend: &crate::accounting_backend::AccountingBackendV1,
+        session: &SessionId,
+        parts: Vec<Part>,
+        usage: PreparedAccountingTurnV1,
+        observers: &mut BackendObservers,
+        context: &mut crate::ports::TurnContext,
+    ) -> Result<crate::ports::BackendStream, AccountingFailureV1>;
+}
+
 struct TurnCaptureV1 {
     backend: crate::accounting_backend::AccountingBackendV1,
     envelope: std::sync::Mutex<Option<PreparedAccountingTurnV1>>,
 }
 
 pub struct Translator {
+    retained: Option<Arc<dyn RetainedPrompt>>,
     max_chunk: usize,
     capture: Option<Arc<TurnCaptureV1>>,
 }
@@ -368,8 +384,13 @@ fn default_turn_context(task: &TaskId, session: &SessionId) -> crate::ports::Tur
 }
 
 impl Translator {
+    pub fn with_retained_prompt(mut self, retained: Option<Arc<dyn RetainedPrompt>>) -> Self {
+        self.retained = retained;
+        self
+    }
     pub fn new() -> Self {
         Self {
+            retained: None,
             max_chunk: 1200,
             capture: None,
         }
@@ -480,9 +501,11 @@ impl Translator {
         terminal_evidence: Arc<dyn crate::terminal_evidence::TerminalEvidenceSink>,
     ) -> Pin<Box<dyn Stream<Item = Result<Event, AccountingFailureV1>> + Send + 'a>> {
         let max_chunk = self.max_chunk;
+        let retained = self.retained.clone();
+        let mut turn_context = turn_context;
         let capture = self.capture.clone();
         Box::pin(async_stream::try_stream! {
-            let observers = BackendObservers::diagnostic_only(diagnostic)
+            let mut observers = BackendObservers::diagnostic_only(diagnostic)
                 .with_attempt_telemetry(activity, terminal_evidence.clone());
             let mut stream = match capture {
                 Some(capture) => {
@@ -495,9 +518,16 @@ impl Translator {
                         Err(envelope.reject_preparation(BridgeError::ConfigMismatch { field: "accounting selection" }).await)?;
                         unreachable!();
                     }
-                    capture.backend.prompt_prepared_v1(session, parts, envelope.attempt, Some(observers)).await?
+                    match retained {
+                        Some(owner) if !envelope.is_admitted() => owner.open(
+                            &capture.backend, session, parts, envelope, &mut observers, &mut turn_context,
+                        ).await?,
+                        _ => capture.backend.prompt_prepared_v1(
+                            session, parts, envelope.attempt, Some(observers.clone()),
+                        ).await?,
+                    }
                 }
-                None => backend.prompt_with_observers(session, parts, observers).await
+                None => backend.prompt_with_observers(session, parts, observers.clone()).await
                     .map_err(AccountingFailureV1::prompt_open_failure)?,
             };
             // Accumulated text awaiting flush as a Status chunk.
@@ -522,7 +552,7 @@ impl Translator {
                     Ok(Update::FinalAnswer(t)) => {
                         saw_text_delta = true;
                         if !t.is_empty() {
-                            terminal_evidence.record_deliverable_final();
+                            observers.terminal_evidence.record_deliverable_final();
                         }
                         artifact_text.push_str(&t);
                         acc.push_str(&t);

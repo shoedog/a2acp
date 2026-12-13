@@ -4429,9 +4429,23 @@ impl AcpBackend {
         .emit();
 
         if matches!(purpose, ApplyPurpose::Warm) && effort.is_some() {
+            if model.is_some()
+                && surface.models.is_none()
+                && model_values(&refreshed_opts).map(|(_, current, _)| current) != model_current
+            {
+                return Err(ApplyConfigError::NotAdvertised(
+                    BridgeError::config_invalid(format!(
+                        "agent {agent_id} did not retain requested model"
+                    )),
+                ));
+            }
             match &effort_outcome {
-                EffortDecision::Apply { .. } => {}
-                EffortDecision::Skip
+                EffortDecision::Apply { level, .. }
+                    if effort_folded.is_some()
+                        || crate::model_effort::effort_current(&refreshed_opts).as_ref()
+                            == Some(level) => {}
+                EffortDecision::Apply { .. }
+                | EffortDecision::Skip
                 | EffortDecision::FellBack { .. }
                 | EffortDecision::Unsupported { .. } => {
                     return Err(ApplyConfigError::NotAdvertised(
@@ -9023,6 +9037,22 @@ impl AgentBackend for AcpBackend {
     /// Re-apply warm-session model/effort against the cached ACP config surface.
     /// cwd/mode are mint-only here; callers route those before asking for a warm
     /// reconcile.
+    async fn rejected_turn_drained(&self, session: &SessionId, model: &str) -> bool {
+        let sessions = self.sessions.lock().await;
+        let Some(entry) = sessions.get(session) else {
+            return false;
+        };
+        let Ok(_idle) = entry.turn_lock.try_lock() else {
+            return false;
+        };
+        entry.agent_id.get().is_some()
+            && !entry.cancel_requested.load(Ordering::Acquire)
+            && entry.turn_accepted.lock().is_ok_and(|turn| turn.is_none())
+            && self
+                .session_catalog(session)
+                .is_some_and(|caps| caps.current_model.as_deref() == Some(model))
+    }
+
     async fn reconcile_config(
         &self,
         session: &SessionId,
@@ -21097,6 +21127,28 @@ mod tests {
             rec.set_config_options.lock().await.is_empty(),
             "unadvertised model must fail before sending set_config_option"
         );
+    }
+
+    #[tokio::test]
+    async fn issue266_missing_warm_effort_confirmation_is_not_applied() {
+        let rec = Recorder::new("agent-sess-warm-effort-missing");
+        let be = connect_recording(rec.clone()).await;
+        let key = bkey("bridge-warm-effort-missing");
+        be.ensure_session(&key).await.unwrap();
+        rec.advertise_effort_config.store(false, Ordering::SeqCst);
+        let result = be
+            .reconcile_config(
+                &key,
+                &SessionSpec::from_config(EffectiveConfig {
+                    model: None,
+                    effort: Some(Effort::High),
+                    mode: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rec.set_config_options.lock().await.len(), 1);
+        assert_eq!(result, ReconcileOutcome::NotAdvertised);
     }
 
     #[tokio::test]

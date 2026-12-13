@@ -581,6 +581,12 @@ pub trait AgentBackend: Send + Sync {
         CheckoutSettlementV1::NoCheckoutUnderCustody
     }
 
+    /// Affirm that a rejected prompt has drained, with no lingering work,
+    /// on this still-live session. Never release or recreate the session here.
+    async fn rejected_turn_drained(&self, _session: &SessionId, _model: &str) -> bool {
+        false
+    }
+
     /// Reconcile model/effort on a LIVE warm session (Slice 1). Default: NotAdvertised
     /// (non-ACP/non-process backends can't reconcile a live session). cwd/mode are NOT
     /// reconciled here (the caller routes those). [Slice 1]

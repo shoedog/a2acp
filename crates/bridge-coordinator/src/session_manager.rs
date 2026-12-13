@@ -102,6 +102,7 @@ fn reserve_idle_successor_or_armed(h: &WarmHandle) -> Option<OperationId> {
 }
 
 struct TurnAbort {
+    retained: bool,
     op: OperationId,
     token: CancellationToken,
     expiry_intent: WarmExpiryIntent,
@@ -175,6 +176,19 @@ impl From<&WarmHandle> for CompactionSnapshot {
 struct GovernedOperation {
     abort: CancellationToken,
     ready: bool,
+}
+
+#[derive(Clone)]
+pub struct RetainedSelection {
+    id: SessionHandleId,
+    generation: SessionGeneration,
+    before: SessionSpecFingerprint,
+    pub(crate) intended: SessionSpecFingerprint,
+}
+impl RetainedSelection {
+    pub fn fingerprint(&self) -> &SessionSpecFingerprint {
+        &self.intended
+    }
 }
 
 struct WarmHandle {
@@ -735,6 +749,7 @@ impl GovernedTurnClaim {
         h.governed.as_mut().expect("owned claim").ready = true;
         let expiry_intent = WarmExpiryIntent::new();
         h.turn_aborts.push(TurnAbort {
+            retained: false,
             op: self.op.clone(),
             token: self.abort.clone(),
             expiry_intent: expiry_intent.clone(),
@@ -918,13 +933,15 @@ impl SetupGuard {
             tab.get(target),
             Some(h) if h.id == *handle
                 && h.op.as_ref() == Some(claim)
-                && matches!(h.state, SessionState::Configuring | SessionState::Expiring)
+                && matches!(h.state, SessionState::Configuring | SessionState::Reconciling | SessionState::Expiring)
         );
         if !ours {
             return;
         }
         // `Expiring` holds the id against a re-claim until the backend session is gone.
-        tab.get_mut(target).expect("ours").state = SessionState::Expiring;
+        let h = tab.get_mut(target).expect("ours");
+        fire_lingering_turn_abort(h);
+        h.state = SessionState::Expiring;
         drop(tab);
         if release_required {
             backend.release_session(session).await;
@@ -1220,7 +1237,146 @@ impl SessionManager {
             .map(CompactionSnapshot::from)
     }
 
+    pub(crate) async fn retained_fingerprint(
+        &self,
+        meta: &bridge_core::permission::TurnMeta,
+    ) -> Option<SessionSpecFingerprint> {
+        let tab = self.by_context.lock().await;
+        let h = tab.get(&meta.context_id)?;
+        (h.generation.get() == meta.generation
+            && h.op.as_ref() == Some(&meta.op)
+            && h.state == SessionState::Running
+            && !h.lease.is_retired()
+            && h.turn_aborts.iter().any(|t| t.op == meta.op && t.retained))
+        .then(|| h.fingerprint.clone())
+    }
+
+    /// Reconcile under the original operation without passing through Idle.
+    /// A disconnected caller leaves the detached owner responsible for expiry.
+    pub(crate) async fn switch_live(
+        self: &Arc<Self>,
+        meta: &bridge_core::permission::TurnMeta,
+        session: &SessionId,
+        before: &SessionSpecFingerprint,
+        target: &str,
+    ) -> Result<(), BridgeError> {
+        let ctx = meta.context_id.clone();
+        let op = meta.op.clone();
+        let generation = SessionGeneration::new(meta.generation);
+        let mut tab = self.by_context.lock().await;
+        let h = tab
+            .get_mut(&ctx)
+            .filter(|h| {
+                h.state == SessionState::Running
+                    && h.generation == generation
+                    && h.op.as_ref() == Some(&op)
+                    && &h.backend_session == session
+                    && &h.fingerprint == before
+                    && !h.lease.is_retired()
+                    && h.governed.is_none()
+            })
+            .ok_or(BridgeError::SessionExpired)?;
+        let backend = h.backend.clone();
+        let session = session.clone();
+        let mut intended = before.clone();
+        intended.config.model = Some(target.to_owned());
+        let spec = SessionSpec {
+            config: intended.config.clone(),
+            cwd: intended.cwd.as_deref().map(SessionCwd::parse).transpose()?,
+        };
+        h.state = SessionState::Reconciling;
+        drop(tab);
+        let sm = self.clone();
+        let (send, recv) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let applied = matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(60),
+                    backend.reconcile_config(&session, &spec)
+                )
+                .await,
+                Ok(Ok(ReconcileOutcome::Applied))
+            );
+            let mut tab = sm.by_context.lock().await;
+            let Some(h) = tab.get_mut(&ctx).filter(|h| {
+                h.generation == generation
+                    && h.op.as_ref() == Some(&op)
+                    && h.state == SessionState::Reconciling
+            }) else {
+                return;
+            };
+            if applied && !h.expire_after_reconcile && !h.lease.is_retired() {
+                h.fingerprint = intended;
+                h.state = SessionState::Running;
+                if send.send(()).is_ok() {
+                    return;
+                }
+            }
+            let claim = sm.take_expiry_claim_locked(&mut tab, &ctx, generation, op);
+            drop(tab);
+            let _ = claim.cleanup().await;
+        });
+        recv.await.map_err(|_| BridgeError::SessionExpired)
+    }
+
+    pub(crate) fn live_poll_allowed(
+        &self,
+        meta: &bridge_core::permission::TurnMeta,
+        session: &SessionId,
+        fp: &SessionSpecFingerprint,
+    ) -> bool {
+        self.by_context.try_lock().is_ok_and(|tab| {
+            tab.get(&meta.context_id).is_some_and(|h| {
+                h.generation.get() == meta.generation
+                    && h.op.as_ref() == Some(&meta.op)
+                    && h.state == SessionState::Running
+                    && !h.lease.is_retired()
+                    && &h.backend_session == session
+                    && &h.fingerprint == fp
+            })
+        })
+    }
+
     /// Retained configuration only; this never supplies accounting ownership.
+    /// Pin the exact retained incarnation before asynchronous usage preparation.
+    pub async fn retained_selection(
+        &self,
+        ctx: &ContextId,
+        overrides: &AgentOverride,
+    ) -> Option<RetainedSelection> {
+        let tab = self.by_context.lock().await;
+        let h = tab.get(ctx)?;
+        let mut intended = h.fingerprint.clone();
+        if let Some(model) = &overrides.model {
+            intended.config.model = Some(model.clone());
+        }
+        if let Some(effort) = overrides.effort {
+            intended.config.effort = Some(effort);
+        }
+        Some(RetainedSelection {
+            id: h.id.clone(),
+            generation: h.generation,
+            before: h.fingerprint.clone(),
+            intended,
+        })
+    }
+
+    pub async fn checkout_retained(
+        &self,
+        ctx: &ContextId,
+        selection: &RetainedSelection,
+        observer: Arc<dyn DiagnosticObserver>,
+    ) -> Result<WarmTurn, BridgeError> {
+        if selection.before == selection.intended {
+            return self.checkout_pinned_turn(ctx, Some(selection)).await;
+        }
+        let fp = &selection.intended;
+        let cwd = fp.cwd.as_deref().map(SessionCwd::parse).transpose()?;
+        self.checkout_turn_inner(ctx, fp.agent.clone(), None, cwd, observer, Some(selection))
+            .await
+            .0
+    }
+
     pub async fn accounting_selection(
         &self,
         ctx: &ContextId,
@@ -1383,12 +1539,21 @@ impl SessionManager {
         self: &Arc<Self>,
         ctx: &ContextId,
     ) -> Result<GovernedTurnClaim, BridgeError> {
+        self.claim_existing_selection(ctx, AgentOverride::default())
+            .await
+    }
+
+    pub(crate) async fn claim_existing_selection(
+        self: &Arc<Self>,
+        ctx: &ContextId,
+        selection: AgentOverride,
+    ) -> Result<GovernedTurnClaim, BridgeError> {
         let mut tab = self.by_context.lock().await;
         self.claim_governed_locked(
             &mut tab,
             ctx,
             None,
-            None,
+            Some(selection),
             None,
             false,
             Arc::new(bridge_core::diagnostics::NoopDiagnosticObserver::default()),
@@ -1572,7 +1737,7 @@ impl SessionManager {
         observer: Arc<dyn DiagnosticObserver>,
     ) -> Result<WarmTurn, BridgeError> {
         let (res, removed) = self
-            .checkout_turn_inner(ctx, agent, overrides, cwd, observer)
+            .checkout_turn_inner(ctx, agent, overrides, cwd, observer, None)
             .await;
         for ctx in &removed {
             self.prune_child_registration(ctx).await;
@@ -1587,6 +1752,14 @@ impl SessionManager {
     /// never minted returns `SessionNotFound` (you cannot continue what does not exist) instead of
     /// minting a fresh session. A retired lease → `SessionExpired`; a busy handle → `HandleBusy`.
     pub async fn checkout_existing_turn(&self, ctx: &ContextId) -> Result<WarmTurn, BridgeError> {
+        self.checkout_pinned_turn(ctx, None).await
+    }
+
+    async fn checkout_pinned_turn(
+        &self,
+        ctx: &ContextId,
+        pin: Option<&RetainedSelection>,
+    ) -> Result<WarmTurn, BridgeError> {
         let mut tab = self.by_context.lock().await;
         if tab.tombstone(ctx).is_some() {
             return Err(BridgeError::SessionExpired);
@@ -1594,7 +1767,10 @@ impl SessionManager {
         let Some(h) = tab.get(ctx) else {
             return Err(BridgeError::SessionNotFound);
         };
-        if h.lease.is_retired() {
+        if pin.is_some_and(|p| {
+            p.id != h.id || p.generation != h.generation || p.before != h.fingerprint
+        }) || h.lease.is_retired()
+        {
             return Err(BridgeError::SessionExpired);
         }
         if h.state != SessionState::Idle {
@@ -1615,6 +1791,7 @@ impl SessionManager {
         h.state = SessionState::Running;
         h.op = Some(op.clone());
         h.turn_aborts.push(TurnAbort {
+            retained: true,
             op: op.clone(),
             token: abort.clone(),
             expiry_intent: expiry_intent.clone(),
@@ -1907,6 +2084,7 @@ impl SessionManager {
         h.state = SessionState::Running;
         h.op = Some(op.clone());
         h.turn_aborts.push(TurnAbort {
+            retained: false,
             op: op.clone(),
             token: abort.clone(),
             expiry_intent: expiry_intent.clone(),
@@ -2006,6 +2184,7 @@ impl SessionManager {
         overrides: Option<AgentOverride>,
         cwd: Option<SessionCwd>,
         observer: Arc<dyn DiagnosticObserver>,
+        retained: Option<&RetainedSelection>,
     ) -> (Result<WarmTurn, BridgeError>, Vec<ContextId>) {
         // W1-B (verified serialization point): `by_context` used to stay held across BOTH
         // `registry.resolve()` (lazy agent spawn) and `configure_session()` on the fresh path, and
@@ -2048,7 +2227,9 @@ impl SessionManager {
             Ok(resolved) => resolved,
             Err(e) => return (Err(e), Vec::new()),
         };
-        let eff = effective_config(&resolved.entry, overrides.as_ref());
+        let eff = retained
+            .map(|r| r.intended.config.clone())
+            .unwrap_or_else(|| effective_config(&resolved.entry, overrides.as_ref()));
         let fp = SessionSpecFingerprint {
             agent: agent.clone(),
             config: eff.clone(),
@@ -2068,6 +2249,17 @@ impl SessionManager {
         let mut tab = self.by_context.lock().await;
         if tab.tombstone(ctx).is_some() {
             return (Err(BridgeError::SessionExpired), Vec::new());
+        }
+        if let Some(pin) = retained {
+            if !tab.get(ctx).is_some_and(|h| {
+                h.id == pin.id
+                    && h.generation == pin.generation
+                    && h.fingerprint == pin.before
+                    && Arc::ptr_eq(&h.backend, &resolved.backend)
+                    && !resolved.lease.is_retired()
+            }) {
+                return (Err(BridgeError::SessionExpired), Vec::new());
+            }
         }
         if let Some(h) = tab.get_mut(ctx) {
             if h.lease.is_retired() {
@@ -2094,6 +2286,7 @@ impl SessionManager {
                 h.state = SessionState::Running;
                 h.op = Some(op.clone());
                 h.turn_aborts.push(TurnAbort {
+                    retained: true,
                     op: op.clone(),
                     token: abort.clone(),
                     expiry_intent: expiry_intent.clone(),
@@ -2160,17 +2353,31 @@ impl SessionManager {
             h.state = SessionState::Reconciling;
             h.expire_after_reconcile = false;
             h.last_used = self.clock.now_instant();
+            let claim = self.mint_turn_op();
+            h.op = Some(claim.clone());
+            let mut guard = SetupGuard {
+                by_context: self.by_context.clone(),
+                backend: backend.clone(),
+                target: ctx.clone(),
+                handle: claimed_id.clone(),
+                claim,
+                session: backend_session.clone(),
+                release_required: true,
+                armed: true,
+            };
             drop(tab);
 
-            let outcome = backend
-                .reconcile_config(
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(60),
+                backend.reconcile_config(
                     &backend_session,
                     &SessionSpec {
                         config: fp.config.clone(),
                         cwd: cwd.clone(),
                     },
-                )
-                .await;
+                ),
+            )
+            .await;
 
             let mut tab = self.by_context.lock().await;
             // Re-validate the EXACT claim: the handle must still be the one we set Reconciling. Given the
@@ -2186,8 +2393,11 @@ impl SessionManager {
                 .get(ctx)
                 .map(|h| h.expire_after_reconcile)
                 .unwrap_or(true);
-            let clean = matches!(outcome, Ok(ReconcileOutcome::Applied)) && !cancelled_or_released;
+            let clean = matches!(outcome, Ok(Ok(ReconcileOutcome::Applied)))
+                && tab.get(ctx).is_some_and(|h| !h.lease.is_retired())
+                && !cancelled_or_released;
             if clean {
+                guard.armed = false;
                 let h = tab.get_mut(ctx).expect("still_ours");
                 let usage_warning = self.eval_warn(&h.usage);
                 let op = self.mint_turn_op();
@@ -2197,6 +2407,7 @@ impl SessionManager {
                 h.state = SessionState::Running;
                 h.op = Some(op.clone());
                 h.turn_aborts.push(TurnAbort {
+                    retained: true,
                     op: op.clone(),
                     token: abort.clone(),
                     expiry_intent: expiry_intent.clone(),
@@ -2222,13 +2433,8 @@ impl SessionManager {
             fire_lingering_turn_abort(h);
             h.state = SessionState::Expiring;
             drop(tab);
-            backend.release_session(&backend_session).await;
-            {
-                let mut tab = self.by_context.lock().await;
-                if let Some(h) = tab.remove(ctx) {
-                    drop(h.lease);
-                }
-            }
+            guard.abandon().await;
+            guard.armed = false;
             return (
                 if cancelled_or_released {
                     Err(BridgeError::SessionExpired)
@@ -2387,6 +2593,7 @@ impl SessionManager {
                 h.state = SessionState::Running;
                 h.op = Some(op.clone());
                 h.turn_aborts.push(TurnAbort {
+                    retained: false,
                     op: op.clone(),
                     token: abort.clone(),
                     expiry_intent: expiry_intent.clone(),
@@ -2452,6 +2659,7 @@ impl SessionManager {
                 overrides.clone(),
                 cwd.clone(),
                 observer.clone(),
+                None,
             )
             .await;
         if matches!(turn, Err(BridgeError::SessionExpired))
@@ -2460,7 +2668,7 @@ impl SessionManager {
             removed.push(child.clone());
             Self::prune_child_registration_locked(&mut children, &removed);
             (turn, removed) = self
-                .checkout_turn_inner(child, agent, overrides, cwd, observer)
+                .checkout_turn_inner(child, agent, overrides, cwd, observer, None)
                 .await;
         }
         Self::prune_child_registration_locked(&mut children, &removed);
@@ -2837,7 +3045,7 @@ impl SessionManager {
             if expected.is_some_and(|(generation, op)| {
                 h.generation != generation
                     || h.op.as_ref() != Some(op)
-                    || h.state != SessionState::Running
+                    || !matches!(h.state, SessionState::Running | SessionState::Reconciling)
             }) {
                 return (Ok(()), false);
             }
@@ -8645,6 +8853,42 @@ mod tests {
             .unwrap();
         assert_eq!(err, BridgeError::ConfigReseedRequired { field: "effort" });
         assert_eq!(backend.reconciled().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn issue266_disconnect_during_reconcile_releases_claim() {
+        let backend = Arc::new(FakeBackend::new("ok"));
+        let registry = Arc::new(FakeRegistry::new(fake_entry("codex"), backend.clone()));
+        let manager = Arc::new(SessionManager::new(registry, Duration::from_secs(30)));
+        let ctx = ctx("release-race");
+
+        let turn = manager
+            .checkout_turn(&ctx, agent(), Some(model_override("gpt-5.5")), None)
+            .await
+            .unwrap();
+        manager.finish_turn(&ctx, turn.generation, &turn.op).await;
+        let _unblock = backend.block_next_reconcile();
+
+        let in_flight = {
+            let manager = manager.clone();
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                manager
+                    .checkout_turn(&ctx, agent(), Some(model_override("gpt-5.4")), None)
+                    .await
+            })
+        };
+        backend.wait_for_reconcile().await;
+
+        in_flight.abort();
+        assert!(in_flight.await.is_err());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while manager.status(&ctx).await.is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("abandoned model switch stranded the context");
     }
 
     #[tokio::test]

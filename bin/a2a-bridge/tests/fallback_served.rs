@@ -727,3 +727,35 @@ async fn sse_existing_state_keeps_legacy_dispatch() {
         assert_eq!(f.providers[1].setup.load(Ordering::SeqCst), 0);
     }
 }
+
+#[tokio::test]
+async fn issue266_served_switch_persists_across_turns() {
+    for method in ["SendMessage", "SendStreamingMessage"] {
+        let f = Fixture::new("switch-safe", "success", true);
+        let router = f.server().router();
+        for n in 0..3 {
+            let owner = AttemptIdentity::initial().unwrap();
+            let body =
+                Fixture::served_on(router.clone(), method, &owner, Some("warm-served")).await;
+            assert!(body.contains("answer"), "{method}/{n}: {body}");
+            let rows = f.rows();
+            assert_eq!(
+                rows.iter()
+                    .filter(
+                        |row| row.attribution.effective_model.as_deref() == Some("economy")
+                            && row.dispatched
+                    )
+                    .count(),
+                n
+            );
+            if n == 1 {
+                assert_eq!(
+                    terminal(&f, &owner).await.terminal_evidence_counts.reached,
+                    2
+                );
+            }
+        }
+        assert_eq!(f.providers[0].setup.load(Ordering::SeqCst), 1);
+        assert_eq!(*f.spawns.lock().unwrap(), ["source"]);
+    }
+}
