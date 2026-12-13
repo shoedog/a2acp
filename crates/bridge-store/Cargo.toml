@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+recovery-test-hooks = []
+
 [dependencies]
 bridge-core = { path = "../bridge-core" }
 thiserror.workspace = true

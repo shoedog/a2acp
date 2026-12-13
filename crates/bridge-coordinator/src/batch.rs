@@ -20,10 +20,11 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::detached::{
-    decode_workflow_spec, encode_workflow_run_spec, encode_workflow_spec, finalize_detached,
-    finalize_detached_with_barrier, load_candidate_resume_seed, load_structured_resume_seed,
-    spawn_detached_workflow_accounted, workflow_prompt_dispatch_barrier_with_state,
-    workflow_terminal_summary_barrier, AttemptTelemetryState, TaskProgressHub,
+    decode_workflow_spec, encode_workflow_run_spec, encode_workflow_spec,
+    finalize_detached_with_barrier, finalize_recovery, load_candidate_resume_seed,
+    load_structured_resume_seed, spawn_detached_workflow_accounted,
+    workflow_prompt_dispatch_barrier_with_state, workflow_terminal_summary_barrier,
+    AttemptTelemetryState, TaskProgressHub,
 };
 use crate::params::validate_cwd_str;
 
@@ -330,14 +331,12 @@ pub async fn resume_all_with_accounting(
                         if active.contains(bid) {
                             continue;
                         }
-                        if let Err(e) = finalize_detached(
+                        if let Err(e) = finalize_recovery(
                             &deps.detached.task_store,
-                            &deps.detached.progress_hubs,
-                            &task.id,
+                            &task,
                             TaskRecordStatus::Interrupted,
                             None,
                             Some("orphan batch child"),
-                            None,
                         )
                         .await
                         {
@@ -385,24 +384,17 @@ async fn cancel_working_children(deps: &BatchDeps, children: &[TaskRecord], reas
         if child.status != TaskRecordStatus::Working {
             continue;
         }
-        if let Err(e) = finalize_detached(
+        if let Err(e) = finalize_recovery(
             &deps.detached.task_store,
-            &deps.detached.progress_hubs,
-            &child.id,
+            child,
             TaskRecordStatus::Canceled,
             None,
             Some(reason),
-            None,
         )
         .await
         {
             tracing::warn!(task = child.id.as_str(), error = ?e, "batch resume: cancel child failed");
         }
-        deps.detached
-            .workflow_cancels
-            .lock()
-            .await
-            .remove(&child.id);
     }
 }
 
@@ -418,18 +410,18 @@ async fn resumed_child_future(
     let task = child.id.clone();
     // Admission may still hold a stale Working child after completion.
     match deps.detached.task_store.get(&task).await {
-        Ok(Some(current)) if current.status == TaskRecordStatus::Working => {}
+        Ok(Some(current))
+            if current.status == TaskRecordStatus::Working
+                && current.resume_attempts == child.resume_attempts => {}
         _ => return None,
     }
     let Some(spec_json) = child.workflow_spec_json.as_deref() else {
-        let _ = finalize_detached(
+        let _ = finalize_recovery(
             &deps.detached.task_store,
-            &deps.detached.progress_hubs,
-            &task,
+            child,
             TaskRecordStatus::Interrupted,
             None,
             Some("not resumable: no workflow snapshot"),
-            None,
         )
         .await;
         drop(permit);
@@ -439,14 +431,12 @@ async fn resumed_child_future(
     let decoded = match decode_workflow_spec(spec_json) {
         Ok(decoded) => decoded,
         _ => {
-            let _ = finalize_detached(
+            let _ = finalize_recovery(
                 &deps.detached.task_store,
-                &deps.detached.progress_hubs,
-                &task,
+                child,
                 TaskRecordStatus::Interrupted,
                 None,
                 Some("not resumable: unreadable workflow snapshot"),
-                None,
             )
             .await;
             drop(permit);
@@ -462,14 +452,12 @@ async fn resumed_child_future(
                 .as_ref()
                 .is_some_and(|spec| spec.fallback_chains.is_some())
             {
-                let _ = finalize_detached(
+                let _ = finalize_recovery(
                     &deps.detached.task_store,
-                    &deps.detached.progress_hubs,
-                    &task,
+                    child,
                     TaskRecordStatus::Interrupted,
                     None,
                     Some("not resumable: candidate checkpoints unavailable"),
-                    None,
                 )
                 .await;
             }
@@ -498,14 +486,12 @@ async fn resumed_child_future(
         match checked {
             Ok(seed) => Some(seed),
             Err(reason) => {
-                let _ = finalize_detached(
+                let _ = finalize_recovery(
                     &deps.detached.task_store,
-                    &deps.detached.progress_hubs,
-                    &task,
+                    child,
                     TaskRecordStatus::Interrupted,
                     None,
                     Some(reason),
-                    None,
                 )
                 .await;
                 drop(permit);
@@ -519,14 +505,12 @@ async fn resumed_child_future(
     let terminal_id = match graph.terminal() {
         Some(n) => n.id.as_str().to_string(),
         None => {
-            let _ = finalize_detached(
+            let _ = finalize_recovery(
                 &deps.detached.task_store,
-                &deps.detached.progress_hubs,
-                &task,
+                child,
                 TaskRecordStatus::Interrupted,
                 None,
                 Some("not resumable: workflow snapshot has no terminal node"),
-                None,
             )
             .await;
             drop(permit);
@@ -539,16 +523,7 @@ async fn resumed_child_future(
         } else {
             (TaskRecordStatus::Failed, None, Some(output.as_str()))
         };
-        let _ = finalize_detached(
-            &deps.detached.task_store,
-            &deps.detached.progress_hubs,
-            &task,
-            status,
-            result,
-            error,
-            None,
-        )
-        .await;
+        let _ = finalize_recovery(&deps.detached.task_store, child, status, result, error).await;
         drop(permit);
         return None;
     }
@@ -556,14 +531,12 @@ async fn resumed_child_future(
     let authority = match frozen_run_spec {
         Some(run_spec) => {
             let Some(admission) = deps.detached.workflow_admission.as_ref() else {
-                let _ = finalize_detached(
+                let _ = finalize_recovery(
                     &deps.detached.task_store,
-                    &deps.detached.progress_hubs,
-                    &task,
+                    child,
                     TaskRecordStatus::Interrupted,
                     None,
                     Some("not resumable: frozen workflow admission unavailable"),
-                    None,
                 )
                 .await;
                 drop(permit);
@@ -573,14 +546,12 @@ async fn resumed_child_future(
                 Ok(authority) => Some(authority),
                 Err(error) => {
                     tracing::warn!(task = task.as_str(), error = ?error, "batch resume: frozen workflow authority refused");
-                    let _ = finalize_detached(
+                    let _ = finalize_recovery(
                         &deps.detached.task_store,
-                        &deps.detached.progress_hubs,
-                        &task,
+                        child,
                         TaskRecordStatus::Interrupted,
                         None,
                         Some("not resumable: frozen workflow authority refused"),
-                        None,
                     )
                     .await;
                     drop(permit);
@@ -609,14 +580,12 @@ async fn resumed_child_future(
             ..WorkflowRunContext::default()
         },
         Some(Err(_)) => {
-            let _ = finalize_detached(
+            let _ = finalize_recovery(
                 &deps.detached.task_store,
-                &deps.detached.progress_hubs,
-                &task,
+                child,
                 TaskRecordStatus::Interrupted,
                 None,
                 Some("not resumable: unreadable session cwd"),
-                None,
             )
             .await;
             drop(permit);
@@ -632,14 +601,12 @@ async fn resumed_child_future(
     let previous = match deps.detached.task_store.get_attempt_locator(&task).await {
         Ok(Some(locator)) => locator,
         _ => {
-            let _ = finalize_detached(
+            let _ = finalize_recovery(
                 &deps.detached.task_store,
-                &deps.detached.progress_hubs,
-                &task,
+                child,
                 TaskRecordStatus::Interrupted,
                 None,
                 Some("not resumable: missing durable attempt lineage"),
-                None,
             )
             .await;
             drop(permit);
@@ -649,14 +616,12 @@ async fn resumed_child_future(
     let identity = match previous.identity.resume() {
         Ok(identity) => identity,
         Err(_) => {
-            let _ = finalize_detached(
+            let _ = finalize_recovery(
                 &deps.detached.task_store,
-                &deps.detached.progress_hubs,
-                &task,
+                child,
                 TaskRecordStatus::Interrupted,
                 None,
                 Some("resume attempt identity overflow"),
-                None,
             )
             .await;
             drop(permit);
@@ -670,8 +635,8 @@ async fn resumed_child_future(
     match deps
         .detached
         .task_store
-        .claim_resume_attempt_with_locator(
-            &task,
+        .claim_recovery_attempt(
+            child,
             cap,
             deps.detached.clock.now_ms(),
             &previous,
@@ -680,14 +645,12 @@ async fn resumed_child_future(
         .await
     {
         Ok(ResumeClaim::Exhausted) => {
-            let _ = finalize_detached(
+            let _ = finalize_recovery(
                 &deps.detached.task_store,
-                &deps.detached.progress_hubs,
-                &task,
+                child,
                 TaskRecordStatus::Interrupted,
                 None,
                 Some("resume attempt cap exceeded"),
-                None,
             )
             .await;
             drop(permit);
@@ -852,11 +815,13 @@ pub async fn resume_batches_with_accounting(
     for batch in batches {
         let bid = batch.id.clone();
         let token = CancellationToken::new();
-        deps.runtime
-            .batch_cancels
-            .lock()
-            .await
-            .insert(bid.clone(), token.clone());
+        {
+            let mut active = deps.runtime.batch_cancels.lock().await;
+            if active.contains_key(&bid) {
+                continue;
+            }
+            active.insert(bid.clone(), token.clone());
+        }
 
         let items = match decode_batch_plan(&batch.items_json) {
             Some(items) => items,
@@ -2322,6 +2287,10 @@ mod tests {
 
         resume_batches(&deps, 3).await;
         gate.wait_calls(1).await; // the resumed child is in-flight, parked on the gate
+                                  // A duplicate scan must leave the winner registered, even if its
+                                  // new cap would otherwise interrupt the live successor.
+        resume_batches(&deps, 1).await;
+        assert_eq!(gate.current.load(Ordering::SeqCst), 1);
         assert!(cancel_batch(&deps, &bid).await.unwrap());
         // The resumed child's token (in `live`) fires → it cancels → batch settles Canceled,
         // WITHOUT ever releasing the gate.

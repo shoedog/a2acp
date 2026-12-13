@@ -6508,32 +6508,46 @@ async fn workflow_duplicate_ordinary_batch() {
     recovery_duplicate_claims(true, "ordinary").await;
 }
 
-// Crash after the real consumer's atomic claim, before optional history work or
-// any provider preparation. Dropping a private runtime kills the batch admission
+// Crash after the real claim or a durable rejection by the intermediate owner. Dropping a private runtime kills the batch admission
 // task too; aborting only the top-level batch scanner would leave that task alive.
-fn recovery_crash_after_claim(
+fn recovery_crash_at_boundary(
     mut deps: bridge_coordinator::detached::DetachedDeps,
     record: TaskRecord,
     batch: bool,
     accounting: AccountingV1,
+    after_rejection: Option<&bridge_store::sqlite::SqliteStore>,
 ) {
     let reached = Arc::new(tokio::sync::Notify::new());
-    deps.workflow_history = Some(Ok(Arc::new(recovery_history::CrashAfterClaim(
-        reached.clone(),
-    ))));
+    if let Some(store) = after_rejection {
+        store.pause_after_rejection.set(reached.clone()).unwrap();
+    } else {
+        deps.workflow_history = Some(Ok(Arc::new(recovery_history::CrashAfterClaim(
+            reached.clone(),
+        ))));
+    }
     std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         runtime.block_on(async {
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 tokio::select! {
                     biased;
                     () = reached.notified() => {},
-                    () = duplicate_recovery_scan(deps, record, batch, accounting) => panic!("consumer missed the crash boundary"),
+                    () = async {
+                        duplicate_recovery_scan(deps, record, batch, accounting).await;
+                        if !batch { std::future::pending::<()>().await; }
+                    } => panic!("consumer missed the crash boundary"),
                 }
-            }).await.unwrap();
+            })
+            .await
+            .unwrap();
         });
         drop(runtime);
-    }).join().unwrap();
+    })
+    .join()
+    .unwrap();
 }
 
 async fn recovery_repeated_crashes(batch: bool, case: &str) {
@@ -6547,8 +6561,15 @@ async fn recovery_repeated_crashes(batch: bool, case: &str) {
         let admitted = h.admission("target").await;
         (h, admitted)
     } else {
-        let (h, initial) =
-            recovery_candidate_fixture_target("continuation", "retry-unpolled").await;
+        let (h, initial) = recovery_candidate_fixture_target(
+            "continuation",
+            if case == "position" {
+                "reject"
+            } else {
+                "retry-unpolled"
+            },
+        )
+        .await;
         let mut graph = initial.run_spec.graph.clone();
         graph.nodes[0].retry = Some(bridge_workflow::graph::RetryPolicy {
             max_attempts: 2,
@@ -6587,11 +6608,18 @@ async fn recovery_repeated_crashes(batch: bool, case: &str) {
             Some(checked_progress(&h).await)
         };
         let stale = deps.task_store.get(&task).await.unwrap().unwrap();
-        recovery_crash_after_claim(
+        let settle = case == "position" && ordinal == 1;
+        use bridge_core::workflow_history::WorkflowHistoryStore;
+        h.f.store
+            .interrupt_active(deps.clock.now_ms())
+            .await
+            .unwrap();
+        recovery_crash_at_boundary(
             deps.clone(),
             stale,
             batch,
             AccountingV1::new(h.f.store.clone()),
+            settle.then_some(h.f.store.as_ref()),
         );
         let locator = deps
             .task_store
@@ -6609,17 +6637,35 @@ async fn recovery_repeated_crashes(batch: bool, case: &str) {
             .iter()
             .all(|old| old.attempt_id != locator.identity.attempt_id));
         owners.push(locator.identity);
-        assert_eq!(
-            h.f.rows(),
-            rows,
-            "crash before preparation adds no accounting"
-        );
-        assert_eq!(recovery_effect_counts(&h), vec![(0, 0); 4]);
-        assert!(deps.workflow_cancels.lock().await.is_empty());
-        assert!(deps.progress_hubs.lock().await.is_empty());
-        if let Some(prior) = prior {
-            assert_eq!(checked_progress(&h).await, prior);
+        if settle {
+            let progress = checked_progress(&h).await;
+            let visit = progress.visits.last().unwrap();
+            assert_eq!(visit.owner, owners[1]);
+            assert_eq!(visit.position, 1);
+            assert!(visit.rejection.is_some());
+            assert_eq!(h.f.rows().len(), rows.len() + 1);
+            assert!(h
+                .f
+                .rows()
+                .iter()
+                .any(|row| row.id == visit.accounting_id && row.finalized && row.dispatched));
+        } else {
+            assert_eq!(
+                h.f.rows(),
+                rows,
+                "crash before preparation adds no accounting"
+            );
+            assert!(deps.workflow_cancels.lock().await.is_empty());
+            assert!(deps.progress_hubs.lock().await.is_empty());
+            if let Some(prior) = prior {
+                assert_eq!(checked_progress(&h).await, prior);
+            }
         }
+        let mut expected = vec![(0, 0); 4];
+        if case == "position" {
+            expected[1] = (1, 1);
+        }
+        assert_eq!(recovery_effect_counts(&h), expected);
         assert_eq!(
             deps.task_store
                 .get(&task)
@@ -6629,15 +6675,6 @@ async fn recovery_repeated_crashes(batch: bool, case: &str) {
                 .resume_attempts,
             ordinal
         );
-        if case == "position" && ordinal == 1 {
-            // Model a later settled B boundary under owner 1, using the same
-            // checked store writer as the initial durable crash fixture.
-            seed_rejected_visit(&h, 1).await;
-            assert_eq!(
-                checked_progress(&h).await.visits.last().unwrap().owner,
-                owners[1]
-            );
-        }
         // The next boot uses a newly opened durable store and fresh consumer maps.
         drop(deps);
         h = h.reopen_recovery();
@@ -6715,6 +6752,9 @@ async fn recovery_repeated_crashes(batch: bool, case: &str) {
     assert!(new.finalized);
     let position = usize::from(case == "position") + 1;
     let mut counts = vec![(0, 0); 4];
+    if case == "position" {
+        counts[1] = (1, 1);
+    }
     counts[position] = (1, usize::from(case != "position"));
     assert_eq!(
         recovery_effect_counts(&h),

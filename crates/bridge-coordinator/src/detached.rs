@@ -5046,6 +5046,25 @@ pub async fn reconcile_terminal_checkpoints(deps: &DetachedDeps) -> bool {
                 continue;
             }
         };
+        // The pending write below compares the exact attempt. Bind the
+        // locator to the scan generation before using it as that CAS key.
+        if deps
+            .task_store
+            .recovery_fence()
+            .is_some_and(|f| f.claimed(&record.id))
+        {
+            continue;
+        }
+        match deps.task_store.get(&record.id).await {
+            Ok(Some(current))
+                if current.status == TaskRecordStatus::Working
+                    && current.resume_attempts == record.resume_attempts => {}
+            Err(_) => {
+                safe_to_interrupt = false;
+                continue;
+            }
+            _ => continue,
+        }
         let completed_ms = record.last_artifact_ms.unwrap_or(record.updated_ms).max(1);
         let terminal = AttemptTerminal {
             completed_ms,
@@ -5411,6 +5430,21 @@ pub(crate) async fn load_structured_resume_seed(
     })
 }
 
+/// A pre-claim scan owns neither a hub nor a cancellation registration.
+pub(crate) async fn finalize_recovery(
+    store: &Arc<dyn TaskStore>,
+    observed: &TaskRecord,
+    status: TaskRecordStatus,
+    result: Option<&str>,
+    error: Option<&str>,
+) -> Result<(), BridgeError> {
+    let operation = bridge_core::ids::OperationId::parse(format!("op-{}", observed.id.as_str()))?;
+    store
+        .set_recovery_terminal(observed, &operation, status, result, error, now_ms())
+        .await
+        .map(|_| ())
+}
+
 /// Boot-time crash-resume scan (W3b Task 10a). Replaces the W3a behavior of sweeping
 /// every `Working` row to `Interrupted`: instead, for each `Working` task this either
 /// (a) **short-circuits** it to terminal if its terminal node already has a checkpoint
@@ -5443,7 +5477,9 @@ pub async fn resume_one_working_task_with_accounting(
     // A queued Working observation may outlive completion. The interruption
     // writer also guards completion racing with this read.
     match deps.task_store.get(&task).await {
-        Ok(Some(current)) if current.status == TaskRecordStatus::Working => {}
+        Ok(Some(current))
+            if current.status == TaskRecordStatus::Working
+                && current.resume_attempts == wt.resume_attempts => {}
         _ => return,
     }
 
@@ -5451,14 +5487,12 @@ pub async fn resume_one_working_task_with_accounting(
     let Some(spec_json) = wt.workflow_spec_json.as_deref() else {
         // Pre-spawn terminal (no hub inserted): finalize via the sequenced path
         // (hub: None) so terminal_seq is never NULL.
-        if let Err(e) = finalize_detached(
+        if let Err(e) = finalize_recovery(
             &deps.task_store,
-            &deps.progress_hubs,
-            &task,
+            wt,
             TaskRecordStatus::Interrupted,
             None,
             Some("not resumable: no workflow snapshot"),
-            None,
         )
         .await
         {
@@ -5479,14 +5513,12 @@ pub async fn resume_one_working_task_with_accounting(
     let decoded = match decode_workflow_spec(spec_json) {
         Ok(decoded) => decoded,
         _ => {
-            if let Err(e) = finalize_detached(
+            if let Err(e) = finalize_recovery(
                 &deps.task_store,
-                &deps.progress_hubs,
-                &task,
+                wt,
                 TaskRecordStatus::Interrupted,
                 None,
                 Some("not resumable: unreadable workflow snapshot"),
-                None,
             )
             .await
             {
@@ -5512,14 +5544,12 @@ pub async fn resume_one_working_task_with_accounting(
                 .as_ref()
                 .is_some_and(|spec| spec.fallback_chains.is_some())
             {
-                let _ = finalize_detached(
+                let _ = finalize_recovery(
                     &deps.task_store,
-                    &deps.progress_hubs,
-                    &task,
+                    wt,
                     TaskRecordStatus::Interrupted,
                     None,
                     Some("not resumable: candidate checkpoints unavailable"),
-                    None,
                 )
                 .await;
             }
@@ -5549,14 +5579,12 @@ pub async fn resume_one_working_task_with_accounting(
         match checked {
             Ok(seed) => Some(seed),
             Err(reason) => {
-                let _ = finalize_detached(
+                let _ = finalize_recovery(
                     &deps.task_store,
-                    &deps.progress_hubs,
-                    &task,
+                    wt,
                     TaskRecordStatus::Interrupted,
                     None,
                     Some(reason),
-                    None,
                 )
                 .await;
                 return;
@@ -5575,14 +5603,12 @@ pub async fn resume_one_working_task_with_accounting(
         None => {
             // A snapshot that validate()'d at submit time always has exactly one
             // terminal; a malformed snapshot with no terminal is not resumable.
-            if let Err(e) = finalize_detached(
+            if let Err(e) = finalize_recovery(
                 &deps.task_store,
-                &deps.progress_hubs,
-                &task,
+                wt,
                 TaskRecordStatus::Interrupted,
                 None,
                 Some("not resumable: workflow snapshot has no terminal node"),
-                None,
             )
             .await
             {
@@ -5611,14 +5637,12 @@ pub async fn resume_one_working_task_with_accounting(
     let authority = match frozen_run_spec {
         Some(run_spec) => {
             let Some(admission) = deps.workflow_admission.as_ref() else {
-                let _ = finalize_detached(
+                let _ = finalize_recovery(
                     &deps.task_store,
-                    &deps.progress_hubs,
-                    &task,
+                    wt,
                     TaskRecordStatus::Interrupted,
                     None,
                     Some("not resumable: frozen workflow admission unavailable"),
-                    None,
                 )
                 .await;
                 return;
@@ -5627,14 +5651,12 @@ pub async fn resume_one_working_task_with_accounting(
                 Ok(authority) => Some(authority),
                 Err(error) => {
                     tracing::warn!(task = task.as_str(), error = ?error, "resume scan: frozen workflow authority refused");
-                    let _ = finalize_detached(
+                    let _ = finalize_recovery(
                         &deps.task_store,
-                        &deps.progress_hubs,
-                        &task,
+                        wt,
                         TaskRecordStatus::Interrupted,
                         None,
                         Some("not resumable: frozen workflow authority refused"),
-                        None,
                     )
                     .await;
                     return;
@@ -5663,14 +5685,12 @@ pub async fn resume_one_working_task_with_accounting(
             ..bridge_workflow::executor::WorkflowRunContext::default()
         },
         Some(Err(_)) => {
-            let _ = finalize_detached(
+            let _ = finalize_recovery(
                 &deps.task_store,
-                &deps.progress_hubs,
-                &task,
+                wt,
                 TaskRecordStatus::Interrupted,
                 None,
                 Some("not resumable: unreadable session cwd"),
-                None,
             )
             .await;
             return;
@@ -5684,14 +5704,12 @@ pub async fn resume_one_working_task_with_accounting(
     let previous = match deps.task_store.get_attempt_locator(&task).await {
         Ok(Some(locator)) => locator,
         _ => {
-            let _ = finalize_detached(
+            let _ = finalize_recovery(
                 &deps.task_store,
-                &deps.progress_hubs,
-                &task,
+                wt,
                 TaskRecordStatus::Interrupted,
                 None,
                 Some("not resumable: missing durable attempt lineage"),
-                None,
             )
             .await;
             return;
@@ -5700,14 +5718,12 @@ pub async fn resume_one_working_task_with_accounting(
     let identity = match previous.identity.resume() {
         Ok(identity) => identity,
         Err(_) => {
-            let _ = finalize_detached(
+            let _ = finalize_recovery(
                 &deps.task_store,
-                &deps.progress_hubs,
-                &task,
+                wt,
                 TaskRecordStatus::Interrupted,
                 None,
                 Some("resume attempt identity overflow"),
-                None,
             )
             .await;
             return;
@@ -5726,26 +5742,18 @@ pub async fn resume_one_working_task_with_accounting(
     // so a crash can skip an ordinal but can never reuse one.
     match deps
         .task_store
-        .claim_resume_attempt_with_locator(
-            &task,
-            cap,
-            deps.clock.now_ms(),
-            &previous,
-            &next_locator,
-        )
+        .claim_recovery_attempt(wt, cap, deps.clock.now_ms(), &previous, &next_locator)
         .await
     {
         Ok(ResumeClaim::Exhausted) => {
             // Poison-pill guard: a task that keeps crashing the server is marked
             // Interrupted after `cap` attempts instead of looping forever.
-            if let Err(e) = finalize_detached(
+            if let Err(e) = finalize_recovery(
                 &deps.task_store,
-                &deps.progress_hubs,
-                &task,
+                wt,
                 TaskRecordStatus::Interrupted,
                 None,
                 Some("resume attempt cap exceeded"),
-                None,
             )
             .await
             {

@@ -814,6 +814,9 @@ struct HistoryDirectory {
 /// SQLite-backed [`SessionStore`] that persists `task_id ↔ session_id` mappings
 /// and a per-task pending-request that is cleared atomically on first read.
 pub struct SqliteStore {
+    #[cfg(feature = "recovery-test-hooks")]
+    pub pause_after_rejection: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
+    recovery: bridge_core::task_store::RecoveryFence,
     conn: Arc<Mutex<rusqlite::Connection>>,
     usage_conn: Mutex<Option<UsageConnectionV1>>,
     // Declared after `conn` so SQLite and its managed sidecars close before the
@@ -1160,6 +1163,9 @@ impl SqliteStore {
         conn.execute_batch("PRAGMA busy_timeout = 5000;")
             .map_err(|_| BridgeError::StoreFailure)?;
         let store = Self {
+            #[cfg(feature = "recovery-test-hooks")]
+            pause_after_rejection: Default::default(),
+            recovery: Default::default(),
             conn: Arc::new(Mutex::new(conn)),
             usage_conn: Mutex::new(None),
             history_parent: None,
@@ -1352,6 +1358,9 @@ impl SqliteStore {
             conn: Arc::new(Mutex::new(conn)),
             usage_conn: Mutex::new(None),
             history_parent: Some(history_parent),
+            #[cfg(feature = "recovery-test-hooks")]
+            pause_after_rejection: Default::default(),
+            recovery: Default::default(),
             now_ms: Arc::new(system_wall_now_ms),
             _lock: Some(lock),
             history_path: effective_history_kind.map(|_| path.to_path_buf()),
@@ -1523,6 +1532,9 @@ impl SqliteStore {
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
             usage_conn: Mutex::new(None),
+            #[cfg(feature = "recovery-test-hooks")]
+            pause_after_rejection: Default::default(),
+            recovery: Default::default(),
             now_ms: Arc::new(system_wall_now_ms),
             _lock: None,
             history_parent: Some(history_parent),
@@ -1585,6 +1597,9 @@ impl SqliteStore {
             conn: Arc::new(Mutex::new(conn)),
             usage_conn: Mutex::new(None),
             history_parent: None,
+            #[cfg(feature = "recovery-test-hooks")]
+            pause_after_rejection: Default::default(),
+            recovery: Default::default(),
             now_ms: Arc::new(system_wall_now_ms),
             _lock: None,
             history_path: Some(path.to_path_buf()),
@@ -1633,6 +1648,9 @@ impl SqliteStore {
             conn: Arc::new(Mutex::new(conn)),
             usage_conn: Mutex::new(None),
             history_parent: None,
+            #[cfg(feature = "recovery-test-hooks")]
+            pause_after_rejection: Default::default(),
+            recovery: Default::default(),
             now_ms: Arc::new(system_wall_now_ms),
             _lock: None,
             history_path: Some(path.to_path_buf()),
@@ -1712,6 +1730,9 @@ impl SqliteStore {
             conn: Arc::new(Mutex::new(conn)),
             usage_conn: Mutex::new(None),
             history_parent: Some(history_parent),
+            #[cfg(feature = "recovery-test-hooks")]
+            pause_after_rejection: Default::default(),
+            recovery: Default::default(),
             now_ms: Arc::new(system_wall_now_ms),
             _lock: None,
             history_path: Some(path.to_path_buf()),
@@ -4642,8 +4663,197 @@ fn candidate_evidence_v1(
     Ok(current.identity)
 }
 
+impl SqliteStore {
+    #[allow(clippy::too_many_arguments)]
+    fn claim_resume_attempt_with_locator_inner(
+        &self,
+        task: &TaskId,
+        cap: u32,
+        now_ms: i64,
+        expected: &bridge_core::task_store::TaskAttemptLocator,
+        next: &bridge_core::task_store::TaskAttemptLocator,
+        generation: Option<u32>,
+    ) -> Result<bridge_core::task_store::ResumeClaim, BridgeError> {
+        use bridge_core::task_store::ResumeClaim;
+        if !expected.belongs_to(task) || !next.is_direct_successor_of(expected) {
+            return Err(BridgeError::StoreFailure);
+        }
+        let conn = self.conn.lock().map_err(|_| BridgeError::StoreFailure)?;
+        let tx = immediate_transaction(&conn)?;
+        let current: Option<(i64, String, String)> = tx
+            .query_row(
+                "SELECT t.resume_attempts, t.status, l.locator_json
+                 FROM tasks t
+                 JOIN task_attempt_locators l ON l.task_id=t.id
+                 WHERE t.id=?1",
+                rusqlite::params![task.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| BridgeError::StoreFailure)?;
+        let (attempts, status, locator_json) = current.ok_or(BridgeError::StoreFailure)?;
+        let current_locator: bridge_core::task_store::TaskAttemptLocator =
+            serde_json::from_str(&locator_json).map_err(|_| BridgeError::StoreFailure)?;
+        if generation.is_some() && self.recovery.claimed(task) {
+            return Err(BridgeError::StoreFailure);
+        }
+        if status != "working"
+            || generation.is_some_and(|n| i64::from(n) != attempts)
+            || &current_locator != expected
+        {
+            return Err(BridgeError::StoreFailure);
+        }
+        if attempts >= i64::from(cap) {
+            tx.commit().map_err(|_| BridgeError::StoreFailure)?;
+            return Ok(ResumeClaim::Exhausted);
+        }
+        let next_attempt = attempts.checked_add(1).ok_or(BridgeError::StoreFailure)?;
+        let next_json = serde_json::to_string(next).map_err(|_| BridgeError::StoreFailure)?;
+        tx.execute(
+            "INSERT INTO attempt_identities(
+                 attempt_id, execution_id, ordinal, task_id, owner_surface, history_disposition)
+             VALUES(?1, ?2, ?3, ?4, 'served_task', 0)",
+            rusqlite::params![
+                next.identity.attempt_id.as_str(),
+                next.identity.execution_id.as_str(),
+                i64::from(next.identity.ordinal),
+                task.as_str()
+            ],
+        )
+        .map_err(|_| BridgeError::StoreFailure)?;
+        let task_changed = tx
+            .execute(
+                "UPDATE tasks
+                 SET resume_attempts=?2, last_resume_ms=?3, updated_ms=?4
+                 WHERE id=?1 AND status='working' AND resume_attempts=?5",
+                rusqlite::params![
+                    task.as_str(),
+                    next_attempt,
+                    now_ms,
+                    durable_retention_ms(now_ms),
+                    attempts
+                ],
+            )
+            .map_err(|_| BridgeError::StoreFailure)?;
+        let locator_changed = tx
+            .execute(
+                "UPDATE task_attempt_locators SET locator_json=?2
+                 WHERE task_id=?1 AND locator_json=?3",
+                rusqlite::params![task.as_str(), next_json, locator_json],
+            )
+            .map_err(|_| BridgeError::StoreFailure)?;
+        if task_changed != 1 || locator_changed != 1 {
+            return Err(BridgeError::StoreFailure);
+        }
+        tx.commit().map_err(|_| BridgeError::StoreFailure)?;
+        if generation.is_some() {
+            self.recovery.mark_claimed(task, &next.identity.attempt_id);
+        }
+        Ok(ResumeClaim::Resumable {
+            attempt: u32::try_from(next_attempt).map_err(|_| BridgeError::StoreFailure)?,
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn set_terminal_sequenced_inner(
+        &self,
+        task: &TaskId,
+        operation_id: &OperationId,
+        status: bridge_core::task_store::TaskRecordStatus,
+        result: Option<&str>,
+        error: Option<&str>,
+        ts: i64,
+        generation: Option<u32>,
+    ) -> Result<i64, BridgeError> {
+        let workflow_outcome = match status {
+            bridge_core::task_store::TaskRecordStatus::Completed => "completed",
+            bridge_core::task_store::TaskRecordStatus::Failed => "failed",
+            bridge_core::task_store::TaskRecordStatus::Canceled => "canceled",
+            bridge_core::task_store::TaskRecordStatus::Interrupted => "interrupted",
+            bridge_core::task_store::TaskRecordStatus::Working => {
+                return Err(BridgeError::StoreFailure);
+            }
+        };
+        let conn = self.conn.lock().unwrap();
+        let tx = immediate_transaction(&conn)?;
+        if generation.is_some() && self.recovery.claimed(task) {
+            return Err(BridgeError::StoreFailure);
+        }
+        // Reject a late recovery refusal in the same transaction that allocates
+        // its sequence: a preceding coordinator read cannot fence completion.
+        let n = tx
+            .execute(
+                "UPDATE tasks SET
+                    last_event_seq = last_event_seq + 1,
+                    last_artifact_ms = CASE
+                        WHEN last_artifact_ms IS NULL OR last_artifact_ms < ?2 THEN ?2
+                        ELSE last_artifact_ms
+                    END
+                 WHERE id=?1 AND terminal_projection_ready=1
+                   AND (?3 <> 'interrupted' OR status='working') AND (?4 IS NULL OR (status='working' AND resume_attempts=?4))",
+                rusqlite::params![
+                    task.as_str(),
+                    durable_retention_ms((self.now_ms)()),
+                    status.as_str(), generation
+                ],
+            )
+            .map_err(|_| BridgeError::StoreFailure)?;
+        if n == 0 {
+            return Err(BridgeError::StoreFailure);
+        }
+        let seq: i64 = tx
+            .query_row(
+                "SELECT last_event_seq FROM tasks WHERE id=?1",
+                rusqlite::params![task.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(|_| BridgeError::StoreFailure)?;
+        // Write the terminal status, result, error, and record terminal_seq.
+        tx.execute(
+            "UPDATE tasks SET status=?2, result=?3, error=?4, updated_ms=?5, terminal_seq=?6,
+                workflow_outcome=?7,
+                terminal_projection_ready=1, terminal_projection_attempt_id=NULL,
+                terminal_projection_json=NULL WHERE id=?1",
+            rusqlite::params![
+                task.as_str(),
+                status.as_str(),
+                result,
+                error,
+                durable_retention_ms(ts),
+                seq,
+                workflow_outcome,
+            ],
+        )
+        .map_err(|_| BridgeError::StoreFailure)?;
+        // Clear all start rows for this task.
+        tx.execute(
+            "DELETE FROM task_node_starts WHERE task_id=?1",
+            rusqlite::params![task.as_str()],
+        )
+        .map_err(|_| BridgeError::StoreFailure)?;
+        let event = bridge_core::orch::OrchEvent {
+            v: bridge_core::orch::ORCH_V,
+            seq,
+            ts_ms: ts,
+            operation_id: operation_id.clone(),
+            session: None,
+            source: None,
+            kind: bridge_core::orch::OrchEventKind::Terminal {
+                status: bridge_core::task_store::terminal_status_from_record(&status),
+                output: result.or(error).unwrap_or("").to_string(),
+            },
+        };
+        insert_journal_event(&tx, task, &event)?;
+        tx.commit().map_err(|_| BridgeError::StoreFailure)?;
+        Ok(seq)
+    }
+}
+
 #[async_trait::async_trait]
 impl bridge_core::task_store::TaskStore for SqliteStore {
+    fn recovery_fence(&self) -> Option<&bridge_core::task_store::RecoveryFence> {
+        Some(&self.recovery)
+    }
+
     async fn admit_usage_attempt_v1(
         &self,
         policy: Option<&bridge_core::governance::BudgetPolicyV1>,
@@ -5326,75 +5536,28 @@ impl bridge_core::task_store::TaskStore for SqliteStore {
         expected: &bridge_core::task_store::TaskAttemptLocator,
         next: &bridge_core::task_store::TaskAttemptLocator,
     ) -> Result<bridge_core::task_store::ResumeClaim, BridgeError> {
-        use bridge_core::task_store::ResumeClaim;
-        if !expected.belongs_to(task) || !next.is_direct_successor_of(expected) {
+        self.claim_resume_attempt_with_locator_inner(task, cap, now_ms, expected, next, None)
+    }
+    async fn claim_recovery_attempt(
+        &self,
+        observed: &bridge_core::task_store::TaskRecord,
+        cap: u32,
+        now_ms: i64,
+        expected: &bridge_core::task_store::TaskAttemptLocator,
+        next: &bridge_core::task_store::TaskAttemptLocator,
+    ) -> Result<bridge_core::task_store::ResumeClaim, BridgeError> {
+        if observed.status != bridge_core::task_store::TaskRecordStatus::Working {
             return Err(BridgeError::StoreFailure);
         }
-        let conn = self.conn.lock().map_err(|_| BridgeError::StoreFailure)?;
-        let tx = immediate_transaction(&conn)?;
-        let current: Option<(i64, String, String)> = tx
-            .query_row(
-                "SELECT t.resume_attempts, t.status, l.locator_json
-                 FROM tasks t
-                 JOIN task_attempt_locators l ON l.task_id=t.id
-                 WHERE t.id=?1",
-                rusqlite::params![task.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .optional()
-            .map_err(|_| BridgeError::StoreFailure)?;
-        let (attempts, status, locator_json) = current.ok_or(BridgeError::StoreFailure)?;
-        let current_locator: bridge_core::task_store::TaskAttemptLocator =
-            serde_json::from_str(&locator_json).map_err(|_| BridgeError::StoreFailure)?;
-        if status != "working" || &current_locator != expected {
-            return Err(BridgeError::StoreFailure);
-        }
-        if attempts >= i64::from(cap) {
-            tx.commit().map_err(|_| BridgeError::StoreFailure)?;
-            return Ok(ResumeClaim::Exhausted);
-        }
-        let next_attempt = attempts.checked_add(1).ok_or(BridgeError::StoreFailure)?;
-        let next_json = serde_json::to_string(next).map_err(|_| BridgeError::StoreFailure)?;
-        tx.execute(
-            "INSERT INTO attempt_identities(
-                 attempt_id, execution_id, ordinal, task_id, owner_surface, history_disposition)
-             VALUES(?1, ?2, ?3, ?4, 'served_task', 0)",
-            rusqlite::params![
-                next.identity.attempt_id.as_str(),
-                next.identity.execution_id.as_str(),
-                i64::from(next.identity.ordinal),
-                task.as_str()
-            ],
+        let _boot = self.recovery.boot.lock().await;
+        self.claim_resume_attempt_with_locator_inner(
+            &observed.id,
+            cap,
+            now_ms,
+            expected,
+            next,
+            Some(observed.resume_attempts),
         )
-        .map_err(|_| BridgeError::StoreFailure)?;
-        let task_changed = tx
-            .execute(
-                "UPDATE tasks
-                 SET resume_attempts=?2, last_resume_ms=?3, updated_ms=?4
-                 WHERE id=?1 AND status='working' AND resume_attempts=?5",
-                rusqlite::params![
-                    task.as_str(),
-                    next_attempt,
-                    now_ms,
-                    durable_retention_ms(now_ms),
-                    attempts
-                ],
-            )
-            .map_err(|_| BridgeError::StoreFailure)?;
-        let locator_changed = tx
-            .execute(
-                "UPDATE task_attempt_locators SET locator_json=?2
-                 WHERE task_id=?1 AND locator_json=?3",
-                rusqlite::params![task.as_str(), next_json, locator_json],
-            )
-            .map_err(|_| BridgeError::StoreFailure)?;
-        if task_changed != 1 || locator_changed != 1 {
-            return Err(BridgeError::StoreFailure);
-        }
-        tx.commit().map_err(|_| BridgeError::StoreFailure)?;
-        Ok(ResumeClaim::Resumable {
-            attempt: u32::try_from(next_attempt).map_err(|_| BridgeError::StoreFailure)?,
-        })
     }
 
     async fn working_tasks(&self) -> Result<Vec<bridge_core::task_store::TaskRecord>, BridgeError> {
@@ -6314,7 +6477,7 @@ impl bridge_core::task_store::TaskStore for SqliteStore {
         let encode = |value| serde_json::to_string(value).map_err(|_| BridgeError::StoreFailure);
         let bytes = encode(next)?;
         let expected = expected.map(encode).transpose()?;
-        self.with_usage_conn(|usage| {
+        let publication = self.with_usage_conn(|usage| {
             let usage = immediate_transaction(usage)?;
             let conn = self.conn.lock().map_err(|_| BridgeError::StoreFailure)?;
             let tx = immediate_transaction(&conn)?;
@@ -6343,7 +6506,19 @@ impl bridge_core::task_store::TaskStore for SqliteStore {
             ).map_err(|_| BridgeError::StoreFailure)?;
             tx.commit().map_err(|_| BridgeError::StoreFailure)?;
             Ok(CandidatePublicationV1::Applied)
-        })
+        })?;
+        // Integration tests drop the consumer runtime at this durable boundary,
+        // after releasing both transactions and before preparing another visit.
+        #[cfg(feature = "recovery-test-hooks")]
+        if publication == CandidatePublicationV1::Applied
+            && next.visits.last().is_some_and(|v| v.rejection.is_some())
+        {
+            if let Some(reached) = self.pause_after_rejection.get() {
+                reached.notify_one();
+                std::future::pending::<()>().await;
+            }
+        }
+        Ok(publication)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6842,84 +7017,29 @@ impl bridge_core::task_store::TaskStore for SqliteStore {
         error: Option<&str>,
         ts: i64,
     ) -> Result<i64, BridgeError> {
-        let workflow_outcome = match status {
-            bridge_core::task_store::TaskRecordStatus::Completed => "completed",
-            bridge_core::task_store::TaskRecordStatus::Failed => "failed",
-            bridge_core::task_store::TaskRecordStatus::Canceled => "canceled",
-            bridge_core::task_store::TaskRecordStatus::Interrupted => "interrupted",
-            bridge_core::task_store::TaskRecordStatus::Working => {
-                return Err(BridgeError::StoreFailure);
-            }
-        };
-        let conn = self.conn.lock().unwrap();
-        let tx = immediate_transaction(&conn)?;
-        // Reject a late recovery refusal in the same transaction that allocates
-        // its sequence: a preceding coordinator read cannot fence completion.
-        let n = tx
-            .execute(
-                "UPDATE tasks SET
-                    last_event_seq = last_event_seq + 1,
-                    last_artifact_ms = CASE
-                        WHEN last_artifact_ms IS NULL OR last_artifact_ms < ?2 THEN ?2
-                        ELSE last_artifact_ms
-                    END
-                 WHERE id=?1 AND terminal_projection_ready=1
-                   AND (?3 <> 'interrupted' OR status='working')",
-                rusqlite::params![
-                    task.as_str(),
-                    durable_retention_ms((self.now_ms)()),
-                    status.as_str()
-                ],
-            )
-            .map_err(|_| BridgeError::StoreFailure)?;
-        if n == 0 {
+        self.set_terminal_sequenced_inner(task, operation_id, status, result, error, ts, None)
+    }
+    async fn set_recovery_terminal(
+        &self,
+        observed: &bridge_core::task_store::TaskRecord,
+        operation_id: &OperationId,
+        status: bridge_core::task_store::TaskRecordStatus,
+        result: Option<&str>,
+        error: Option<&str>,
+        ts: i64,
+    ) -> Result<i64, BridgeError> {
+        if observed.status != bridge_core::task_store::TaskRecordStatus::Working {
             return Err(BridgeError::StoreFailure);
         }
-        let seq: i64 = tx
-            .query_row(
-                "SELECT last_event_seq FROM tasks WHERE id=?1",
-                rusqlite::params![task.as_str()],
-                |row| row.get(0),
-            )
-            .map_err(|_| BridgeError::StoreFailure)?;
-        // Write the terminal status, result, error, and record terminal_seq.
-        tx.execute(
-            "UPDATE tasks SET status=?2, result=?3, error=?4, updated_ms=?5, terminal_seq=?6,
-                workflow_outcome=?7,
-                terminal_projection_ready=1, terminal_projection_attempt_id=NULL,
-                terminal_projection_json=NULL WHERE id=?1",
-            rusqlite::params![
-                task.as_str(),
-                status.as_str(),
-                result,
-                error,
-                durable_retention_ms(ts),
-                seq,
-                workflow_outcome,
-            ],
+        self.set_terminal_sequenced_inner(
+            &observed.id,
+            operation_id,
+            status,
+            result,
+            error,
+            ts,
+            Some(observed.resume_attempts),
         )
-        .map_err(|_| BridgeError::StoreFailure)?;
-        // Clear all start rows for this task.
-        tx.execute(
-            "DELETE FROM task_node_starts WHERE task_id=?1",
-            rusqlite::params![task.as_str()],
-        )
-        .map_err(|_| BridgeError::StoreFailure)?;
-        let event = bridge_core::orch::OrchEvent {
-            v: bridge_core::orch::ORCH_V,
-            seq,
-            ts_ms: ts,
-            operation_id: operation_id.clone(),
-            session: None,
-            source: None,
-            kind: bridge_core::orch::OrchEventKind::Terminal {
-                status: bridge_core::task_store::terminal_status_from_record(&status),
-                output: result.or(error).unwrap_or("").to_string(),
-            },
-        };
-        insert_journal_event(&tx, task, &event)?;
-        tx.commit().map_err(|_| BridgeError::StoreFailure)?;
-        Ok(seq)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -21113,6 +21233,120 @@ mod tests {
                 .workflow_outcome,
             Some(bridge_core::execution_policy::WorkflowDurableOutcomeV1::CompletedDegraded)
         );
+    }
+
+    async fn recovery_fence_contract(store: impl bridge_core::task_store::TaskStore) {
+        use bridge_core::task_store::TaskAttemptLocator;
+        let op = bridge_core::ids::OperationId::parse("op-recovery").unwrap();
+        let mut accepted = Vec::new();
+        for scenario in [
+            "claim",
+            "refusal",
+            "duplicate",
+            "live claim",
+            "live refusal",
+        ] {
+            let first = TaskAttemptLocator {
+                identity: bridge_core::ids::AttemptIdentity::initial().unwrap(),
+                telemetry_unavailable: None,
+            };
+            let observed = trec(first.identity.execution_id.as_str(), 1);
+            let task = &observed.id;
+            store.create(&observed).await.unwrap();
+            store.put_attempt_locator(task, &first).await.unwrap();
+            let next = TaskAttemptLocator {
+                identity: first.identity.resume().unwrap(),
+                telemetry_unavailable: None,
+            };
+            if scenario == "duplicate" {
+                store
+                    .set_recovery_terminal(
+                        &observed,
+                        &op,
+                        TaskRecordStatus::Completed,
+                        Some("done"),
+                        None,
+                        2,
+                    )
+                    .await
+                    .unwrap();
+            } else if scenario.starts_with("live") {
+                store
+                    .claim_recovery_attempt(&observed, 3, 2, &first, &next)
+                    .await
+                    .unwrap();
+            } else {
+                store
+                    .claim_resume_attempt_with_locator(task, 3, 2, &first, &next)
+                    .await
+                    .unwrap();
+            }
+            let before = store.get(task).await.unwrap();
+            let journal =
+                serde_json::to_value(store.journal_from(task, -1).await.unwrap()).unwrap();
+            let observed = if scenario.starts_with("live") {
+                before.clone().unwrap()
+            } else {
+                observed.clone()
+            };
+            let changed = match scenario {
+                "claim" | "live claim" => {
+                    let late = TaskAttemptLocator {
+                        identity: next.identity.resume().unwrap(),
+                        telemetry_unavailable: None,
+                    };
+                    store
+                        .claim_recovery_attempt(&observed, 3, 3, &next, &late)
+                        .await
+                        .is_ok()
+                }
+                "refusal" | "live refusal" => store
+                    .set_recovery_terminal(
+                        &observed,
+                        &op,
+                        TaskRecordStatus::Interrupted,
+                        None,
+                        Some("stale"),
+                        3,
+                    )
+                    .await
+                    .is_ok(),
+                _ => store
+                    .set_recovery_terminal(
+                        &observed,
+                        &op,
+                        TaskRecordStatus::Completed,
+                        Some("done"),
+                        None,
+                        3,
+                    )
+                    .await
+                    .is_ok(),
+            };
+            if changed {
+                accepted.push(scenario);
+                continue;
+            }
+            assert_eq!(before, store.get(task).await.unwrap());
+            assert_eq!(
+                journal,
+                serde_json::to_value(store.journal_from(task, -1).await.unwrap()).unwrap()
+            );
+            assert_eq!(
+                store.get_attempt_locator(task).await.unwrap().unwrap(),
+                if scenario == "duplicate" { first } else { next }
+            );
+        }
+        assert!(accepted.is_empty(), "accepted stale writes: {accepted:?}");
+    }
+
+    #[tokio::test]
+    async fn issue261_memory() {
+        recovery_fence_contract(bridge_core::task_store::MemoryTaskStore::new()).await;
+    }
+    #[tokio::test]
+    async fn issue261_sqlite() {
+        recovery_fence_contract(SqliteStore::open_in_memory().unwrap()).await;
     }
 
     async fn journal_write_matches_typed<S: bridge_core::task_store::TaskStore>(store: S) {
