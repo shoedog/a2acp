@@ -525,8 +525,66 @@ pub enum DetachedTerminalCas {
     Conflict,
 }
 
+/// Recovery belongs to one open store. A fresh scan of a live successor
+/// must not count as a new crash. Reopening the store resets this state.
+#[derive(Default, Debug)]
+pub struct RecoveryFence {
+    /// Serialize history reconciliation against direct library claims.
+    pub boot: tokio::sync::Mutex<bool>,
+    claimed: Mutex<std::collections::HashMap<TaskId, AttemptId>>,
+}
+
+impl RecoveryFence {
+    pub fn claimed(&self, task: &TaskId) -> bool {
+        self.claimed.lock().unwrap().contains_key(task)
+    }
+
+    /// Called under the same store lock as the durable claim.
+    pub fn mark_claimed(&self, task: &TaskId, attempt: &AttemptId) {
+        self.claimed
+            .lock()
+            .unwrap()
+            .insert(task.clone(), attempt.clone());
+    }
+
+    pub fn claimed_attempts(&self) -> Vec<AttemptId> {
+        self.claimed.lock().unwrap().values().cloned().collect()
+    }
+}
+
 #[async_trait::async_trait]
 pub trait TaskStore: HarvestAuditStore + Send + Sync {
+    fn recovery_fence(&self) -> Option<&RecoveryFence> {
+        None
+    }
+
+    /// Compare the original Working generation as well as the locator read
+    /// during classification. Unsupported stores must not emulate this by get.
+    async fn claim_recovery_attempt(
+        &self,
+        _observed: &TaskRecord,
+        _cap: u32,
+        _now_ms: i64,
+        _expected: &TaskAttemptLocator,
+        _next: &TaskAttemptLocator,
+    ) -> Result<ResumeClaim, BridgeError> {
+        Err(BridgeError::StoreFailure)
+    }
+
+    /// Publish only for the still-unclaimed Working generation. Losing scans
+    /// cannot allocate a sequence, update evidence or touch a live hub.
+    async fn set_recovery_terminal(
+        &self,
+        _observed: &TaskRecord,
+        _operation_id: &OperationId,
+        _status: TaskRecordStatus,
+        _result: Option<&str>,
+        _error: Option<&str>,
+        _ts: i64,
+    ) -> Result<i64, BridgeError> {
+        Err(BridgeError::StoreFailure)
+    }
+
     /// Sole governed dispatch authority. Unsupported stores fail closed.
     async fn admit_usage_attempt_v1(
         &self,
@@ -1324,6 +1382,7 @@ pub struct MemoryTaskStore {
     now_ms: PersistenceClock,
     /// Coarse guard for Memory fold-input consistency across the split maps.
     /// Writers that touch both `inner` and `turn_log` must hold this before either map.
+    recovery: RecoveryFence,
     journal_fold_guard: Mutex<()>,
     inner: Mutex<HashMap<String, TaskRecord>>,
     attempt_locators: Mutex<HashMap<String, TaskAttemptLocator>>,
@@ -1376,6 +1435,7 @@ impl MemoryTaskStore {
     pub fn with_clock(now_ms: PersistenceClock) -> Self {
         Self {
             now_ms,
+            recovery: RecoveryFence::default(),
             journal_fold_guard: Mutex::new(()),
             inner: Mutex::new(HashMap::new()),
             attempt_locators: Mutex::new(HashMap::new()),
@@ -1576,8 +1636,168 @@ impl HarvestAuditStore for MemoryTaskStore {
     }
 }
 
+impl MemoryTaskStore {
+    #[allow(clippy::too_many_arguments)]
+    fn claim_resume_attempt_with_locator_inner(
+        &self,
+        task: &TaskId,
+        cap: u32,
+        now_ms: i64,
+        expected: &TaskAttemptLocator,
+        next: &TaskAttemptLocator,
+        generation: Option<u32>,
+    ) -> Result<ResumeClaim, BridgeError> {
+        if !expected.belongs_to(task) || !next.is_direct_successor_of(expected) {
+            return Err(BridgeError::StoreFailure);
+        }
+        let _guard = self.journal_fold_guard.lock().unwrap();
+        let mut tasks = self.inner.lock().unwrap();
+        let mut locators = self.attempt_locators.lock().unwrap();
+        let mut identities = self.attempt_identities.lock().unwrap();
+        let row = tasks
+            .get_mut(task.as_str())
+            .ok_or(BridgeError::StoreFailure)?;
+        if generation.is_some() && self.recovery.claimed(task) {
+            return Err(BridgeError::StoreFailure);
+        }
+        if row.status != TaskRecordStatus::Working
+            || generation.is_some_and(|n| n != row.resume_attempts)
+            || locators.get(task.as_str()) != Some(expected)
+        {
+            return Err(BridgeError::StoreFailure);
+        }
+        if row.resume_attempts >= cap {
+            return Ok(ResumeClaim::Exhausted);
+        }
+        if identities.contains_key(next.identity.attempt_id.as_str())
+            || identities.values().any(|(execution, ordinal, _)| {
+                execution == next.identity.execution_id.as_str()
+                    && *ordinal == next.identity.ordinal
+            })
+        {
+            return Err(BridgeError::StoreFailure);
+        }
+        row.resume_attempts = row
+            .resume_attempts
+            .checked_add(1)
+            .ok_or(BridgeError::StoreFailure)?;
+        row.updated_ms = durable_retention_ms(now_ms);
+        locators.insert(task.as_str().to_string(), next.clone());
+        identities.insert(
+            next.identity.attempt_id.as_str().to_owned(),
+            (
+                next.identity.execution_id.as_str().to_owned(),
+                next.identity.ordinal,
+                task.as_str().to_owned(),
+            ),
+        );
+        if generation.is_some() {
+            self.recovery.mark_claimed(task, &next.identity.attempt_id);
+        }
+        Ok(ResumeClaim::Resumable {
+            attempt: row.resume_attempts,
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn set_terminal_sequenced_inner(
+        &self,
+        task: &TaskId,
+        operation_id: &OperationId,
+        status: TaskRecordStatus,
+        result: Option<&str>,
+        error: Option<&str>,
+        ts: i64,
+        generation: Option<u32>,
+    ) -> Result<i64, BridgeError> {
+        let _guard = self.journal_fold_guard.lock().unwrap();
+        let workflow_outcome = match status {
+            TaskRecordStatus::Completed => {
+                crate::execution_policy::WorkflowDurableOutcomeV1::Completed
+            }
+            TaskRecordStatus::Failed => crate::execution_policy::WorkflowDurableOutcomeV1::Failed,
+            TaskRecordStatus::Canceled => {
+                crate::execution_policy::WorkflowDurableOutcomeV1::Canceled
+            }
+            TaskRecordStatus::Interrupted => {
+                crate::execution_policy::WorkflowDurableOutcomeV1::Interrupted
+            }
+            TaskRecordStatus::Working => return Err(BridgeError::StoreFailure),
+        };
+        if self
+            .pending_terminal
+            .lock()
+            .unwrap()
+            .contains_key(task.as_str())
+        {
+            return Err(BridgeError::StoreFailure);
+        }
+        let artifact_ms = self.retention_now_ms();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let row = inner
+                .get_mut(task.as_str())
+                .ok_or(BridgeError::StoreFailure)?;
+            if generation.is_some_and(|n| n != row.resume_attempts || self.recovery.claimed(task))
+                || (generation.is_some() || status == TaskRecordStatus::Interrupted)
+                    && row.status != TaskRecordStatus::Working
+            {
+                return Err(BridgeError::StoreFailure);
+            }
+            Self::bump_last_artifact(row, artifact_ms);
+        }
+        let seq = self.next_seq(task.as_str());
+        {
+            let mut g = self.inner.lock().unwrap();
+            let row = g.get_mut(task.as_str()).ok_or(BridgeError::StoreFailure)?;
+            row.status = status;
+            row.result = result.map(|s| s.to_string());
+            row.error = error.map(|s| s.to_string());
+            row.updated_ms = durable_retention_ms(ts);
+        }
+        // Record the terminal seq.
+        {
+            let mut tg = self.terminal_seqs.lock().unwrap();
+            tg.insert(task.as_str().to_string(), seq);
+        }
+        // Clear all start rows for this task.
+        {
+            let mut sg = self.starts.lock().unwrap();
+            sg.retain(|(tid, _nid), _| tid != task.as_str());
+        }
+        let event = crate::orch::OrchEvent {
+            v: crate::orch::ORCH_V,
+            seq,
+            ts_ms: ts,
+            operation_id: operation_id.clone(),
+            session: None,
+            source: None,
+            kind: crate::orch::OrchEventKind::Terminal {
+                status: terminal_status_from_record(&status),
+                output: result.or(error).unwrap_or("").to_string(),
+            },
+        };
+        self.journals
+            .lock()
+            .unwrap()
+            .entry(task.as_str().to_string())
+            .or_default()
+            .push((seq, event));
+        self.workflow_evidence
+            .lock()
+            .unwrap()
+            .entry(task.as_str().to_owned())
+            .or_default()
+            .workflow_outcome = Some(workflow_outcome);
+        Ok(seq)
+    }
+}
+
 #[async_trait::async_trait]
 impl TaskStore for MemoryTaskStore {
+    fn recovery_fence(&self) -> Option<&RecoveryFence> {
+        Some(&self.recovery)
+    }
+
     async fn create(&self, rec: &TaskRecord) -> Result<(), BridgeError> {
         let _guard = self.journal_fold_guard.lock().unwrap();
         let mut g = self.inner.lock().unwrap();
@@ -1937,6 +2157,7 @@ impl TaskStore for MemoryTaskStore {
         cap: u32,
         now_ms: i64,
     ) -> Result<ResumeClaim, BridgeError> {
+        let _guard = self.journal_fold_guard.lock().unwrap();
         let mut g = self.inner.lock().unwrap();
         let row = g.get_mut(task.as_str()).ok_or(BridgeError::StoreFailure)?;
         if row.resume_attempts >= cap {
@@ -1956,48 +2177,28 @@ impl TaskStore for MemoryTaskStore {
         expected: &TaskAttemptLocator,
         next: &TaskAttemptLocator,
     ) -> Result<ResumeClaim, BridgeError> {
-        if !expected.belongs_to(task) || !next.is_direct_successor_of(expected) {
+        self.claim_resume_attempt_with_locator_inner(task, cap, now_ms, expected, next, None)
+    }
+    async fn claim_recovery_attempt(
+        &self,
+        observed: &TaskRecord,
+        cap: u32,
+        now_ms: i64,
+        expected: &TaskAttemptLocator,
+        next: &TaskAttemptLocator,
+    ) -> Result<ResumeClaim, BridgeError> {
+        if observed.status != TaskRecordStatus::Working {
             return Err(BridgeError::StoreFailure);
         }
-        let _guard = self.journal_fold_guard.lock().unwrap();
-        let mut tasks = self.inner.lock().unwrap();
-        let mut locators = self.attempt_locators.lock().unwrap();
-        let mut identities = self.attempt_identities.lock().unwrap();
-        let row = tasks
-            .get_mut(task.as_str())
-            .ok_or(BridgeError::StoreFailure)?;
-        if row.status != TaskRecordStatus::Working || locators.get(task.as_str()) != Some(expected)
-        {
-            return Err(BridgeError::StoreFailure);
-        }
-        if row.resume_attempts >= cap {
-            return Ok(ResumeClaim::Exhausted);
-        }
-        if identities.contains_key(next.identity.attempt_id.as_str())
-            || identities.values().any(|(execution, ordinal, _)| {
-                execution == next.identity.execution_id.as_str()
-                    && *ordinal == next.identity.ordinal
-            })
-        {
-            return Err(BridgeError::StoreFailure);
-        }
-        row.resume_attempts = row
-            .resume_attempts
-            .checked_add(1)
-            .ok_or(BridgeError::StoreFailure)?;
-        row.updated_ms = durable_retention_ms(now_ms);
-        locators.insert(task.as_str().to_string(), next.clone());
-        identities.insert(
-            next.identity.attempt_id.as_str().to_owned(),
-            (
-                next.identity.execution_id.as_str().to_owned(),
-                next.identity.ordinal,
-                task.as_str().to_owned(),
-            ),
-        );
-        Ok(ResumeClaim::Resumable {
-            attempt: row.resume_attempts,
-        })
+        let _boot = self.recovery.boot.lock().await;
+        self.claim_resume_attempt_with_locator_inner(
+            &observed.id,
+            cap,
+            now_ms,
+            expected,
+            next,
+            Some(observed.resume_attempts),
+        )
     }
     async fn working_tasks(&self) -> Result<Vec<TaskRecord>, BridgeError> {
         let g = self.inner.lock().unwrap();
@@ -3044,83 +3245,29 @@ impl TaskStore for MemoryTaskStore {
         error: Option<&str>,
         ts: i64,
     ) -> Result<i64, BridgeError> {
-        let _guard = self.journal_fold_guard.lock().unwrap();
-        let workflow_outcome = match status {
-            TaskRecordStatus::Completed => {
-                crate::execution_policy::WorkflowDurableOutcomeV1::Completed
-            }
-            TaskRecordStatus::Failed => crate::execution_policy::WorkflowDurableOutcomeV1::Failed,
-            TaskRecordStatus::Canceled => {
-                crate::execution_policy::WorkflowDurableOutcomeV1::Canceled
-            }
-            TaskRecordStatus::Interrupted => {
-                crate::execution_policy::WorkflowDurableOutcomeV1::Interrupted
-            }
-            TaskRecordStatus::Working => return Err(BridgeError::StoreFailure),
-        };
-        if self
-            .pending_terminal
-            .lock()
-            .unwrap()
-            .contains_key(task.as_str())
-        {
+        self.set_terminal_sequenced_inner(task, operation_id, status, result, error, ts, None)
+    }
+    async fn set_recovery_terminal(
+        &self,
+        observed: &TaskRecord,
+        operation_id: &OperationId,
+        status: TaskRecordStatus,
+        result: Option<&str>,
+        error: Option<&str>,
+        ts: i64,
+    ) -> Result<i64, BridgeError> {
+        if observed.status != TaskRecordStatus::Working {
             return Err(BridgeError::StoreFailure);
         }
-        let artifact_ms = self.retention_now_ms();
-        {
-            let mut inner = self.inner.lock().unwrap();
-            let row = inner
-                .get_mut(task.as_str())
-                .ok_or(BridgeError::StoreFailure)?;
-            if status == TaskRecordStatus::Interrupted && row.status != TaskRecordStatus::Working {
-                return Err(BridgeError::StoreFailure);
-            }
-            Self::bump_last_artifact(row, artifact_ms);
-        }
-        let seq = self.next_seq(task.as_str());
-        {
-            let mut g = self.inner.lock().unwrap();
-            let row = g.get_mut(task.as_str()).ok_or(BridgeError::StoreFailure)?;
-            row.status = status;
-            row.result = result.map(|s| s.to_string());
-            row.error = error.map(|s| s.to_string());
-            row.updated_ms = durable_retention_ms(ts);
-        }
-        // Record the terminal seq.
-        {
-            let mut tg = self.terminal_seqs.lock().unwrap();
-            tg.insert(task.as_str().to_string(), seq);
-        }
-        // Clear all start rows for this task.
-        {
-            let mut sg = self.starts.lock().unwrap();
-            sg.retain(|(tid, _nid), _| tid != task.as_str());
-        }
-        let event = crate::orch::OrchEvent {
-            v: crate::orch::ORCH_V,
-            seq,
-            ts_ms: ts,
-            operation_id: operation_id.clone(),
-            session: None,
-            source: None,
-            kind: crate::orch::OrchEventKind::Terminal {
-                status: terminal_status_from_record(&status),
-                output: result.or(error).unwrap_or("").to_string(),
-            },
-        };
-        self.journals
-            .lock()
-            .unwrap()
-            .entry(task.as_str().to_string())
-            .or_default()
-            .push((seq, event));
-        self.workflow_evidence
-            .lock()
-            .unwrap()
-            .entry(task.as_str().to_owned())
-            .or_default()
-            .workflow_outcome = Some(workflow_outcome);
-        Ok(seq)
+        self.set_terminal_sequenced_inner(
+            &observed.id,
+            operation_id,
+            status,
+            result,
+            error,
+            ts,
+            Some(observed.resume_attempts),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

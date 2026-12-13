@@ -71,7 +71,7 @@ axum = { workspace = true }
 async-trait = { workspace = true }
 bridge-acp = { path = "../../crates/bridge-acp" }
 bridge-a2a-outbound = { path = "../../crates/bridge-a2a-outbound" }
-bridge-store = { path = "../../crates/bridge-store" }
+bridge-store = { path = "../../crates/bridge-store", features = ["recovery-test-hooks"] }
 bridge-policy = { path = "../../crates/bridge-policy" }
 bridge-a2a-inbound = { path = "../../crates/bridge-a2a-inbound" }
 bridge-core = { path = "../../crates/bridge-core" }

@@ -2971,6 +2971,18 @@ impl Coordinator {
     #[doc(hidden)]
     pub async fn resume_with_cap(&self, cap: u32) -> Result<(), BridgeError> {
         self.refuse_governed_unsupported_route()?;
+        // Boot reconciliation interrupts active summaries. Never sweep a
+        // successor launched by a previous boot pass on this same store.
+        let boot = match self.task_store.recovery_fence() {
+            Some(fence) => {
+                let guard = fence.boot.lock().await;
+                if *guard {
+                    return Ok(());
+                }
+                Some(guard)
+            }
+            None => None,
+        };
         // Hidden terminal rows from a prior crash must reconcile before any
         // checkpoint scan or conservative active-summary interruption.
         if !reconcile_pending_terminal_projections(&self.detached_deps()).await {
@@ -2982,7 +2994,7 @@ impl Coordinator {
             return Err(BridgeError::StoreFailure);
         }
         if let Some(Ok(history)) = &self.workflow_history {
-            let excluded = match self
+            let mut excluded = match self
                 .task_store
                 .terminal_attempts_with_telemetry_markers()
                 .await
@@ -2996,6 +3008,9 @@ impl Coordinator {
                     return Err(BridgeError::StoreFailure);
                 }
             };
+            if let Some(fence) = self.task_store.recovery_fence() {
+                excluded.extend(fence.claimed_attempts());
+            }
             if let Err(error) = history
                 .interrupt_active_excluding(self.clock.now_ms(), &excluded)
                 .await
@@ -3014,6 +3029,11 @@ impl Coordinator {
                 // a later healthy boot can reconcile and resume safely.
                 return Err(BridgeError::StoreFailure);
             }
+        }
+        // Release before dispatch: claims also take this lock. Subsequent
+        // boot calls must not sweep history once dispatch can begin.
+        if let Some(mut done) = boot {
+            *done = true;
         }
         match self.batch_deps() {
             Some(bdeps) => {
@@ -7617,7 +7637,8 @@ mod tests {
         let graph = workflow("code-review");
         let mut workflows = HashMap::new();
         workflows.insert(graph.id.clone(), graph.clone());
-        let backend = Arc::new(FakeBackend::new(None));
+        let gate = Arc::new(Notify::new());
+        let backend = Arc::new(FakeBackend::new(Some(gate.clone())));
         let Fixture {
             coordinator,
             task_store,
@@ -7658,6 +7679,31 @@ mod tests {
             .unwrap();
 
         coordinator.resume().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while backend.prompt_calls.load(AtomicOrdering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let winner = task_store
+            .get_attempt_locator(&task)
+            .await
+            .unwrap()
+            .unwrap();
+        coordinator.resume_with_cap(1).await.unwrap();
+        assert_eq!(
+            task_store.get(&task).await.unwrap().unwrap().status,
+            TaskRecordStatus::Working
+        );
+        assert!(history
+            .attempt(&winner.identity.attempt_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .terminal
+            .is_none());
+        gate.notify_one();
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 if task_store
