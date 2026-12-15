@@ -657,6 +657,65 @@ async fn accounted_local_dispatch(
             .await
             .map_err(bridge_coordinator::Coordinator::direct_preparation_failure);
     }
+    if let Some(ctx) = routed
+        .context_id
+        .as_ref()
+        .filter(|_| admitted.is_none() && routed.fork_from.is_none())
+    {
+        let sm = srv.session_manager();
+        let overrides = routed.overrides.clone().unwrap_or_default();
+        if let Some(pin) = sm.retained_selection(ctx, &overrides).await {
+            let fp = pin.fingerprint();
+            if agent == &fp.agent
+                && fp.cwd == routed.session_cwd.as_ref().map(|c| c.as_str().to_owned())
+                && overrides
+                    .mode
+                    .as_ref()
+                    .is_none_or(|m| Some(m) == fp.config.mode.as_ref())
+            {
+                let usage = srv
+                    .coordinator()
+                    .prepare_usage_selection(
+                        owner,
+                        agent.as_str().into(),
+                        Some(fp.config.clone()),
+                        "direct",
+                        None,
+                    )
+                    .await?;
+                let result = match sm.checkout_retained(ctx, &pin, diagnostic.clone()).await {
+                    Err(error) => Err(error),
+                    Ok(turn) => {
+                        let guard = WarmCompletionGuard::finish_owner(
+                            sm.clone(),
+                            ctx.clone(),
+                            turn.generation,
+                            turn.op.clone(),
+                            turn.expiry_intent.clone(),
+                            diagnostic.clone(),
+                        );
+                        warm_local_dispatch_prepared(
+                            srv,
+                            agent,
+                            routed,
+                            diagnostic,
+                            mint_turn_id,
+                            Some((turn, guard)),
+                        )
+                        .await
+                        .expect("retained dispatch has a context")
+                    }
+                };
+                let (mut local, usage) = bridge_core::translator::settle_usage_preparation_v1(
+                    result.map_err(Into::into),
+                    usage,
+                )
+                .await?;
+                local.usage = usage;
+                return Ok(local);
+            }
+        }
+    }
     let bound_config = srv
         .bindings()
         .lock()
@@ -2733,7 +2792,12 @@ async fn stream_message(
     let mut history = None;
     let preparation = if matches!(routed.target, RouteTarget::Fanout) {
         srv.coordinator().refuse_governed_unsupported_route()
-    } else if governed && matches!(routed.target, RouteTarget::Local(_)) {
+    } else if (governed
+        || (routed.context_id.is_some()
+            && routed.fork_from.is_none()
+            && srv.coordinator().retained_chain_enabled()))
+        && matches!(routed.target, RouteTarget::Local(_))
+    {
         srv.coordinator()
             .admit_direct_attempt(
                 stream_owner.clone(),
@@ -2786,7 +2850,7 @@ async fn stream_message(
             let diagnostic = direct_diagnostic_observer();
             let srv = srv.clone();
             let prepare = async move {
-                let dispatch = accounted_local_dispatch(
+                let dispatch = Box::pin(accounted_local_dispatch(
                     &srv,
                     &agent_id,
                     &routed,
@@ -2794,7 +2858,7 @@ async fn stream_message(
                     stream_owner.clone(),
                     governed.then_some(&tx),
                     None,
-                )
+                ))
                 .await;
                 match dispatch {
                     Ok(dispatch) => {
@@ -3759,6 +3823,8 @@ fn spawn_local_producer(
     // Only unary `message/send` honours `client_watching`; a streaming turn keeps the
     // unwatched default work cutoff.
     let liveness = served_turn_liveness(&routed, false);
+    let coordinator = srv.coordinator().clone();
+    let eligible = dispatch.seed.is_none() && dispatch.injects.is_empty();
     let task = routed.task;
     let session = dispatch.session.clone();
     let mut parts = assemble_turn_parts(dispatch.seed.as_deref(), &dispatch.injects, routed.parts);
@@ -3793,13 +3859,40 @@ fn spawn_local_producer(
         let mut last_usage: Option<bridge_core::orch::UsageSnapshot> = None;
         observer.record(&bridge_core::ports::ObsEvent::TurnStarted { ctx: &obs_ctx });
 
+        let turn_meta = turn_meta.map(|m| TurnMeta {
+            liveness: liveness.clone(),
+            ..m
+        });
+        let retained = if eligible {
+            coordinator
+                .retained_prompt(turn_meta.as_ref(), history.as_ref(), &backend, &abort)
+                .await
+        } else {
+            None
+        };
+        let switching = retained.is_some();
+        let evidence_setup = if switching {
+            history
+                .as_ref()
+                .zip(turn_meta.as_ref())
+                .map_or(Ok(()), |(h, m)| {
+                    h.prepare_terminal_evidence(m.generation, &session, &m.turn_id)
+                })
+        } else {
+            Ok(())
+        };
         stage_served_turn(backend.as_ref(), &session, turn_meta, liveness).await;
         let translator = match dispatch.usage {
             Some(usage) => Translator::for_turn(backend.clone(), Some(usage)),
             None => Translator::new(), // Explicit compatibility path without installed accounting.
-        };
+        }
+        .with_retained_prompt(retained);
         if let Some(history) = history.as_mut() {
-            if let Err(error) = history.mark_prompt_dispatch().await {
+            let dispatch = match evidence_setup {
+                Ok(()) => history.mark_prompt_dispatch().await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = dispatch {
                 let failure = translator.reject_preparation(error.into()).await;
                 let _ = history
                     .finish("failed", "dispatch_barrier_failed", true, "not_needed")
@@ -3817,7 +3910,7 @@ fn spawn_local_producer(
             }
             return;
         }
-        let mut events = translator.run_observed(
+        let mut events = translator.run_observed_with_attempt_telemetry(
             backend.as_ref(),
             store.as_ref(),
             policy.as_ref(),
@@ -3827,6 +3920,20 @@ fn spawn_local_producer(
             diagnostic,
             obs_ctx.clone(),
             harvest_audit_store.clone(),
+            history.as_ref().map_or_else(
+                || {
+                    Arc::new(bridge_core::attempt_activity::NoopAttemptRecorder)
+                        as Arc<dyn bridge_core::attempt_activity::AttemptRecorder>
+                },
+                |h| h.activity_recorder(),
+            ),
+            history.as_ref().map_or_else(
+                || {
+                    Arc::new(bridge_core::terminal_evidence::SharedTurnEvidence::unsupported())
+                        as Arc<dyn bridge_core::terminal_evidence::TerminalEvidenceSink>
+                },
+                |h| h.terminal_evidence_sink(),
+            ),
         );
         let mut stream_cleanup = "unknown";
         let mut errored = false;
@@ -3941,7 +4048,7 @@ fn spawn_local_producer(
             }
         }
         if disconnected {
-            if history.is_some() && !abort.is_cancelled() {
+            if !switching && history.is_some() && !abort.is_cancelled() {
                 // A consumed stream error can sit behind a text flush (or a usage event).
                 // Poll only ready events, bounded so an endless telemetry stream cannot starve disconnect.
                 for _ in 0..2 {
@@ -5407,7 +5514,7 @@ async fn run_admitted_message(
                             output.unary_leg,
                         )
                     });
-            let dispatch = accounted_local_dispatch(
+            let dispatch = Box::pin(accounted_local_dispatch(
                 &srv,
                 &candidate_agent,
                 &routed,
@@ -5415,7 +5522,7 @@ async fn run_admitted_message(
                 supplied_identity.clone(),
                 output.tx.as_ref(),
                 admission.as_ref(),
-            )
+            ))
             .await;
             let dispatch = match dispatch {
                 Ok(d) => d,
@@ -5608,10 +5715,31 @@ async fn run_admitted_message(
                 Some((backend, _)) => usage.with_provider_poll(backend.poll_observation()),
                 None => usage,
             });
+            let retained =
+                if !fallback_active && dispatch.seed.is_none() && dispatch.injects.is_empty() {
+                    let meta = turn_meta.clone().map(|m| TurnMeta {
+                        liveness: served_turn_liveness(
+                            &routed,
+                            !output.streaming_leg && (output.tx.is_none() || output.unary_leg),
+                        ),
+                        ..m
+                    });
+                    srv.coordinator()
+                        .retained_prompt(
+                            meta.as_ref(),
+                            direct_history.as_ref(),
+                            &dispatch.backend,
+                            &abort,
+                        )
+                        .await
+                } else {
+                    None
+                };
             let translator = match usage {
                 Some(usage) => Translator::for_turn(prompt_backend.clone(), Some(usage)),
                 None => Translator::new(), // Explicit compatibility path without installed accounting.
-            };
+            }
+            .with_retained_prompt(retained);
             let mut events = translator.run_observed_with_attempt_telemetry(
                 prompt_backend.as_ref(),
                 srv.store.as_ref(),

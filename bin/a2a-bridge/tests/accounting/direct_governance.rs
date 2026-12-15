@@ -342,8 +342,23 @@ async fn r3_missing_allowance_keeps_A_and_governed_model_change_admits_B() {
                 assert!(reservations(&f).is_empty());
                 assert_eq!(sm.compaction_snapshot(&ctx).await, before);
                 assert!(f.backend.effects.lock().unwrap().is_empty());
-                f.coordinator
+                // An explicit continuation must apply the same allowance gate.
+                let refusal = f
+                    .coordinator
                     .continue_turn_with_identity(op("change-model"), owner())
+                    .await;
+                assert!(
+                    matches!(refusal,Err(BridgeError::BudgetRefused{refusal}) if refusal.reason==MissingAllowance)
+                );
+                assert_eq!(sm.compaction_snapshot(&ctx).await, before);
+                assert!(reservations(&f).is_empty());
+                assert!(f.backend.effects.lock().unwrap().is_empty());
+                // Omission alone means reuse the retained selection.
+                let inherit =
+                    OpParams::from_mcp_args(&json!({"input":"go","context":"change-model"}))
+                        .unwrap();
+                f.coordinator
+                    .continue_turn_with_identity(inherit, owner())
                     .await
                     .unwrap();
                 assert_eq!(reservations(&f)[0].candidate.model.as_deref(), Some("old"));

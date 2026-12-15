@@ -62,6 +62,29 @@ impl AgentBackend for Provider {
     fn resource_flight_v1(&self) -> Result<BackendResourceFlightV1, BridgeError> {
         Ok(BackendResourceFlightV1::LegacyV2)
     }
+    async fn rejected_turn_drained(&self, session: &SessionId, model: &str) -> bool {
+        assert_eq!(
+            self.sessions.lock().unwrap().as_slice(),
+            std::slice::from_ref(session)
+        );
+        model == "source" && self.behavior != "switch-unclean"
+    }
+    async fn reconcile_config(
+        &self,
+        session: &SessionId,
+        spec: &SessionSpec,
+    ) -> Result<bridge_core::orch::ReconcileOutcome, BridgeError> {
+        assert_eq!(
+            self.sessions.lock().unwrap().as_slice(),
+            std::slice::from_ref(session)
+        );
+        assert_eq!(spec.config.model.as_deref(), Some("economy"));
+        if self.behavior == "switch-blocked" {
+            self.configure.0.notify_one();
+            self.configure.1.notified().await;
+        }
+        Ok(bridge_core::orch::ReconcileOutcome::Applied)
+    }
     async fn configure_session(
         &self,
         session: &SessionId,
@@ -120,6 +143,22 @@ impl AgentBackend for Provider {
                 "quota_exhausted"
             },
         );
+        if self.behavior.starts_with("switch-") && self.prompts.load(Ordering::SeqCst) == 2 {
+            if self.behavior == "switch-final" {
+                obs.terminal_evidence.record_deliverable_final();
+            }
+            if self.behavior == "switch-effect" {
+                obs.activity.record(
+                    bridge_core::attempt_activity::AttemptPhase::Tool,
+                    bridge_core::attempt_activity::ActivityReason::ToolTransition,
+                    1,
+                );
+            }
+            return Err(rejected(
+                self.behavior == "switch-ambiguous",
+                "quota_exhausted",
+            ));
+        }
         match self.behavior {
             "local-cancel" => Ok(Box::pin(futures::stream::iter([Ok(Update::done(
                 "cancelled",
@@ -505,7 +544,14 @@ impl Fixture {
                         ]
                         .into()
                     },
-                    steps: candidates[1..3].to_vec(),
+                    steps: if source.starts_with("switch-") && source != "switch-cross" {
+                        vec![FallbackCandidateV1 {
+                            model: "economy".into(),
+                            ..candidates[0].clone()
+                        }]
+                    } else {
+                        candidates[1..3].to_vec()
+                    },
                 },
                 FrozenFallbackChainV1 {
                     id: "never-reroot".into(),
@@ -1215,3 +1261,138 @@ async fn governed_turn_never_falls_back() {
 
 // Deferred: C2b3 production-provider billing witness and the target protocol
 // reason in the durable aggregate (diagnostic fidelity).
+
+async fn warm_calls(f: &Fixture, ctx: &str, models: &[Option<&str>]) -> Vec<serde_json::Value> {
+    let (client, server) = tokio::io::duplex(65536);
+    let (read, write) = tokio::io::split(server);
+    let serve = bridge_mcp::serve(read, write, f.coordinator.clone());
+    let caller = async {
+        let (r, mut w) = tokio::io::split(client);
+        let mut lines = tokio::io::BufReader::new(r).lines();
+        for req in [
+            serde_json::json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}),
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        ] {
+            w.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+        }
+        lines.next_line().await.unwrap().unwrap();
+        let mut replies = vec![];
+        for (idx, model) in models.iter().enumerate() {
+            let owner = AttemptIdentity::initial().unwrap();
+            let mut args = serde_json::json!({"input":"original input","context":ctx,"execution_id":owner.execution_id.as_str(),"attempt_id":owner.attempt_id.as_str()});
+            if let Some(model) = model {
+                args["model"] = (*model).into();
+                args["effort"] = "high".into();
+            }
+            let request = serde_json::json!({"jsonrpc":"2.0","id":idx+1,"method":"tools/call","params":{"name":if idx==0 || idx==3 {"run"}else{"continue"},"arguments":args}});
+            w.write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            let reply: serde_json::Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert!(reply.get("result").is_some(), "{reply}");
+            replies.push(reply);
+        }
+        w.shutdown().await.unwrap();
+        replies
+    };
+    let (_, replies) = tokio::join!(serve, caller);
+    replies
+}
+
+#[tokio::test]
+async fn issue266_operator_switch_is_retained_and_billed() {
+    let f = Fixture::new("success", "success", false);
+    for reply in warm_calls(&f, "warm-operator", &[None, Some("economy"), None, None]).await {
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+    }
+    assert_eq!(f.providers[0].setup.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        f.rows()
+            .iter()
+            .filter(
+                |r| r.attribution.effective_model.as_deref() == Some("economy")
+                    && r.attribution.effective_effort.as_deref() == Some("high")
+                    && r.dispatched
+            )
+            .count(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn issue266_retained_chain_never_migrates_or_replays_uncertainty() {
+    for behavior in [
+        "switch-cross",
+        "switch-ambiguous",
+        "switch-unclean",
+        "switch-effect",
+        "switch-final",
+        "switch-safe",
+    ] {
+        let f = Fixture::new(behavior, "success", true);
+        let replies = warm_calls(&f, "warm-chain", &[None, None]).await;
+        assert_ne!(replies[0]["result"]["isError"], true, "{replies:?}");
+        let reply = &replies[1];
+        let safe = behavior == "switch-safe";
+        assert_eq!(
+            reply["result"]["isError"] != true,
+            safe,
+            "{behavior} {reply}"
+        );
+        assert_eq!(*f.spawns.lock().unwrap(), ["source"]);
+        assert_eq!(f.providers[0].setup.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            f.providers[0].prompts.load(Ordering::SeqCst),
+            2 + usize::from(safe)
+        );
+        assert_eq!(f.rows().len(), 2 + usize::from(safe));
+        if safe {
+            assert_eq!(content(reply)["context"], "warm-chain");
+            assert!(f
+                .rows()
+                .iter()
+                .any(
+                    |r| r.attribution.effective_model.as_deref() == Some("economy")
+                        && r.dispatched
+                        && r.finalized
+                ));
+        }
+    }
+}
+
+#[tokio::test]
+async fn issue266_cancel_while_applying_target_never_polls_it() {
+    let f = Fixture::new("switch-blocked", "success", true);
+    let ctx = ContextId::parse("warm-cancel").unwrap();
+    let sm = &f.coordinator.session_manager;
+    let cancel = async {
+        f.providers[0].configure.0.notified().await;
+        assert_eq!(sm.status(&ctx).await.unwrap().state, "reconciling");
+        sm.cancel(&ctx).await.unwrap();
+        f.providers[0].configure.1.notify_one();
+    };
+    let (replies, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(warm_calls(&f, "warm-cancel", &[None, None]), cancel)
+    })
+    .await
+    .unwrap();
+    assert_eq!(content(&replies[1])["stop_reason"], "canceled");
+    assert_eq!(f.providers[0].prompts.load(Ordering::SeqCst), 2);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let rows = f.rows();
+            if rows.iter().any(|r| {
+                r.attribution.effective_model.as_deref() == Some("economy")
+                    && !r.dispatched
+                    && r.finalized
+            }) && sm.status(&ctx).await.is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("canceled switch must settle the undispatched target and expire the session");
+}

@@ -297,6 +297,11 @@ pub struct AdvertisedEffort {
     pub levels: Vec<String>,
 }
 
+pub(crate) fn effort_current(opts: &[SessionConfigOption]) -> Option<String> {
+    find_select(opts, Cat::ThoughtLevel, &["effort", "reasoning_effort"])
+        .map(|(_, current, _)| current)
+}
+
 pub fn effort_opt(opts: &[SessionConfigOption]) -> Option<AdvertisedEffort> {
     find_select(opts, Cat::ThoughtLevel, &["effort", "reasoning_effort"]).map(
         |(config_id, _current, values)| AdvertisedEffort {

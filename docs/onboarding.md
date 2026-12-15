@@ -335,6 +335,52 @@ A disconnect during a fresh checkout releases its configuration claim. `CancelTa
 running warm turn uses its context, generation and operation to reach the owning agent,
 including when another agent is the default.
 
+### Changing a model on a warm context
+
+Send the next turn to the same agent and context with a new model, effort, or both.
+For example, with an idle context named `review` and a model advertised by its agent:
+
+```sh
+a2a-bridge submit --context review --agent codex --model "$MODEL" --effort high --input followup.md
+```
+
+Keep the same working directory and mode. A2A uses the message metadata keys
+`a2a-bridge.model` and `a2a-bridge.effort`. In an MCP connection, pass `model` and
+`effort` alongside `context` and `input` to `continue`. Omitted selections inherit the
+context's last confirmed values. A successful switch reuses the session, including its
+history and tool state. Concurrent checkouts see a busy context during the change.
+
+Host ACP relies on the live session's configuration options and their returned current
+values, or on a successful legacy `session/set_model` acknowledgement where applicable.
+The legacy acknowledgement provides no independent readback. A catalog listing alone
+does not prove live switching support. A rejected, unconfirmed or timed-out change can
+expire the session. If reseeding is required, start a new context with the history you need.
+
+To declare an automatic switch, list the target in the agent's `fallback_models`
+and add a chain. Replace the example identifiers with exact advertised model IDs.
+
+```toml
+# In the existing [[agents]] entry for "reviewer"
+model = "model-a"
+fallback_models = ["model-b"]
+
+[[routing.chains]]
+id = "reviewer-capacity"
+source = { agent = "reviewer", model = "model-a" }
+causes = ["quota_exhausted"]
+steps = [{ agent = "reviewer", model = "model-b" }]
+```
+
+For a retained direct turn, a declared fallback chain can advance to another model of
+the **same agent** only after a matching typed prompt rejection before a stream opens.
+The bridge requires affirmative non-acceptance, no observed effects, a drained turn on
+the original session, unchanged authority and a confirmed model change. Each candidate
+gets its own usage record. Failed prompts can retain pending actuals. Once a stream
+opens, even a quota error cannot trigger replay. Ordinary ACP prompt RPC errors after
+dispatch are therefore ineligible. The automatic path requires accounting and durable
+history and excludes installed budget policies, forks, pending seed or injected input,
+and adapters without a live cleanup check. It never migrates the conversation.
+
 ### Forking a warm context: `a2a-bridge.fork_from`
 
 Build one warm conversation once, then branch it into many independent ones that each start with the same

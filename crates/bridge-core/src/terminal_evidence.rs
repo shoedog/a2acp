@@ -542,6 +542,11 @@ impl WorkflowTurnEvidenceCollector {
             }
             EvidenceCapability::Unsupported => {}
         }
+        self.attach(sink.clone());
+        sink
+    }
+
+    pub(crate) fn attach(&self, sink: std::sync::Arc<SharedTurnEvidence>) {
         if let Ok(mut state) = self.state.lock() {
             if state.turns.len()
                 < usize::try_from(TerminalEvidenceCounts::MAX_REACHED).unwrap_or(usize::MAX)
@@ -554,7 +559,6 @@ impl WorkflowTurnEvidenceCollector {
                 state.overflowed = true;
             }
         }
-        sink
     }
 
     pub fn single_turn(
