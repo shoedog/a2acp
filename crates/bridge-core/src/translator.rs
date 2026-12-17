@@ -359,6 +359,7 @@ struct TurnCaptureV1 {
 }
 
 pub struct Translator {
+    transcript: Option<Arc<crate::handoff::Transcript>>,
     retained: Option<Arc<dyn RetainedPrompt>>,
     max_chunk: usize,
     capture: Option<Arc<TurnCaptureV1>>,
@@ -384,12 +385,18 @@ fn default_turn_context(task: &TaskId, session: &SessionId) -> crate::ports::Tur
 }
 
 impl Translator {
+    pub fn with_transcript(mut self, transcript: Option<Arc<crate::handoff::Transcript>>) -> Self {
+        self.transcript = transcript;
+        self
+    }
+
     pub fn with_retained_prompt(mut self, retained: Option<Arc<dyn RetainedPrompt>>) -> Self {
         self.retained = retained;
         self
     }
     pub fn new() -> Self {
         Self {
+            transcript: None,
             retained: None,
             max_chunk: 1200,
             capture: None,
@@ -501,12 +508,15 @@ impl Translator {
         terminal_evidence: Arc<dyn crate::terminal_evidence::TerminalEvidenceSink>,
     ) -> Pin<Box<dyn Stream<Item = Result<Event, AccountingFailureV1>> + Send + 'a>> {
         let max_chunk = self.max_chunk;
+        let transcript = self.transcript.clone();
         let retained = self.retained.clone();
         let mut turn_context = turn_context;
         let capture = self.capture.clone();
         Box::pin(async_stream::try_stream! {
             let mut observers = BackendObservers::diagnostic_only(diagnostic)
                 .with_attempt_telemetry(activity, terminal_evidence.clone());
+            let recording=transcript.as_ref().map(|log|log.start(&parts));
+            if let Some(log)=transcript{ observers.rich=Some(log); }
             let mut stream = match capture {
                 Some(capture) => {
                     let envelope = {
@@ -540,6 +550,7 @@ impl Translator {
                 match item {
                     Ok(Update::Text(t)) => {
                         saw_text_delta = true;
+                        if let Some(r)=&recording {r.assistant(&t);}
                         artifact_text.push_str(&t);
                         acc.push_str(&t);
                         // Flush as many full chunks as the accumulator allows.
@@ -554,6 +565,7 @@ impl Translator {
                         if !t.is_empty() {
                             observers.terminal_evidence.record_deliverable_final();
                         }
+                        if let Some(r)=&recording {r.assistant(&t);}
                         artifact_text.push_str(&t);
                         acc.push_str(&t);
                         while acc.chars().count() >= max_chunk {
@@ -619,6 +631,7 @@ impl Translator {
                             harvest_audit_store.as_ref(),
                         )
                         .await.map_err(BridgeError::from)?;
+                        if let Some(r)=&recording {r.end(if cancelled {"cancelled"} else {"completed"});}
                         yield Event::artifact(committed.effective_body);
                         // A cancelled Done drives a terminal Canceled outcome so the
                         // local-backend producer reports Canceled (not Completed) to the

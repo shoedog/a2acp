@@ -417,6 +417,15 @@ impl Fixture {
                     }
                     .into(),
                 );
+                if target == "handoff" {
+                    entry.model = Some(format!("provider-{name}/model"));
+                    if name == "last" {
+                        entry.mode = Some("full-access".into());
+                    }
+                    if name == "other" {
+                        entry.args.push("--more-tools".into());
+                    }
+                }
                 entry.cwd = Some(scope.display().to_string());
                 entry
             })
@@ -445,7 +454,7 @@ impl Fixture {
                 .iter()
                 .position(|x| *x == name)
                 .unwrap();
-            if index > 0 && index < 3 {
+            if index > 0 && index < 3 && target != "handoff" {
                 assert!(
                     cleaned.load(Ordering::SeqCst) > 0,
                     "successor preceded checked cleanup"

@@ -441,6 +441,20 @@ impl InboundServer {
         }
 
         let context_id = context_id_from_params(params)?;
+        let handoff_from = source_context(params, "a2a-bridge.handoff_from")?;
+        if handoff_from.is_some()
+            && (fork_from.is_some()
+                || context_id.is_none()
+                || task_meta.agent.is_none()
+                || task_meta.skill.is_some()
+                || (!default_route_deferred
+                    && !matches!(&target,RouteTarget::Local(id) if Some(id)==task_meta.agent.as_ref()))
+                || self.coordinator().has_budget_policy())
+        {
+            return Err(BridgeError::InvalidRequest {
+                field: "a2a-bridge.handoff_from",
+            });
+        }
         if context_id.is_some()
             && !matches!(target, RouteTarget::Local(_) | RouteTarget::Workflow(_))
         {
@@ -505,6 +519,7 @@ impl InboundServer {
             prompt_id,
             context_id,
             fork_from,
+            handoff_from,
             agent_explicit: task_meta.agent.is_some() || task_meta.skill.is_some(),
             session_cwd,
             liveness,
@@ -556,6 +571,7 @@ struct RoutedCall {
     /// (`context_id`, always set with it) forks. Honored only on the Local route; never forwarded to
     /// a peer (delegation sends no request metadata at all).
     fork_from: Option<ContextId>,
+    handoff_from: Option<ContextId>,
     /// Whether the request named its agent or skill. A fork that did not takes its source's agent
     /// rather than the registry default.
     agent_explicit: bool,
@@ -664,56 +680,80 @@ async fn accounted_local_dispatch(
     {
         let sm = srv.session_manager();
         let overrides = routed.overrides.clone().unwrap_or_default();
-        if let Some(pin) = sm.retained_selection(ctx, &overrides).await {
-            let fp = pin.fingerprint();
-            if agent == &fp.agent
-                && fp.cwd == routed.session_cwd.as_ref().map(|c| c.as_str().to_owned())
-                && overrides
-                    .mode
-                    .as_ref()
-                    .is_none_or(|m| Some(m) == fp.config.mode.as_ref())
-            {
-                let usage = srv
-                    .coordinator()
-                    .prepare_usage_selection(
-                        owner,
-                        agent.as_str().into(),
-                        Some(fp.config.clone()),
-                        "direct",
-                        None,
-                    )
-                    .await?;
-                let result = match sm.checkout_retained(ctx, &pin, diagnostic.clone()).await {
-                    Err(error) => Err(error),
-                    Ok(turn) => {
-                        let guard = WarmCompletionGuard::finish_owner(
-                            sm.clone(),
-                            ctx.clone(),
-                            turn.generation,
-                            turn.op.clone(),
-                            turn.expiry_intent.clone(),
-                            diagnostic.clone(),
-                        );
-                        warm_local_dispatch_prepared(
-                            srv,
-                            agent,
-                            routed,
-                            diagnostic,
-                            mint_turn_id,
-                            Some((turn, guard)),
-                        )
-                        .await
-                        .expect("retained dispatch has a context")
-                    }
-                };
-                let (mut local, usage) = bridge_core::translator::settle_usage_preparation_v1(
-                    result.map_err(Into::into),
-                    usage,
+        let selected = if let Some(source) = &routed.handoff_from {
+            let plan = sm
+                .plan_handoff(
+                    routed.auth.caller_id(),
+                    source,
+                    ctx,
+                    agent,
+                    Some(&overrides),
+                    routed.session_cwd.as_ref(),
                 )
                 .await?;
-                local.usage = usage;
-                return Ok(local);
-            }
+            Some((plan.config().clone(), futures::future::Either::Left(plan)))
+        } else {
+            sm.retained_selection(ctx, &overrides)
+                .await
+                .filter(|pin| {
+                    let fp = pin.fingerprint();
+                    agent == &fp.agent
+                        && fp.cwd.as_deref() == routed.session_cwd.as_ref().map(SessionCwd::as_str)
+                        && overrides
+                            .mode
+                            .as_ref()
+                            .is_none_or(|m| Some(m) == fp.config.mode.as_ref())
+                })
+                .map(|pin| {
+                    (
+                        pin.fingerprint().config.clone(),
+                        futures::future::Either::Right(pin),
+                    )
+                })
+        };
+        if let Some((config, selection)) = selected {
+            let usage = srv
+                .coordinator()
+                .prepare_usage_selection(owner, agent.as_str().into(), Some(config), "direct", None)
+                .await?;
+            let turn = match selection {
+                futures::future::Either::Left(plan) => {
+                    Box::pin(sm.checkout_handoff(plan, diagnostic.clone())).await
+                }
+                futures::future::Either::Right(pin) => {
+                    sm.checkout_retained(ctx, &pin, diagnostic.clone()).await
+                }
+            };
+            let result = match turn {
+                Err(error) => Err(error),
+                Ok(turn) => {
+                    let guard = WarmCompletionGuard::finish_owner(
+                        sm.clone(),
+                        ctx.clone(),
+                        turn.generation,
+                        turn.op.clone(),
+                        turn.expiry_intent.clone(),
+                        diagnostic.clone(),
+                    );
+                    warm_local_dispatch_prepared(
+                        srv,
+                        agent,
+                        routed,
+                        diagnostic,
+                        mint_turn_id,
+                        Some((turn, guard)),
+                    )
+                    .await
+                    .expect("retained dispatch has a context")
+                }
+            };
+            let (mut local, usage) = bridge_core::translator::settle_usage_preparation_v1(
+                result.map_err(Into::into),
+                usage,
+            )
+            .await?;
+            local.usage = usage;
+            return Ok(local);
         }
     }
     let bound_config = srv
@@ -2567,6 +2607,22 @@ async fn jsonrpc(
         m if m == methods::LIST_TASKS => list_tasks(srv, headers, id, params).await,
         "AttemptStatus" => attempt_status_rpc(srv, headers, id, params).await,
         "TaskLiveness" => task_liveness_rpc(srv, headers, id, params).await,
+        "SessionHandoffPreview" => {
+            let (auth, ctx) = match authenticate_headers(&srv, &headers)
+                .and_then(|a| context_id_arg(&params).map(|c| (a, c)))
+            {
+                Ok(pair) => pair,
+                Err(e) => return bridge_err_to_jsonrpc(id, &e),
+            };
+            match srv
+                .session_manager()
+                .handoff_preview(&ctx, auth.caller_id())
+                .await
+            {
+                Ok(seed) => jsonrpc_ok(id, json!({"seed":seed})),
+                Err(e) => bridge_err_to_jsonrpc(id, &e),
+            }
+        }
         "SessionStatus" => session_status(srv, headers, id, params).await,
         "SessionInject" => session_inject(srv, headers, id, params).await,
         "SessionPermit" => session_permit(srv, headers, id, params).await,
@@ -2793,6 +2849,7 @@ async fn stream_message(
     let preparation = if matches!(routed.target, RouteTarget::Fanout) {
         srv.coordinator().refuse_governed_unsupported_route()
     } else if (governed
+        || routed.handoff_from.is_some()
         || (routed.context_id.is_some()
             && routed.fork_from.is_none()
             && srv.coordinator().retained_chain_enabled()))
@@ -3827,7 +3884,12 @@ fn spawn_local_producer(
     let eligible = dispatch.seed.is_none() && dispatch.injects.is_empty();
     let task = routed.task;
     let session = dispatch.session.clone();
-    let mut parts = assemble_turn_parts(dispatch.seed.as_deref(), &dispatch.injects, routed.parts);
+    let mut parts = served_parts(
+        routed.handoff_from.is_some(),
+        dispatch.seed.as_deref(),
+        &dispatch.injects,
+        routed.parts,
+    );
     let backend = dispatch.backend;
     let turn_meta = dispatch.turn_meta;
     let prefix_capability = backend.prefix_attestation_capability();
@@ -3881,12 +3943,17 @@ fn spawn_local_producer(
         } else {
             Ok(())
         };
+        let history_log = coordinator
+            .session_manager
+            .transcript(routed.auth.caller_id(), turn_meta.as_ref())
+            .await;
         stage_served_turn(backend.as_ref(), &session, turn_meta, liveness).await;
         let translator = match dispatch.usage {
             Some(usage) => Translator::for_turn(backend.clone(), Some(usage)),
             None => Translator::new(), // Explicit compatibility path without installed accounting.
         }
-        .with_retained_prompt(retained);
+        .with_retained_prompt(retained)
+        .with_transcript(history_log);
         if let Some(history) = history.as_mut() {
             let dispatch = match evidence_setup {
                 Ok(()) => history.mark_prompt_dispatch().await,
@@ -5215,7 +5282,11 @@ async fn unary_message(
             Err(error) => return bridge_err_to_jsonrpc(id, &error),
         };
         let target = match srv.route.route(&task_meta) {
-            Ok(target @ RouteTarget::Local(_)) => target,
+            Ok(RouteTarget::Local(agent))
+                if routed.handoff_from.is_none() || Some(&agent) == task_meta.agent.as_ref() =>
+            {
+                RouteTarget::Local(agent)
+            }
             Ok(_) => {
                 let route_error = BridgeError::InvalidRequest {
                     field: "deferred default route",
@@ -5639,7 +5710,8 @@ async fn run_admitted_message(
             .await;
             // cancel-tokens F2: the per-turn abort token (a force-reset cancels it).
             let abort = dispatch.abort.clone();
-            let mut parts = assemble_turn_parts(
+            let mut parts = served_parts(
+                routed.handoff_from.is_some(),
                 dispatch.seed.as_deref(),
                 &dispatch.injects,
                 routed.parts.clone(),
@@ -5739,7 +5811,12 @@ async fn run_admitted_message(
                 Some(usage) => Translator::for_turn(prompt_backend.clone(), Some(usage)),
                 None => Translator::new(), // Explicit compatibility path without installed accounting.
             }
-            .with_retained_prompt(retained);
+            .with_retained_prompt(retained)
+            .with_transcript(
+                srv.session_manager()
+                    .transcript(routed.auth.caller_id(), turn_meta.as_ref())
+                    .await,
+            );
             let mut events = translator.run_observed_with_attempt_telemetry(
                 prompt_backend.as_ref(),
                 srv.store.as_ref(),
@@ -6227,7 +6304,10 @@ async fn run_admitted_message(
         "status": status_chunks,
     });
     // A forked turn names the context it started, which the caller may not have chosen.
-    if let (Some(_), Some(ctx)) = (&routed.fork_from, &routed.context_id) {
+    if let (Some(_), Some(ctx)) = (
+        routed.fork_from.as_ref().or(routed.handoff_from.as_ref()),
+        &routed.context_id,
+    ) {
         result["task"]["contextId"] = json!(ctx.as_str());
     }
     jsonrpc_ok(id, result)
@@ -6992,12 +7072,39 @@ async fn cancel_admitted_task(srv: Arc<InboundServer>, id: Value, task: TaskId) 
     )
 }
 
+fn served_parts(
+    handoff: bool,
+    seed: Option<&str>,
+    injects: &[bridge_core::domain::QueuedInject],
+    base: Vec<Part>,
+) -> Vec<Part> {
+    if !handoff {
+        return assemble_turn_parts(seed, injects, base);
+    }
+    let mut parts = assemble_turn_parts(None, injects, base);
+    if let Some(text) = seed {
+        parts.insert(
+            0,
+            Part {
+                text: text.to_owned(),
+            },
+        );
+    }
+    parts
+}
+
 fn authorize_headers(srv: &InboundServer, headers: &HeaderMap) -> Result<(), BridgeError> {
+    authenticate_headers(srv, headers).map(|_| ())
+}
+fn authenticate_headers(
+    srv: &InboundServer,
+    headers: &HeaderMap,
+) -> Result<AuthContext, BridgeError> {
     let inbound = match bearer_token(headers) {
         Some(t) => InboundRequest::with_token(&t),
         None => InboundRequest::anon(),
     };
-    srv.auth.authorize(&inbound).map(|_| ())
+    srv.auth.authorize(&inbound)
 }
 
 fn context_id_arg(params: &Value) -> Result<ContextId, BridgeError> {
@@ -7776,23 +7883,17 @@ fn context_id_from_params(params: &Value) -> Result<Option<ContextId>, BridgeErr
 /// `a2a-bridge.fork_from` from `message.metadata`: the context whose agent session the request's new
 /// context forks. Absent → `None`; present but not a valid context id → `InvalidRequest`.
 fn fork_from_params(params: &Value) -> Result<Option<ContextId>, BridgeError> {
-    let Some(raw) = params
-        .get("message")
-        .and_then(|m| m.get("metadata"))
-        .and_then(|md| md.get("a2a-bridge.fork_from"))
-    else {
-        return Ok(None);
-    };
-    raw.as_str()
-        .ok_or(BridgeError::InvalidRequest {
-            field: "a2a-bridge.fork_from",
+    source_context(params, "a2a-bridge.fork_from")
+}
+fn source_context(params: &Value, field: &'static str) -> Result<Option<ContextId>, BridgeError> {
+    params
+        .pointer("/message/metadata")
+        .and_then(|m| m.get(field))
+        .map(|v| {
+            let raw = v.as_str().ok_or(BridgeError::InvalidRequest { field })?;
+            ContextId::parse(raw).map_err(|_| BridgeError::InvalidRequest { field })
         })
-        .and_then(|s| {
-            ContextId::parse(s).map_err(|_| BridgeError::InvalidRequest {
-                field: "a2a-bridge.fork_from",
-            })
-        })
-        .map(Some)
+        .transpose()
 }
 
 /// Whether the request's `a2a-bridge.cwd` is a well-formed path that lies outside `allowed_root`
@@ -15913,6 +16014,7 @@ mod tests {
             prompt_id: None,
             context_id: Some(context.clone()),
             fork_from: None,
+            handoff_from: None,
             agent_explicit: false,
             session_cwd: None,
             liveness: Default::default(),
@@ -15980,6 +16082,7 @@ mod tests {
             prompt_id: None,
             context_id: Some(context.clone()),
             fork_from: None,
+            handoff_from: None,
             agent_explicit: false,
             session_cwd: None,
             liveness: Default::default(),
@@ -16041,6 +16144,7 @@ mod tests {
             prompt_id: None,
             context_id: Some(context.clone()),
             fork_from: None,
+            handoff_from: None,
             agent_explicit: false,
             session_cwd: None,
             liveness: Default::default(),
@@ -16157,6 +16261,7 @@ mod tests {
             prompt_id: None,
             context_id: Some(ContextId::parse("ready-usage-disconnect").unwrap()),
             fork_from: None,
+            handoff_from: None,
             agent_explicit: false,
             session_cwd: None,
             liveness: Default::default(),
@@ -16311,6 +16416,7 @@ mod tests {
             prompt_id: None,
             context_id: Some(ContextId::parse("streaming-pre-cancel").unwrap()),
             fork_from: None,
+            handoff_from: None,
             agent_explicit: false,
             session_cwd: None,
             liveness: Default::default(),
@@ -16386,6 +16492,7 @@ mod tests {
             prompt_id: None,
             context_id: Some(ContextId::parse("streaming-disconnect").unwrap()),
             fork_from: None,
+            handoff_from: None,
             agent_explicit: false,
             session_cwd: None,
             liveness: Default::default(),
@@ -16490,6 +16597,7 @@ mod tests {
             prompt_id: None,
             context_id: Some(ContextId::parse("streaming-no-usage-disconnect").unwrap()),
             fork_from: None,
+            handoff_from: None,
             agent_explicit: false,
             session_cwd: None,
             liveness: Default::default(),
@@ -16622,6 +16730,7 @@ mod tests {
             prompt_id: None,
             context_id: Some(ContextId::parse("send-err").unwrap()),
             fork_from: None,
+            handoff_from: None,
             agent_explicit: false,
             session_cwd: None,
             liveness: Default::default(),

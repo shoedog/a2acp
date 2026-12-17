@@ -55,6 +55,7 @@ pub mod fixed_grace_timer;
 pub mod fs_custody;
 pub mod governance;
 pub mod graph;
+pub mod handoff;
 pub mod harvest;
 pub mod ids;
 #[cfg(unix)]
