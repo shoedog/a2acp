@@ -7,6 +7,26 @@ release (see [`docs/adr/`](docs/adr/) for the full architectural record).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-16
+
+### Added
+
+- Select Google Antigravity with `init --agents antigravity`. The bridge runs
+  `agy acp` using the host CLI login and settings. Existing defaults are unchanged.
+- Switch models within eligible warm ACP sessions (#266) and preview or transfer
+  a conversation between compatible ACP agents with `--handoff-from` (#267).
+
+### Fixed
+
+- Route warm cancellation to the owning turn and bound session setup (#275).
+- Fence recovery claims and terminal writes against concurrent or stale owners (#261).
+
+### Verification
+
+- The Antigravity host smoke passed on Apple silicon with `agy` 1.5.31.
+  The full pinned matrix, floating canaries and live container prompts were
+  not rerun for this release. See [compatibility](docs/compatibility.md).
+
 ## [0.4.0] - 2026-12-11
 
 ### Changed

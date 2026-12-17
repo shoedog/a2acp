@@ -69,6 +69,26 @@ fake adapter. With the option on, one served fixed-`PONG` turn passed on codex-a
 serve; one `prism-mcp` instead of two, freed about 60 s after release), and the codex host lane of the
 2026-10-13 provider refresh below passed on codex-acp 2.2.2 with the option on.
 
+## Antigravity host verification — 2026-12-16 (bridge 0.5.0)
+
+**PASS** on macOS arm64 with native `agy acp` 1.5.31, cached sign-in and CLI defaults.
+The release-mode candidate discovered 20 models. The catalog reported
+`gemini-4-neon-high` as current. The fixed smoke issued one prompt and returned
+exactly `PONG` with `completed`, `end_turn` and zero tool events. Release and
+retirement completed. The model was unpinned. This checks the default route only.
+
+Doctor found the native executable but could not establish npm package ownership.
+SHA-256 values for the local probe follow.
+
+- CLI `e130e3cffb6889ae5ecde7e156f88d1cad228d453c9ee1992970f64865998dd8`
+- Bridge `8b2a28c9ae71677a6595fe2e14dd2d56c78da998f544d874e42c231ee5d8e6cb`
+- Smoke report `1bd1e492608a2acab5fa2939e5fe316b7875cdb9ea26f78b930f865072d92a6f`
+
+Live container, workflow, MCP prompt and cross-provider handoff status remains
+**UNKNOWN** for Antigravity. No container image or existing harness pin changed.
+To disable the integration, remove the optional agent and its `agy` allowlist
+entry after moving any default or workflow references to another agent.
+
 ## Operator verification — 2026-12-12 (bridge 0.4.0)
 
 The release binary from PR #278 (main tree `fc541b7a`, binary SHA-256

@@ -192,6 +192,8 @@ Both SDK versions are pinned (`Cargo.lock` committed).
 ## Configuration
 
 Run `a2a-bridge init` to scaffold a working `a2a-bridge.toml` (+ prompts), or hand-write one.
+For [Google Antigravity](docs/onboarding.md#google-antigravity), use
+`a2a-bridge init --agents antigravity` after signing in to `agy`.
 Bare `a2a-bridge`/`serve` reads `./a2a-bridge.toml` and now **errors** (with an `init` hint) if
 it's missing — `init` is the only thing that writes a config:
 

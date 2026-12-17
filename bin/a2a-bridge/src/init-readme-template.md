@@ -23,7 +23,8 @@ Each `[[agents]]` entry is one CLI the bridge drives over ACP (or, for
 
 | agent  | command            | auth                        |
 |--------|--------------------|-----------------------------|
-| kiro   | `kiro-cli acp`     | none (local default)        |
+| kiro   | `kiro-cli acp`     | `kiro-cli login` if needed |
+| antigravity (opt-in) | `agy acp` | Sign in with `agy` before starting the bridge |
 | codex  | `codex-acp`        | codex login                 |
 | claude | `claude-agent-acp` | claude subscription / login |
 | api    | (HTTP)             | `OPENAI_API_KEY` env var     |

@@ -51,7 +51,7 @@ at start; invalid reloads retain both the previous registry and its mappings.
 
 ```sh
 # Scaffold a working multi-agent config + the review prompts into your project.
-a2a-bridge init --dir .            # all four agents (kiro, codex, claude, api)
+a2a-bridge init --dir .            # default agents (kiro, codex, claude, api)
 # or a subset:
 a2a-bridge init --dir . --agents kiro,codex
 
@@ -82,7 +82,8 @@ Each `[[agents]]` entry is one backend:
 
 | agent  | `cmd`              | auth                          |
 |--------|--------------------|-------------------------------|
-| kiro   | `kiro-cli` `["acp"]` | none (local default)        |
+| kiro   | `kiro-cli` `["acp"]` | `kiro-cli login` if needed |
+| antigravity | `agy` `["acp"]` | Sign in with `agy`, then use `pre_authenticated = true` |
 | codex  | `codex-acp`        | `codex login` + `pre_authenticated = true` |
 | claude | `claude-agent-acp` | claude subscription / login   |
 | opencode | `opencode` `["acp"]` | OpenCode/provider credential + `pre_authenticated = true` |
@@ -91,6 +92,40 @@ Each `[[agents]]` entry is one backend:
 Set `pre_authenticated = true` when an ACP process already has credentials from its host profile or a
 mounted auth file. This prevents the bridge from invoking an advertised interactive login method during
 startup. Do not combine it with `auth_method`, which explicitly asks the bridge to authenticate.
+
+#### Google Antigravity
+
+Install the [Antigravity CLI with ACP](https://antigravity.google/docs/cli/acp/).
+Check `agy acp --help` and sign in interactively with `agy` under the same OS account
+that will run the bridge. The bridge launches the CLI over stdio and reuses its host
+profile, tools and settings. No Python SDK is needed. Use trusted workspaces.
+
+In a fresh directory, run the following checks before starting the server.
+
+```sh
+a2a-bridge init --agents antigravity
+a2a-bridge validate --config a2a-bridge.toml
+a2a-bridge doctor --config a2a-bridge.toml --json
+a2a-bridge models --config a2a-bridge.toml --agent antigravity --json
+```
+
+For an existing config, add `agy` to the registry's explicit `allowed_cmds` list
+and append this entry. Keep any other agents and your current default.
+
+```toml
+[[agents]]
+id = "antigravity"
+cmd = "agy"
+args = ["acp"]
+pre_authenticated = true
+```
+
+Use that config with `serve`, local CLI workflows or an external controller's
+`mcp` process. Ensure the launching process can find `agy` on its PATH.
+Leave model, effort and mode unset for CLI defaults. For overrides, use values
+advertised by the local catalog. Discovery alone does not verify a prompt.
+
+#### Codex session titles
 
 Set `rename_new_sessions = true` on a `cmd = "codex-acp"` entry (host, `:ro` reader or `container_rw`)
 to stop the codex adapter from starting its title-generation thread. Left alone, the adapter starts a

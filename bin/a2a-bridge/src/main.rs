@@ -8114,11 +8114,12 @@ const INIT_PROMPTS: &[(&str, &str)] = &[
 
 const INIT_README: &str = include_str!("init-readme-template.md");
 
-/// The four agents `init` knows how to scaffold. `acp_cmd` is `Some` for process
+/// The agents `init` knows how to scaffold. `acp_cmd` is `Some` for process
 /// (ACP) agents — those go into `allowed_cmds`; `None` for the non-process `api` agent.
-fn known_init_agents() -> [(&'static str, Option<&'static str>); 4] {
+fn known_init_agents() -> [(&'static str, Option<&'static str>); 5] {
     [
         ("kiro", Some("kiro-cli")),
+        ("antigravity", Some("agy")),
         ("codex", Some("codex-acp")),
         ("claude", Some("claude-agent-acp")),
         ("api", None),
@@ -8130,8 +8131,16 @@ fn known_init_agents() -> [(&'static str, Option<&'static str>); 4] {
 /// provider-appropriate defaults.
 fn agent_fragment(name: &str) -> &'static str {
     match name {
+        "antigravity" => r#"
+# Sign in with agy before starting the bridge. Reuse the CLI profile and defaults.
+[[agents]]
+id = "antigravity"
+cmd = "agy"
+args = ["acp"]
+pre_authenticated = true
+"#,
         "kiro" => {
-            "\n# kiro: zero-auth local default (kiro-cli acp). ACP SDK 1.x can discover Kiro's\n# native model list, but cannot apply Kiro model pins unless the catalog marks\n# the agent `model_configurable: true`; leave model unpinned by default.\n[[agents]]\nid   = \"kiro\"\ncmd  = \"kiro-cli\"\nargs = [\"acp\"]\n"
+            "\n# kiro: local default (kiro-cli acp). Sign in with kiro-cli login if needed. ACP SDK 1.x can discover Kiro's\n# native model list, but cannot apply Kiro model pins unless the catalog marks\n# the agent `model_configurable: true`; leave model unpinned by default.\n[[agents]]\nid   = \"kiro\"\ncmd  = \"kiro-cli\"\nargs = [\"acp\"]\n"
         }
         "codex" => {
             "\n# codex: default code reviews use Sol/xhigh with a hard read-only sandbox. Run `codex login`\n# first; the existing login is ambient, so the bridge must not restart browser auth.\n[[agents]]\nid    = \"codex\"\ncmd   = \"codex-acp\"\npre_authenticated = true\nmodel = \"gpt-5.6-sol\"\neffort = \"xhigh\"\nmode = \"read-only\"\nargs = [\"-c\", \"sandbox_mode=\\\"read-only\\\"\", \"-c\", \"approval_policy=\\\"never\\\"\"]\n"
@@ -8351,17 +8360,18 @@ fn build_init_config(
 }
 
 const INIT_USAGE: &str = "\
-usage: a2a-bridge init [--dir <path>] [--agents kiro,codex,claude,api] [--default <id>] [--force]
+usage: a2a-bridge init [--dir <path>] [--agents <csv>] [--default <id>] [--force]
 
 Scaffold a working a2a-bridge.toml + prompts/*.md + README-a2a-bridge.md + a .a2a-bridge/ store
 dir into --dir (default: .). The ONLY thing that writes an a2a-bridge.toml — `serve`/`mcp`
 now hard-error on a missing config instead of auto-writing one.
   --dir <path>    destination directory (default: .)
-  --agents <csv>  comma-separated agent ids to include (default: kiro,codex,claude,api)
+  --agents <csv>  comma-separated agent ids (default: kiro,codex,claude,api)
+                  add antigravity to use an existing agy login over ACP
   --default <id>  override the top-level default agent (must be among --agents)
   --force         overwrite existing managed files (refuses by default)";
 
-/// `a2a-bridge init [--dir <path>] [--agents kiro,codex,claude,api] [--default <id>] [--force]`
+/// `a2a-bridge init [--dir <path>] [--agents <csv>] [--default <id>] [--force]`
 fn init_cmd(args: &[String]) -> Result<(), BoxError> {
     let dir = PathBuf::from(flag(args, "--dir").unwrap_or("."));
     let agents_csv = flag(args, "--agents")
@@ -8381,9 +8391,10 @@ fn init_cmd(args: &[String]) -> Result<(), BoxError> {
     }
     for a in &selected {
         if !known.iter().any(|(n, _)| n == a) {
-            return Err(
-                format!("init: unknown agent {a:?} (known: kiro, codex, claude, api)").into(),
-            );
+            return Err(format!(
+                "init: unknown agent {a:?} (known: kiro, codex, claude, api, antigravity)"
+            )
+            .into());
         }
     }
 
@@ -18036,6 +18047,41 @@ esac
         assert!(!build_init_config(&codex_only, None)
             .unwrap()
             .contains("[[workflows]]"));
+    }
+
+    #[test]
+    fn init_antigravity_uses_native_acp_and_cached_login_only_when_selected() {
+        for selection in [Some("antigravity"), Some("antigravity,kiro"), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut args = vec!["--dir".into(), dir.path().display().to_string()];
+            if let Some(ids) = selection {
+                args.extend(["--agents".into(), ids.into()]);
+            }
+            init_cmd(&args).unwrap();
+            let raw = std::fs::read_to_string(dir.path().join("a2a-bridge.toml")).unwrap();
+            let snap = config::RegistryConfig::parse(&raw)
+                .unwrap()
+                .into_snapshot()
+                .unwrap();
+            let entry = snap.entries.iter().find(|e| e.id.as_str() == "antigravity");
+            assert_eq!(
+                snap.allowed_cmds.iter().any(|c| c == "agy"),
+                selection.is_some()
+            );
+            assert_eq!(entry.is_some(), selection.is_some());
+            if let Some(entry) = entry {
+                assert_eq!(entry.cmd.as_deref(), Some("agy"));
+                assert_eq!(entry.args, ["acp"]);
+                assert!(entry.pre_authenticated && entry.auth_method.is_none());
+                assert!(entry.model.is_none() && entry.mode.is_none() && entry.effort.is_none());
+            }
+            let default = if selection == Some("antigravity") {
+                "antigravity"
+            } else {
+                "kiro"
+            };
+            assert!(raw.contains(&format!("default = {default:?}")));
+        }
     }
 
     #[test]
