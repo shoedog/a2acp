@@ -759,3 +759,151 @@ async fn issue266_served_switch_persists_across_turns() {
         assert_eq!(*f.spawns.lock().unwrap(), ["source"]);
     }
 }
+
+async fn transfer(router: axum::Router, method: &str, from: &str, to: &str, agent: &str) -> String {
+    use tower::ServiceExt;
+    let owner = AttemptIdentity::initial().unwrap();
+    let request = serde_json::json!({"jsonrpc":"2.0","id":1,"method":method,"params":{"message":{
+        "text":"next action","taskId":owner.execution_id.as_str(),"contextId":to,
+        "metadata":{"a2a-bridge.agent":agent,"a2a-bridge.handoff_from":from,
+        "a2a-bridge.execution_id":owner.execution_id.as_str(),"a2a-bridge.attempt_id":owner.attempt_id.as_str()}
+    }}});
+    let res = router
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/")
+                .header("content-type", "application/json")
+                .header("A2A-Version", "1.0")
+                .body(axum::body::Body::from(request.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    String::from_utf8(
+        axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap()
+}
+
+async fn handoff_control(router: axum::Router, method: &str, context: &str) -> serde_json::Value {
+    use tower::ServiceExt;
+    let request = serde_json::json!({
+        "jsonrpc":"2.0","id":1,"method":method,"params":{"contextId":context}
+    });
+    let response = router
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/")
+                .header("content-type", "application/json")
+                .header("A2A-Version", "1.0")
+                .body(axum::body::Body::from(request.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn issue267_explicit_handoff_seeds_new_session_and_keeps_source() {
+    for method in ["SendMessage", "SendStreamingMessage"] {
+        let f = Fixture::new("success", "handoff", false);
+        let router = f.server().router();
+        let owner = AttemptIdentity::initial().unwrap();
+        let first = Fixture::served_on(router.clone(), method, &owner, Some("old")).await;
+        assert!(first.contains("answer"), "{first}");
+        let preview = handoff_control(router.clone(), "SessionHandoffPreview", "old").await;
+        let reply = transfer(router.clone(), method, "old", "new", "target").await;
+        assert!(reply.contains("answer"), "{reply}");
+        let inputs = f.providers[1].inputs.lock().unwrap().clone();
+        assert_eq!(inputs.len(), 1);
+        let seed = &inputs[0][0].text;
+        assert_eq!(
+            preview["result"]["seed"].as_str(),
+            Some(seed.as_str()),
+            "{preview}"
+        );
+        let duplicate = transfer(router.clone(), method, "old", "new", "target").await;
+        assert!(!duplicate.contains("answer"), "{duplicate}");
+        assert_eq!(f.providers[1].prompts.load(Ordering::SeqCst), 1);
+        for expected in [
+            "handoff",
+            "goal",
+            "decisions",
+            "current_state",
+            "open_items",
+            "transcript",
+            "original input",
+            "answer",
+        ] {
+            assert!(seed.contains(expected), "{expected} missing from {seed}");
+        }
+        assert_eq!(inputs[0].last().unwrap().text, "next action");
+        let rows = f.rows();
+        assert_eq!(rows.len(), 2);
+        assert_ne!(
+            rows[0].attribution.run_attempt,
+            rows[1].attribution.run_attempt
+        );
+        assert!(rows
+            .iter()
+            .any(|r| r.attribution.agent == "target" && r.dispatched && r.finalized));
+        let again = Fixture::served_on(
+            router.clone(),
+            method,
+            &AttemptIdentity::initial().unwrap(),
+            Some("old"),
+        )
+        .await;
+        assert!(again.contains("answer"), "{again}");
+        assert_eq!(f.providers[0].setup.load(Ordering::SeqCst), 1);
+        let cleared = handoff_control(router.clone(), "SessionClear", "old").await;
+        assert!(cleared.get("result").is_some(), "{cleared}");
+        let after = handoff_control(router.clone(), "SessionHandoffPreview", "old").await;
+        assert!(after.get("error").is_some(), "{after}");
+        let target = handoff_control(router, "SessionHandoffPreview", "new").await;
+        assert!(target["result"]["seed"]
+            .as_str()
+            .unwrap()
+            .contains("next action"));
+    }
+}
+
+#[tokio::test]
+async fn issue267_refusals_never_prompt_or_reuse_targets() {
+    let f = Fixture::new("success", "handoff", false);
+    let router = f.server().router();
+    let method = "SendMessage";
+    let first = Fixture::served_on(
+        router.clone(),
+        method,
+        &AttemptIdentity::initial().unwrap(),
+        Some("old"),
+    )
+    .await;
+    assert!(first.contains("answer"));
+    for (from, to, agent) in [
+        ("old", "new", "last"),
+        ("old", "new", "other"),
+        ("missing", "new", "target"),
+        ("old", "old", "target"),
+        ("old", "new", "source"),
+        ("", "new", "target"),
+    ] {
+        let reply = transfer(router.clone(), method, from, to, agent).await;
+        assert!(!reply.contains("answer"), "{reply}");
+    }
+    assert_eq!(f.providers[1].setup.load(Ordering::SeqCst), 0);
+    assert_eq!(f.providers[0].prompts.load(Ordering::SeqCst), 1);
+    assert_eq!(*f.spawns.lock().unwrap(), ["source"]);
+}

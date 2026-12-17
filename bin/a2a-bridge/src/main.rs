@@ -213,7 +213,7 @@ SUBCOMMANDS:
                       operation lock, pinned root, live-consumer probe, git state + containment).
                       --build-targets | --clones [--dry-run] [--disposition-list <f>]
                       [--config <f>] [--json]
-  submit              Send a unary message.  [skill] --input <file> [--context <id>] [--fork-from <id>] [--agent <id>] [--model <m>] [--effort <e>] [--mode <m>] [--cwd <dir>]
+  submit              Send a unary message.  [skill] --input <file> [--context <id>] [--fork-from <id> | --handoff-from <id>] [--agent <id>] [--model <m>] [--effort <e>] [--mode <m>] [--cwd <dir>]
   task                Durable task store.  get | list | cancel | watch
   session             Warm session control.  status | release | cancel | clear | compact <contextId>
   doctor              Read-only preflight: config, agent commands/runtimes, egress, verify/review, store, MCP.  [--config <f>] [--json]
@@ -7522,7 +7522,7 @@ async fn batch_cmd(args: &[String]) -> Result<(), BoxError> {
 }
 
 const SUBMIT_USAGE: &str = "\
-usage: a2a-bridge submit [skill] --input <file> [--url <url>] [--context <id>] [--fork-from <id>]
+usage: a2a-bridge submit [skill] --input <file> [--url <url>] [--context <id>] [--fork-from <id> | --handoff-from <id>]
                          [--agent <id>] [--model <m>] [--effort <e>] [--mode <m>] [--cwd <dir>]
                          [--heartbeat-secs <n> | --no-heartbeat]
 
@@ -7531,6 +7531,7 @@ Send one unary message to a running a2a-bridge serve and print the response text
   --input <file>  message body to send (required)
   --url <url>     serve URL (default: http://127.0.0.1:8080)
   --context <id>  reuse an existing contextId (continues that warm session)
+  --handoff-from <id>  send a visible transcript and handoff note to a new --context on another --agent.
   --fork-from <id>  branch the idle warm context <id> into a NEW context that starts with a copy
                   of its history (sets a2a-bridge.fork_from). --context names the new context
                   (it must be unused); without it the server allocates one and submit prints
@@ -7579,6 +7580,22 @@ async fn submit_cmd(args: &[String]) -> Result<(), BoxError> {
     result
 }
 
+fn validate_handoff_args(args: &[String]) -> Result<(), BoxError> {
+    if args.iter().any(|a| a == "--handoff-from")
+        && (args.iter().any(|a| a == "--fork-from")
+            || ["--handoff-from", "--context", "--agent"]
+                .iter()
+                .any(|key| {
+                    args.iter().filter(|a| a == key).count() != 1
+                        || flag(args, key)
+                            .is_none_or(|v| v.trim().is_empty() || v.starts_with("--"))
+                }))
+    {
+        return Err("submit: handoff requires one --handoff-from, --context and --agent, without --fork-from".into());
+    }
+    Ok(())
+}
+
 async fn submit_cmd_inner(
     args: &[String],
     identity: &bridge_core::ids::AttemptIdentity,
@@ -7593,6 +7610,7 @@ async fn submit_cmd_inner(
     println!("attempt_id={}", identity.attempt_id.as_str());
     std::io::Write::flush(&mut std::io::stdout())
         .map_err(|error| format!("submit: cannot flush attempt locator: {error}"))?;
+    validate_handoff_args(args)?;
     let input_path = flag(args, "--input").ok_or("submit: --input <file> required")?;
     let url = flag(args, "--url").unwrap_or("http://127.0.0.1:8080");
     let text = std::fs::read_to_string(input_path)?;
@@ -7654,6 +7672,7 @@ fn submit_message(
         "--url",
         "--context",
         "--fork-from",
+        "--handoff-from",
         "--agent",
         "--model",
         "--effort",
@@ -7672,6 +7691,7 @@ fn submit_message(
     }
     for (f, key) in [
         ("--fork-from", FORK_FROM_KEY),
+        ("--handoff-from", "a2a-bridge.handoff_from"),
         ("--agent", "a2a-bridge.agent"),
         ("--model", "a2a-bridge.model"),
         ("--effort", "a2a-bridge.effort"),
@@ -7774,6 +7794,7 @@ async fn task_cmd(args: &[String]) -> Result<(), BoxError> {
 
 const SESSION_USAGE: &str = "\
 usage: a2a-bridge session status <contextId> [--url <url>]
+       a2a-bridge session handoff-preview <contextId> [--url <url>]
        a2a-bridge session release <contextId> [--url <url>]
        a2a-bridge session cancel <contextId> [--url <url>]
        a2a-bridge session clear <contextId> [--force] [--url <url>]
@@ -7784,6 +7805,7 @@ usage: a2a-bridge session status <contextId> [--url <url>]
                       [--option <id>] [--reason <text>] [--url <url>]
 
 Warm session control against a running a2a-bridge serve (default url http://127.0.0.1:8080).
+  handoff-preview         export the sensitive note and transcript seed for <contextId>
   status|release|cancel   inspect / free / abort the warm session for <contextId>
   clear                   reset to a fresh generation (--force overrides a live-turn guard)
   compact                 summarize + reset, seeding the summary as the next turn's prefix
@@ -7794,7 +7816,7 @@ async fn session_cmd(args: &[String]) -> Result<(), BoxError> {
     let sub = args
         .first()
         .map(|s| s.as_str())
-        .ok_or("session: missing subcommand (status|release|cancel|clear|compact|inject|permit)")?;
+        .ok_or("session: missing subcommand (status|handoff-preview|release|cancel|clear|compact|inject|permit)")?;
     let url = flag(args, "--url").unwrap_or("http://127.0.0.1:8080");
     let (method, params) = build_session_rpc(args)?;
     let v = rpc_call(url, method, params).await?;
@@ -7809,12 +7831,13 @@ fn build_session_rpc(args: &[String]) -> Result<(&'static str, serde_json::Value
     let sub = args
         .first()
         .map(|s| s.as_str())
-        .ok_or("session: missing subcommand (status|release|cancel|clear|compact|inject|permit)")?;
+        .ok_or("session: missing subcommand (status|handoff-preview|release|cancel|clear|compact|inject|permit)")?;
     match sub {
-        "status" | "release" | "cancel" | "clear" | "compact" => {
+        "status" | "handoff-preview" | "release" | "cancel" | "clear" | "compact" => {
             let ctx = args.get(1).cloned().ok_or("session: missing <contextId>")?;
             let method = match sub {
                 "status" => "SessionStatus",
+                "handoff-preview" => "SessionHandoffPreview",
                 "release" => "SessionRelease",
                 "cancel" => "SessionCancel",
                 "clear" => "SessionClear",
@@ -19601,6 +19624,32 @@ The command prints schemas, templates, and validates input.
         assert!(catalog["a"].fork);
         super::mask_fork_for_worktrees(&mut catalog, true);
         assert!(catalog.values().all(|c| !c.fork));
+    }
+
+    #[test]
+    fn issue267_cli_handoff_and_preview() {
+        let args = "--input brief --context dest --agent target --handoff-from old"
+            .split_whitespace()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        super::validate_handoff_args(&args).unwrap();
+        assert!(super::validate_handoff_args(&args[..7]).is_err());
+        assert!(super::validate_handoff_args(&args[4..]).is_err());
+        let msg = super::submit_message(
+            &args,
+            &bridge_core::ids::AttemptIdentity::initial().unwrap(),
+            "continue".into(),
+            false,
+        );
+        assert_eq!(msg["metadata"]["a2a-bridge.handoff_from"], "old");
+        assert!(msg["metadata"].get("a2a-bridge.skill").is_none());
+        assert_eq!(
+            super::build_session_rpc(&["handoff-preview".into(), "old".into()]).unwrap(),
+            (
+                "SessionHandoffPreview",
+                serde_json::json!({"contextId":"old"})
+            )
+        );
     }
 
     /// `submit --fork-from` sets the bridge-private fork key, names the new context with

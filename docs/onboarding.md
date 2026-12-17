@@ -381,6 +381,40 @@ dispatch are therefore ineligible. The automatic path requires accounting and du
 history and excludes installed budget policies, forks, pending seed or injected input,
 and adapters without a live cleanup check. It never migrates the conversation.
 
+### Handing work to a different provider
+
+Use a matching CLI and server with handoff support. An older server can ignore unfamiliar metadata.
+For example, configure two local ACP agents, `go-source` and `go-target`, with the same OpenCode
+launcher, arguments and permissions, but different provider/model defaults. Start the conversation
+on the source, then inspect the export before choosing whether to send it.
+
+```bash
+a2a-bridge submit --agent go-source --context design-a --input brief.md
+a2a-bridge session handoff-preview design-a
+a2a-bridge submit --handoff-from design-a --agent go-target --context design-b --input next.md
+```
+
+The preview (`SessionHandoffPreview` with `contextId`) returns the proposed seed. Keep it private.
+User text, assistant replies, paths and tool previews may contain secrets. Preview and submission
+take independent snapshots, so keep the source idle between them. A shared server identity counts
+as one caller. Use a trusted server and send history only to providers allowed to see it.
+
+The next request starts a separate, independently accounted warm session. Its first part contains
+a short extractive note and the recorded transcript. The final part is your new instruction.
+The note quotes the first request, explicit decisions, latest answer and next steps when available.
+It requires no summary prompt. Check it for omissions. The source stays usable. No live tools,
+permissions, hidden reasoning, raw provider envelopes or full tool outputs move across.
+Only the current generation is captured in memory. Clear, compaction, expiry, release or restart
+can discard that history. An export over 128 KiB or 2,048 recorded events is refused.
+
+For unary or streaming sends, set `message.metadata["a2a-bridge.handoff_from"]`, an explicit
+`a2a-bridge.agent` and an unused `message.contextId`. You can also specify `a2a-bridge.model`.
+The source must be idle, owned by the same caller and free of pending injections or seeds.
+The target inherits its working directory. Launcher, sandbox and mounts, configured directories,
+mode, MCP configuration and authentication posture must match. Different launchers such as
+Claude Code and Codex are ineligible. Direct API routes, extensions, forks, skills, workflows,
+fan-out, budget-governed turns and automatic fallback are outside this path.
+
 ### Forking a warm context: `a2a-bridge.fork_from`
 
 Build one warm conversation once, then branch it into many independent ones that each start with the same

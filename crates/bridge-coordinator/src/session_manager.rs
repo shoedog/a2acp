@@ -191,7 +191,173 @@ impl RetainedSelection {
     }
 }
 
+/// An immutable transcript snapshot and the one target entry allowed to receive it.
+/// The source is read under its idle lock, never released or changed.
+pub struct HandoffPlan {
+    entry: Arc<bridge_core::domain::AgentEntry>,
+    config: bridge_core::domain::EffectiveConfig,
+    cwd: Option<SessionCwd>,
+    target: ContextId,
+    seed: String,
+}
+impl HandoffPlan {
+    pub fn config(&self) -> &bridge_core::domain::EffectiveConfig {
+        &self.config
+    }
+}
+
+enum CheckoutPin<'a> {
+    Retained(&'a RetainedSelection),
+    Handoff(Box<HandoffPlan>),
+}
+
+impl SessionManager {
+    pub async fn transcript(
+        &self,
+        caller: &bridge_core::ids::CallerId,
+        meta: Option<&bridge_core::permission::TurnMeta>,
+    ) -> Option<Arc<bridge_core::handoff::Transcript>> {
+        let m = meta?;
+        let tab = self.by_context.lock().await;
+        let h = tab.get(&m.context_id)?;
+        if h.op.as_ref() != Some(&m.op)
+            || h.generation.get() != m.generation
+            || h.state != SessionState::Running
+        {
+            return None;
+        }
+        h.history
+            .as_ref()
+            .filter(|(_, t)| t.claim(caller))
+            .map(|(_, t)| t.clone())
+    }
+
+    fn handoff_source<'a>(
+        &self,
+        tab: &'a SessionTable,
+        source: &ContextId,
+    ) -> Result<&'a WarmHandle, BridgeError> {
+        let h = tab.get(source).ok_or(BridgeError::SessionNotFound)?;
+        if h.state != SessionState::Idle
+            || !h.turn_aborts.is_empty()
+            || h.pending_seed.is_some()
+            || !h.pending_injects.is_empty()
+        {
+            return Err(BridgeError::HandleBusy);
+        }
+        if h.lease.is_retired()
+            || self.clock.now_instant().duration_since(h.last_used) >= self.idle_ttl
+        {
+            return Err(BridgeError::SessionExpired);
+        }
+        Ok(h)
+    }
+    pub async fn handoff_preview(
+        &self,
+        source: &ContextId,
+        caller: &bridge_core::ids::CallerId,
+    ) -> Result<String, BridgeError> {
+        let tab = self.by_context.lock().await;
+        let h = self.handoff_source(&tab, source)?;
+        h.history
+            .as_ref()
+            .ok_or(BridgeError::SessionNotFound)?
+            .1
+            .seed(caller)
+    }
+    pub async fn plan_handoff(
+        &self,
+        caller: &bridge_core::ids::CallerId,
+        source: &ContextId,
+        target: &ContextId,
+        agent: &AgentId,
+        overrides: Option<&AgentOverride>,
+        cwd: Option<&SessionCwd>,
+    ) -> Result<HandoffPlan, BridgeError> {
+        use bridge_core::domain::AgentKind;
+        let denied = BridgeError::ConfigMismatch {
+            field: "handoff authority",
+        };
+        if !self.registry.supports_admitted_resolution() {
+            return Err(denied);
+        }
+        let entry = self
+            .registry
+            .entry_snapshot(agent)
+            .ok_or_else(|| denied.clone())?;
+        let config = effective_config(&entry, overrides);
+        let tab = self.by_context.lock().await;
+        if tab.contains_key(target) || tab.tombstone(target).is_some() {
+            return Err(BridgeError::InvalidRequest {
+                field: "handoff target already in use",
+            });
+        }
+        let h = self.handoff_source(&tab, source)?;
+        let (from, history) = h.history.as_ref().ok_or_else(|| denied.clone())?;
+        // A different model/provider can be reached through the same ACP
+        // launcher. Never infer equal tool authority just from a mode name.
+        if h.agent == *agent
+            || from.kind != AgentKind::Acp
+            || entry.kind != from.kind
+            || entry.cmd != from.cmd
+            || entry.args != from.args
+            || entry.sandbox != from.sandbox
+            || entry.cwd != from.cwd
+            || entry.session_cwd != from.session_cwd
+            || entry.mcp != from.mcp
+            || entry.mcp_delivery != from.mcp_delivery
+            || !entry.extensions.is_empty()
+            || !from.extensions.is_empty()
+            || entry.auth_method != from.auth_method
+            || entry.pre_authenticated != from.pre_authenticated
+            || config.mode != h.fingerprint.config.mode
+            || cwd.is_some_and(|c| Some(c.as_str()) != h.fingerprint.cwd.as_deref())
+            || !self
+                .registry
+                .entry_snapshot(&h.agent)
+                .is_some_and(|e| Arc::ptr_eq(&e, from))
+        {
+            return Err(denied);
+        }
+        let cwd = h
+            .fingerprint
+            .cwd
+            .as_deref()
+            .map(SessionCwd::parse)
+            .transpose()?;
+        let seed = history.seed(caller)?;
+        Ok(HandoffPlan {
+            entry,
+            config,
+            cwd,
+            target: target.clone(),
+            seed,
+        })
+    }
+
+    pub async fn checkout_handoff(
+        &self,
+        plan: HandoffPlan,
+        observer: Arc<dyn DiagnosticObserver>,
+    ) -> Result<WarmTurn, BridgeError> {
+        self.checkout_turn_inner(
+            &plan.target.clone(),
+            plan.entry.id.clone(),
+            None,
+            plan.cwd.clone(),
+            observer,
+            Some(CheckoutPin::Handoff(Box::new(plan))),
+        )
+        .await
+        .0
+    }
+}
+
 struct WarmHandle {
+    history: Option<(
+        Arc<bridge_core::domain::AgentEntry>,
+        Arc<bridge_core::handoff::Transcript>,
+    )>,
     #[allow(dead_code)] // surfaced by handle ops in later slices
     id: SessionHandleId,
     agent: AgentId,
@@ -1372,9 +1538,16 @@ impl SessionManager {
         }
         let fp = &selection.intended;
         let cwd = fp.cwd.as_deref().map(SessionCwd::parse).transpose()?;
-        self.checkout_turn_inner(ctx, fp.agent.clone(), None, cwd, observer, Some(selection))
-            .await
-            .0
+        self.checkout_turn_inner(
+            ctx,
+            fp.agent.clone(),
+            None,
+            cwd,
+            observer,
+            Some(CheckoutPin::Retained(selection)),
+        )
+        .await
+        .0
     }
 
     pub async fn accounting_selection(
@@ -1602,6 +1775,7 @@ impl SessionManager {
         tab.insert(
             ctx.clone(),
             WarmHandle {
+                history: None,
                 id: SessionHandleId::parse(format!("h-{n}"))?,
                 agent,
                 caps: resolved.backend.capabilities(),
@@ -1984,6 +2158,7 @@ impl SessionManager {
             tab.insert(
                 target.clone(),
                 WarmHandle {
+                    history: None,
                     id: handle_id.clone(),
                     agent,
                     caps: resolved.backend.capabilities(),
@@ -2145,6 +2320,7 @@ impl SessionManager {
         tab.insert(
             target.clone(),
             WarmHandle {
+                history: None,
                 id: SessionHandleId::parse(format!("h-{n}"))?,
                 agent,
                 caps: resolved.backend.capabilities(),
@@ -2184,7 +2360,7 @@ impl SessionManager {
         overrides: Option<AgentOverride>,
         cwd: Option<SessionCwd>,
         observer: Arc<dyn DiagnosticObserver>,
-        retained: Option<&RetainedSelection>,
+        pin: Option<CheckoutPin<'_>>,
     ) -> (Result<WarmTurn, BridgeError>, Vec<ContextId>) {
         // W1-B (verified serialization point): `by_context` used to stay held across BOTH
         // `registry.resolve()` (lazy agent spawn) and `configure_session()` on the fresh path, and
@@ -2199,6 +2375,11 @@ impl SessionManager {
         // distinguish "no handle at #1, none at #2 either" (proceed fresh, unchanged) from "a handle was
         // here at #1 but is gone at #2" (a concurrent release/reap landed in the off-lock window below —
         // must NOT fresh-mint; see the check at lock #2).
+        let (retained, handoff) = match pin {
+            Some(CheckoutPin::Retained(r)) => (Some(r), None),
+            Some(CheckoutPin::Handoff(p)) => (None, Some(p)),
+            None => (None, None),
+        };
         let mut saw_handle = false;
         {
             let mut tab = self.by_context.lock().await;
@@ -2206,6 +2387,9 @@ impl SessionManager {
                 return (Err(BridgeError::SessionExpired), Vec::new());
             }
             if let Some(h) = tab.get(ctx) {
+                if handoff.is_some() {
+                    return (Err(BridgeError::HandleBusy), Vec::new());
+                }
                 saw_handle = true;
                 if h.lease.is_retired() {
                     return (Err(BridgeError::SessionExpired), Vec::new());
@@ -2223,12 +2407,21 @@ impl SessionManager {
             }
         }
 
-        let resolved = match self.registry.resolve_observed(&agent, observer).await {
+        let resolution = match &handoff {
+            Some(p) => {
+                self.registry
+                    .resolve_admitted_observed(&p.entry, observer)
+                    .await
+            }
+            None => self.registry.resolve_observed(&agent, observer).await,
+        };
+        let resolved = match resolution {
             Ok(resolved) => resolved,
             Err(e) => return (Err(e), Vec::new()),
         };
         let eff = retained
             .map(|r| r.intended.config.clone())
+            .or_else(|| handoff.as_ref().map(|p| p.config.clone()))
             .unwrap_or_else(|| effective_config(&resolved.entry, overrides.as_ref()));
         let fp = SessionSpecFingerprint {
             agent: agent.clone(),
@@ -2249,6 +2442,14 @@ impl SessionManager {
         let mut tab = self.by_context.lock().await;
         if tab.tombstone(ctx).is_some() {
             return (Err(BridgeError::SessionExpired), Vec::new());
+        }
+        if let Some(p) = &handoff {
+            if tab.contains_key(ctx)
+                || !Arc::ptr_eq(&resolved.entry, &p.entry)
+                || resolved.lease.is_retired()
+            {
+                return (Err(BridgeError::SessionExpired), Vec::new());
+            }
         }
         if let Some(pin) = retained {
             if !tab.get(ctx).is_some_and(|h| {
@@ -2391,7 +2592,7 @@ impl SessionManager {
             }
             let cancelled_or_released = tab
                 .get(ctx)
-                .map(|h| h.expire_after_reconcile)
+                .map(|h| h.expire_after_reconcile || h.lease.is_retired())
                 .unwrap_or(true);
             let clean = matches!(outcome, Ok(Ok(ReconcileOutcome::Applied)))
                 && tab.get(ctx).is_some_and(|h| !h.lease.is_retired())
@@ -2486,6 +2687,12 @@ impl SessionManager {
         tab.insert(
             ctx.clone(),
             WarmHandle {
+                // Don't collect conversation data for unsupported routes or registries
+                // that cannot pin a handoff to the approved target entry.
+                history: (self.registry.supports_admitted_resolution()
+                    && resolved.entry.kind == bridge_core::domain::AgentKind::Acp
+                    && resolved.entry.extensions.is_empty())
+                .then(|| (resolved.entry.clone(), Arc::default())),
                 id: handle_id.clone(),
                 agent,
                 backend: resolved.backend,
@@ -2500,7 +2707,7 @@ impl SessionManager {
                 op: Some(claim.clone()),
                 turn_aborts: Vec::new(),
                 governed: None,
-                pending_seed: None,
+                pending_seed: handoff.map(|p| p.seed),
                 pending_injects: Vec::new(),
                 last_used: self.clock.now_instant(),
             },
@@ -3455,6 +3662,9 @@ impl SessionManager {
         }
         let h = tab.get_mut(ctx).expect("still_ours");
         h.backend_session = new_id;
+        if let Some((_, history)) = &mut h.history {
+            *history = Arc::default();
+        }
         h.generation = new_gen;
         h.usage = UsageSnapshot::default();
         h.op = None;
@@ -3614,6 +3824,9 @@ impl SessionManager {
         }
         let h = tab.get_mut(ctx).expect("still_ours");
         h.backend_session = new_id;
+        if let Some((_, history)) = &mut h.history {
+            *history = Arc::default();
+        }
         h.generation = new_gen;
         h.usage = UsageSnapshot::default();
         h.op = None;
