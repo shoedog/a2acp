@@ -57,6 +57,13 @@ fn projection(cli: &Cli, file_output: bool) -> Value {
     let accounting_records: Vec<String> = rows
         .iter()
         .map(|row| {
+            // Issue #211 adds `resolved_raw_model` on adapter-confirmed dispatched turns while
+            // keeping the historical pre-211 G-min.3 baseline fixture bytes untouched.
+            if output.status.success() {
+                assert_eq!(row.attribution.resolved_raw_model.as_deref(), Some("good"));
+            } else {
+                assert_eq!(row.attribution.resolved_raw_model, None);
+            }
             let raw: String = conn
                 .query_row(
                     "SELECT record_json FROM usage_attempts_v1 WHERE id=?1",
@@ -64,6 +71,13 @@ fn projection(cli: &Cli, file_output: bool) -> Value {
                     |r| r.get(0),
                 )
                 .unwrap();
+            let raw = if output.status.success() {
+                assert!(raw.contains(r#""resolved_raw_model":"good","#));
+                raw.replacen(r#""resolved_raw_model":"good","#, "", 1)
+            } else {
+                assert!(!raw.contains("resolved_raw_model"));
+                raw
+            };
             replace_identities(&raw)
                 .replace(
                     &format!(r#""started_ms":{}"#, row.started_ms),
@@ -79,6 +93,7 @@ fn projection(cli: &Cli, file_output: bool) -> Value {
             row.started_ms = 0;
             row.utc_day = 0;
             row.usage.at_ms = 0;
+            row.attribution.resolved_raw_model = None;
             serde_json::from_str(&replace_identities(&serde_json::to_string(&row).unwrap()))
                 .unwrap()
         })

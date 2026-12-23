@@ -4952,7 +4952,9 @@ impl bridge_core::task_store::TaskStore for SqliteStore {
             let mut overrun = false;
             if !row.finalized {
                 row.dispatched |= dispatched;
-                if let Some(raw) = resolved_raw_model {
+                if let Some(raw) = resolved_raw_model
+                    .and_then(bridge_core::accounting::sanitize_resolved_raw_model)
+                {
                     if row.attribution.resolved_raw_model.is_none() {
                         row.attribution.resolved_raw_model = Some(raw.to_owned());
                     }

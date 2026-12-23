@@ -116,10 +116,12 @@ pub(crate) struct Slot {
     /// the complete frozen provider-effect digest so two effective cwds can never alias.
     pub bound_backends: SyncMutex<BoundBackendMap>,
     pub retired: Arc<AtomicBool>,
-    /// Set by `spawn_retirement` once its drain loop has finished inspecting `backend`.
-    /// Prevents `resolve_bound_entry` from leaving a late-initialized backend unretired on a
-    /// slot whose retirement task has already exited.
+    /// Set by `spawn_retirement` once its drain loop has finished waiting for leases.
+    /// Paired with `backend_retire_claimed` and a `SeqCst` fence so every initialized backend is
+    /// retired exactly once: never while leased (unless grace expired), never leaked on late
+    /// initialization, and never double-retired by a racing resolver.
     pub retirement_finished: Arc<AtomicBool>,
+    pub backend_retire_claimed: Arc<AtomicBool>,
     pub leases: Arc<AtomicUsize>,
     /// Notified on every lease drop so the detached retirement task wakes the
     /// instant `leases` reaches zero (no sleep-polling).
@@ -148,6 +150,7 @@ impl Slot {
             bound_backends: SyncMutex::new(HashMap::new()),
             retired: Arc::new(AtomicBool::new(false)),
             retirement_finished: Arc::new(AtomicBool::new(false)),
+            backend_retire_claimed: Arc::new(AtomicBool::new(false)),
             leases: Arc::new(AtomicUsize::new(0)),
             lease_notify: Arc::new(Notify::new()),
             lease_acquisitions: Arc::new(AtomicU64::new(0)),
@@ -606,21 +609,33 @@ impl Registry {
             // CRUX: take the lease (fetch_add) BEFORE checking `retired`. This closes
             // the window where a concurrent retirement could observe leases==0 between
             // our retired-check and our increment, and drain the backend out from under us.
+            std::sync::atomic::fence(SeqCst);
             let lease = LeaseGuard::acquire(&slot);
             if slot.idle_retiring.load(SeqCst) {
                 // The idle watcher claimed this slot after we loaded it. Its verdict is final once
                 // the writer lock is free: swapped out (retired) or claim dropped (still live).
                 drop(lease);
                 drop(self.write_lock.lock().await);
-                if slot.retired.load(SeqCst) && initialized_here.load(SeqCst) {
-                    // Our spawn may have landed after the idle drain inspected the cell.
+                if slot.retired.load(SeqCst)
+                    && slot.retirement_finished.load(SeqCst)
+                    && !slot.backend_retire_claimed.swap(true, SeqCst)
+                {
+                    // Our spawn landed after the idle drain inspected the cell.
                     let _ = Self::retire_join_or_refuse(id, &backend).await;
                 }
                 continue;
             }
             if slot.retired.load(SeqCst) {
                 drop(lease);
-                let _ = Self::retire_join_or_refuse(id, &backend).await;
+                // Do NOT eagerly retire `backend` while `spawn_retirement` is still draining
+                // leases (a concurrent bound attempt or warm session may legitimately hold a
+                // lease on this slot). Only clean up directly if `spawn_retirement` already
+                // finished draining and did not claim retirement of this backend.
+                if slot.retirement_finished.load(SeqCst)
+                    && !slot.backend_retire_claimed.swap(true, SeqCst)
+                {
+                    let _ = Self::retire_join_or_refuse(id, &backend).await;
+                }
                 continue;
             }
             self.start_idle_watch(&slot);
@@ -628,12 +643,19 @@ impl Registry {
             let code = (!initialized_here.load(SeqCst)).then_some("backend.reused");
             Self::observe_resolve(&observer, PhaseStatus::Completed, code).await?;
             let resolved_entry = admitted.cloned().unwrap_or_else(|| {
-                self.state
-                    .load()
-                    .entries
+                let st = self.state.load();
+                if st
+                    .slots
                     .get(id)
-                    .cloned()
-                    .unwrap_or(entry_for_spawn)
+                    .is_some_and(|live| Arc::ptr_eq(live, &slot))
+                {
+                    st.entries
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| Arc::clone(&entry_for_spawn))
+                } else {
+                    entry_for_spawn
+                }
             });
             return Ok(Resolved {
                 entry: resolved_entry,
@@ -683,8 +705,11 @@ impl Registry {
         tokio::spawn(async move {
             Self::wait_for_slot_drain(&slot, grace).await;
             slot.retirement_finished.store(true, SeqCst);
+            std::sync::atomic::fence(SeqCst);
             if let Some(b) = slot.backend.get() {
-                let _ = Self::retire_join_or_refuse(&agent, b).await;
+                if !slot.backend_retire_claimed.swap(true, SeqCst) {
+                    let _ = Self::retire_join_or_refuse(&agent, b).await;
+                }
             }
             let keyed: Vec<_> = slot
                 .bound_backends
@@ -964,10 +989,11 @@ impl AgentRegistry for Registry {
 
         // `bound.lease` kept this slot pinned across the spawn, so a concurrent reload's
         // retirement task normally waits for `leases == 0`. If its grace deadline already elapsed
-        // and it finished before our spawn completed, retire this late backend immediately instead
-        // of leaking it.
+        // and it finished before our spawn completed, retire this late backend unconditionally
+        // (retire is idempotent) so neither initializer nor waiter drop can leak it.
+        std::sync::atomic::fence(SeqCst);
         if slot.retirement_finished.load(SeqCst) {
-            if initialized_here.load(SeqCst) {
+            if !slot.backend_retire_claimed.swap(true, SeqCst) {
                 let _ = Self::retire_join_or_refuse(&bound.entry.id, &backend).await;
             }
             return Err(BridgeError::SessionExpired);
@@ -989,6 +1015,21 @@ impl AgentRegistry for Registry {
         agent: &AgentId,
         lease: &dyn Lease,
     ) -> Result<Option<bridge_core::accounting::BillingSnapshotV1>, BridgeError> {
+        self.entry_and_billing_for_lease(agent, lease)
+            .map(|(_, billing)| billing)
+    }
+
+    fn entry_and_billing_for_lease(
+        &self,
+        agent: &AgentId,
+        lease: &dyn Lease,
+    ) -> Result<
+        (
+            Option<Arc<AgentEntry>>,
+            Option<bridge_core::accounting::BillingSnapshotV1>,
+        ),
+        BridgeError,
+    > {
         let state = self.state.load();
         if lease.is_retired() {
             return Err(BridgeError::SessionExpired);
@@ -1003,9 +1044,44 @@ impl AgentRegistry for Registry {
         if !matches_live_slot {
             return Err(BridgeError::SessionExpired);
         }
-        Ok(Some(bridge_core::accounting::BillingSnapshotV1::new(
-            Arc::clone(&state.billing_identities),
-        )))
+        Ok((
+            state.entries.get(agent).cloned(),
+            Some(bridge_core::accounting::BillingSnapshotV1::new(Arc::clone(
+                &state.billing_identities,
+            ))),
+        ))
+    }
+
+    async fn invalidate_bound_entry(&self, bound: &BoundEntryUseV1) {
+        let Some(slot) = bound.use_token.downcast_slot::<Slot>() else {
+            return;
+        };
+        let _guard = self.write_lock.lock().await;
+        let current = self.state.load_full();
+        let still_live = current
+            .slots
+            .get(&bound.entry.id)
+            .is_some_and(|mapped| Arc::ptr_eq(mapped, &slot))
+            && !slot.retired.load(SeqCst);
+        if !still_live {
+            return;
+        }
+        let entry = current
+            .entries
+            .get(&bound.entry.id)
+            .cloned()
+            .unwrap_or_else(|| Arc::clone(&bound.entry));
+        let mut next = current.slots.clone();
+        next.insert(bound.entry.id.clone(), Slot::new_arc(entry));
+        self.state.store(Arc::new(State {
+            generation: current.generation,
+            slots: next,
+            entries: current.entries.clone(),
+            default: current.default.clone(),
+            billing_identities: Arc::clone(&current.billing_identities),
+        }));
+        slot.retired.store(true, SeqCst);
+        Self::spawn_retirement(slot, INVALIDATE_RETIRE_GRACE);
     }
 
     fn billing_snapshot(&self) -> Option<bridge_core::accounting::BillingSnapshotV1> {
@@ -2758,7 +2834,6 @@ mod tests {
         let registry = Arc::new(Registry::new(snapshot(&["a"]), spawn).unwrap());
         let id = AgentId::parse("a").unwrap();
         let old_slot = registry.slot_arc(&id).unwrap();
-        let drain_hold = LeaseGuard::acquire(&old_slot);
         let resolving = {
             let registry = registry.clone();
             let id = id.clone();
@@ -2769,13 +2844,18 @@ mod tests {
         desired.entries[0].cmd = Some("other-cmd".into());
         desired.allowed_cmds.push("other-cmd".into());
         registry.apply(desired).await.unwrap();
+        // Wait for `spawn_retirement` to finish its empty-slot drain before releasing the late
+        // initializer so `resolve`'s race-loss cleanup path is unambiguously what runs.
+        yield_until("old slot retirement drained empty cell", || {
+            old_slot.retirement_finished.load(SeqCst)
+        })
+        .await;
         release_tx.send(()).unwrap();
 
         drop(resolving.await.unwrap().unwrap());
         await_counter("race-loss flight exposure", &exposures, 1).await;
         assert_eq!(calls.load(SeqCst), 2);
         assert_eq!(retired.load(SeqCst), 0);
-        drop(drain_hold);
     }
 
     // --- Task 5: lease-draining detached retirement ---------------------------
@@ -3573,5 +3653,213 @@ mod tests {
             billing_c.identity("a", Some("m")).map(|b| b.account_group),
             Some("acct-c".into())
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_with_observer_does_not_return_torn_entry_when_replaced_during_completion_observer(
+    ) {
+        struct BlockingCompletionObserver {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        #[async_trait::async_trait]
+        impl DiagnosticObserver for BlockingCompletionObserver {
+            async fn record(
+                &self,
+                event: bridge_core::diagnostics::DiagnosticEvent,
+            ) -> Result<(), BridgeError> {
+                if event.transition().phase() == DiagnosticPhase::Resolve
+                    && event.transition().status() == PhaseStatus::Completed
+                {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(())
+            }
+        }
+
+        let make_snap = |auth: &str| {
+            let mut e = entry("a");
+            e.auth_method = Some(auth.into());
+            RegistrySnapshot {
+                default: AgentId::parse("a").unwrap(),
+                entries: vec![e],
+                allowed_cmds: vec!["fake-cmd".into()],
+                billing_identities: vec![],
+            }
+        };
+        let spawn: ObservedSpawnFn = Arc::new(|_, _| {
+            Box::pin(async {
+                Ok(Arc::new(FakeBackend {
+                    retired: Arc::new(AtomicUsize::new(0)),
+                }) as Arc<dyn AgentBackend>)
+            })
+        });
+        let registry = Arc::new(Registry::new_observed(make_snap("auth-a"), spawn).unwrap());
+        let id = AgentId::parse("a").unwrap();
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let observer = Arc::new(BlockingCompletionObserver {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+
+        let reg_clone = Arc::clone(&registry);
+        let id_clone = id.clone();
+        let resolve_task = tokio::spawn(async move {
+            reg_clone
+                .resolve_observed(&id_clone, observer)
+                .await
+                .unwrap()
+        });
+
+        entered.notified().await;
+        // Replace slot A with slot B while `resolve_with_observer` is paused in `observe_resolve(Completed)`.
+        registry.apply(make_snap("auth-b")).await.unwrap();
+        release.notify_one();
+
+        let resolved = resolve_task.await.unwrap();
+        assert_eq!(
+            resolved.entry.auth_method.as_deref(),
+            Some("auth-a"),
+            "resolved entry must match the leased slot A, never the replacement slot B"
+        );
+        assert!(resolved.lease.is_retired());
+    }
+
+    #[tokio::test]
+    async fn ordinary_resolver_does_not_retire_backend_still_leased_by_bound_attempt() {
+        let make_snap = |auth: &str| {
+            let mut e = entry("a");
+            e.auth_method = Some(auth.into());
+            RegistrySnapshot {
+                default: AgentId::parse("a").unwrap(),
+                entries: vec![e],
+                allowed_cmds: vec!["fake-cmd".into()],
+                billing_identities: vec![],
+            }
+        };
+        let retired_a = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let spawn: ObservedSpawnFn = {
+            let retired_a = Arc::clone(&retired_a);
+            let entered = Arc::clone(&entered);
+            let release = Arc::clone(&release);
+            Arc::new(move |e, _| {
+                let retired_a = Arc::clone(&retired_a);
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                Box::pin(async move {
+                    if e.auth_method.as_deref() == Some("auth-a") {
+                        entered.notify_one();
+                        release.notified().await;
+                        Ok(Arc::new(FakeBackend { retired: retired_a }) as Arc<dyn AgentBackend>)
+                    } else {
+                        Ok(Arc::new(FakeBackend {
+                            retired: Arc::new(AtomicUsize::new(0)),
+                        }) as Arc<dyn AgentBackend>)
+                    }
+                })
+            })
+        };
+        let registry = Arc::new(Registry::new_observed(make_snap("auth-a"), spawn).unwrap());
+        let id = AgentId::parse("a").unwrap();
+
+        // Bound attempt pins slot A before reload.
+        let bound_a = registry.bind_entry_use(&id).expect("bind gen A");
+
+        // Ordinary resolver enters gen-A initializer first, while bound attempt joins it.
+        let ordinary_task = {
+            let reg = Arc::clone(&registry);
+            let id = id.clone();
+            tokio::spawn(async move { reg.resolve(&id).await.unwrap() })
+        };
+        entered.notified().await;
+        let bound_task = {
+            let reg = Arc::clone(&registry);
+            tokio::spawn(async move {
+                let resolved = reg
+                    .resolve_bound_entry(&bound_a, Arc::new(NoopDiagnosticObserver::default()))
+                    .await
+                    .unwrap();
+                (bound_a, resolved)
+            })
+        };
+        tokio::task::yield_now().await;
+
+        // Replace A with B while both resolvers wait on A's OnceCell initializer.
+        registry.apply(make_snap("auth-b")).await.unwrap();
+        release.notify_one();
+
+        let ordinary = ordinary_task.await.unwrap();
+        assert_eq!(ordinary.entry.auth_method.as_deref(), Some("auth-b"));
+        let (bound_a, resolved_a) = bound_task.await.unwrap();
+        assert_eq!(resolved_a.entry.auth_method.as_deref(), Some("auth-a"));
+
+        // Yield several times: gen-A backend MUST NOT have been retired while bound_a/resolved_a hold leases!
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            retired_a.load(SeqCst),
+            0,
+            "ordinary resolver must not prematurely retire gen-A backend while bound lease is held"
+        );
+
+        // Once bound leases drop, spawn_retirement drains and retires gen-A cleanly.
+        drop(resolved_a);
+        drop(bound_a);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while retired_a.load(SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("gen-A backend retires once bound leases drop");
+    }
+
+    #[tokio::test]
+    async fn invalidate_bound_entry_does_not_retire_healthy_replacement_slot() {
+        let make_snap = |auth: &str| {
+            let mut e = entry("a");
+            e.auth_method = Some(auth.into());
+            RegistrySnapshot {
+                default: AgentId::parse("a").unwrap(),
+                entries: vec![e],
+                allowed_cmds: vec!["fake-cmd".into()],
+                billing_identities: vec![],
+            }
+        };
+        let retired_b = Arc::new(AtomicUsize::new(0));
+        let spawn: ObservedSpawnFn = {
+            let retired_b = Arc::clone(&retired_b);
+            Arc::new(move |e, _| {
+                let retired_b = Arc::clone(&retired_b);
+                Box::pin(async move {
+                    let counter = if e.auth_method.as_deref() == Some("auth-b") {
+                        retired_b
+                    } else {
+                        Arc::new(AtomicUsize::new(0))
+                    };
+                    Ok(Arc::new(FakeBackend { retired: counter }) as Arc<dyn AgentBackend>)
+                })
+            })
+        };
+        let registry = Registry::new_observed(make_snap("auth-a"), spawn).unwrap();
+        let id = AgentId::parse("a").unwrap();
+
+        let bound_a = registry.bind_entry_use(&id).expect("bind gen A");
+        registry.apply(make_snap("auth-b")).await.unwrap();
+        let resolved_b = registry.resolve(&id).await.unwrap();
+        assert!(!resolved_b.lease.is_retired());
+
+        // Invalidating stale bound_a must be a no-op and must NOT retire healthy slot B.
+        registry.invalidate_bound_entry(&bound_a).await;
+        assert!(
+            !resolved_b.lease.is_retired(),
+            "stale gen-A invalidation must not retire replacement slot B"
+        );
+        assert_eq!(retired_b.load(SeqCst), 0);
     }
 }

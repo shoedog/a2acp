@@ -1367,9 +1367,10 @@ impl ContainerRwBackend {
             Some(observers) => inner.prompt_with_observers(session, parts, observers).await,
             None => inner.prompt(session, parts).await,
         };
-        drop(dispatch);
-        let inner_stream = match prompt_result {
-            Ok(s) => {
+        // Update cached catalog while `dispatch` is still held so concurrent `retire()` /
+        // `release_session()` cannot clear `session_catalogs` ahead of our insert.
+        match &prompt_result {
+            Ok(_) => {
                 let catalog = inner.session_catalog(session);
                 let mut catalogs = self
                     .session_catalogs
@@ -1383,13 +1384,18 @@ impl ContainerRwBackend {
                         catalogs.remove(session);
                     }
                 }
-                s
             }
-            Err(e) => {
+            Err(_) => {
                 self.session_catalogs
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(session);
+            }
+        }
+        drop(dispatch);
+        let inner_stream = match prompt_result {
+            Ok(s) => s,
+            Err(e) => {
                 if cache_miss {
                     // First-turn failure → reap + remove (no cumulative work to protect).
                     let mut warm = self.warm.lock().await;
@@ -1756,9 +1762,10 @@ impl ContainerRwBackend {
             }
             None => wi.inner.prompt(session, parts).await,
         };
-        drop(dispatch);
-        let inner_stream = match prompt_result {
-            Ok(s) => {
+        // Update cached catalog while `dispatch` is still held so concurrent `retire()` /
+        // `release_session()` cannot clear `session_catalogs` ahead of our insert.
+        match &prompt_result {
+            Ok(_) => {
                 let catalog = wi.inner.session_catalog(session);
                 let mut catalogs = self
                     .session_catalogs
@@ -1772,13 +1779,18 @@ impl ContainerRwBackend {
                         catalogs.remove(session);
                     }
                 }
-                s
             }
-            Err(e) => {
+            Err(_) => {
                 self.session_catalogs
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(session);
+            }
+        }
+        drop(dispatch);
+        let inner_stream = match prompt_result {
+            Ok(s) => s,
+            Err(e) => {
                 let mut inflight = self.inflight.lock().await;
                 if inflight.get(session).map(InflightState::generation) == Some(generation) {
                     inflight.remove(session);

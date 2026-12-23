@@ -931,6 +931,7 @@ async fn accounted_local_dispatch(
         (b.agent.clone(), b.eff.clone(), billing)
     });
     let mut fresh_bound = None;
+    let mut pinned_fork = None;
     let usage = if let Some(entry) = admitted {
         srv.coordinator()
             .prepare_usage_selection_with_billing(
@@ -956,19 +957,22 @@ async fn accounted_local_dispatch(
                     )
                     .await?
             }
-            None => match forked_selection(srv, routed).await {
+            None => match forked_selection(srv, routed).await? {
                 // A fork runs the source's effective config under the request's overrides.
-                Some((config, billing)) => {
-                    srv.coordinator()
+                Some(selection) => {
+                    let usage = srv
+                        .coordinator()
                         .prepare_usage_selection_with_billing(
                             owner,
                             agent.as_str().into(),
-                            Some(config),
+                            Some(selection.config.clone()),
                             "direct",
                             None,
-                            billing.as_ref(),
+                            selection.billing_snapshot(),
                         )
-                        .await?
+                        .await?;
+                    pinned_fork = Some(selection);
+                    usage
                 }
                 None => {
                     fresh_bound = srv.registry().bind_entry_use(agent);
@@ -1008,6 +1012,7 @@ async fn accounted_local_dispatch(
         routed,
         diagnostic.clone(),
         fresh_bound.as_ref(),
+        pinned_fork.as_ref(),
     )
     .await
     {
@@ -1056,27 +1061,13 @@ async fn forked_agent(srv: &Arc<InboundServer>, agent: &AgentId, routed: &Routed
 async fn forked_selection(
     srv: &Arc<InboundServer>,
     routed: &RoutedCall,
-) -> Option<(
-    bridge_core::domain::EffectiveConfig,
-    Option<bridge_core::accounting::BillingSnapshotV1>,
-)> {
-    let source = routed.fork_from.as_ref()?;
-    let (_, mut config, billing) = srv
-        .session_manager()
-        .accounting_selection_with_billing(source)
-        .await?;
-    if let Some(ov) = &routed.overrides {
-        if ov.model.is_some() {
-            config.model = ov.model.clone();
-        }
-        if ov.effort.is_some() {
-            config.effort = ov.effort;
-        }
-        if ov.mode.is_some() {
-            config.mode = ov.mode.clone();
-        }
-    }
-    Some((config, billing))
+) -> Result<Option<bridge_coordinator::session_manager::ForkSelection>, BridgeError> {
+    let Some(source) = routed.fork_from.as_ref() else {
+        return Ok(None);
+    };
+    srv.session_manager()
+        .fork_selection(source, routed.overrides.as_ref())
+        .await
 }
 
 /// Exact cold-route ownership. The binding's lease identifies its instance across eviction;
@@ -1546,6 +1537,11 @@ async fn resolve_configure_bind(
                     field: "fallback binding",
                 });
             }
+            if bound.is_some() {
+                return Err(BridgeError::ConfigMismatch {
+                    field: "cold binding identity",
+                });
+            }
             let session = binding.session.clone();
             let backend = binding.backend.clone();
             let bound_agent = binding.agent.clone();
@@ -1805,14 +1801,14 @@ fn obs_ctx_for_dispatch_with_turn_id(
 /// Slice 0 warm path. Returns None when the request carries no contextId (caller uses
 /// the legacy resolve_configure_bind); the SessionManager is always present (#10 slice 7).
 /// Resolves ONCE inside the manager.
-#[allow(dead_code)]
+#[cfg(test)]
 async fn warm_local_dispatch(
     srv: &Arc<InboundServer>,
     agent_id: &AgentId,
     routed: &RoutedCall,
     observer: Arc<dyn DiagnosticObserver>,
 ) -> Option<Result<LocalDispatch, BridgeError>> {
-    warm_local_dispatch_bound(srv, agent_id, routed, observer, None).await
+    warm_local_dispatch_bound(srv, agent_id, routed, observer, None, None).await
 }
 
 async fn warm_local_dispatch_bound(
@@ -1821,9 +1817,19 @@ async fn warm_local_dispatch_bound(
     routed: &RoutedCall,
     observer: Arc<dyn DiagnosticObserver>,
     bound: Option<&bridge_core::ports::BoundEntryUseV1>,
+    pinned_fork: Option<&bridge_coordinator::session_manager::ForkSelection>,
 ) -> Option<Result<LocalDispatch, BridgeError>> {
-    warm_local_dispatch_prepared_bound(srv, agent_id, routed, observer, mint_turn_id, None, bound)
-        .await
+    warm_local_dispatch_prepared_bound(
+        srv,
+        agent_id,
+        routed,
+        observer,
+        mint_turn_id,
+        None,
+        bound,
+        pinned_fork,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1837,8 +1843,17 @@ async fn warm_local_dispatch_with_turn_id_minter<F>(
 where
     F: FnOnce() -> Result<bridge_core::ids::TurnId, BridgeError>,
 {
-    warm_local_dispatch_prepared_bound(srv, agent_id, routed, observer, turn_id_minter, None, None)
-        .await
+    warm_local_dispatch_prepared_bound(
+        srv,
+        agent_id,
+        routed,
+        observer,
+        turn_id_minter,
+        None,
+        None,
+        None,
+    )
+    .await
 }
 
 async fn warm_local_dispatch_prepared<F>(
@@ -1863,10 +1878,12 @@ where
         turn_id_minter,
         prepared,
         None,
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn warm_local_dispatch_prepared_bound<F>(
     srv: &Arc<InboundServer>,
     agent_id: &AgentId,
@@ -1878,6 +1895,7 @@ async fn warm_local_dispatch_prepared_bound<F>(
         WarmCompletionGuard,
     )>,
     bound: Option<&bridge_core::ports::BoundEntryUseV1>,
+    pinned_fork: Option<&bridge_coordinator::session_manager::ForkSelection>,
 ) -> Option<Result<LocalDispatch, BridgeError>>
 where
     F: FnOnce() -> Result<bridge_core::ids::TurnId, BridgeError>,
@@ -1893,13 +1911,14 @@ where
         }
         None => match &routed.fork_from {
             Some(source) => {
-                sm.checkout_fork_turn_observed(
+                sm.checkout_fork_turn_pinned_observed(
                     source,
                     &ctx,
                     agent_id.clone(),
                     routed.overrides.clone(),
                     routed.session_cwd.clone(),
                     observer,
+                    pinned_fork,
                 )
                 .await
             }
@@ -7926,7 +7945,7 @@ async fn session_compact(
         tokio::spawn(async move {
             let _admission = admission;
             let owner = bridge_core::ids::AttemptIdentity::initial()?;
-            let snapshot_with_billing = sm.compaction_snapshot_with_billing(&ctx).await;
+            let snapshot_with_billing = sm.compaction_snapshot_with_billing(&ctx).await?;
             let (snapshot, billing) = match snapshot_with_billing {
                 Some((snapshot, billing)) => (Some(snapshot), billing),
                 None => (None, None),

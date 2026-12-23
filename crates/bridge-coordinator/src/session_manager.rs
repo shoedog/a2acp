@@ -196,11 +196,30 @@ impl RetainedSelection {
     }
 }
 
+/// Pinned source incarnation captured for an ungoverned fork before accounting preparation,
+/// so checkout refuses if the source context was released and recreated on a different
+/// backend/generation in between (Issue #212).
+#[derive(Clone)]
+pub struct ForkSelection {
+    source_handle: SessionHandleId,
+    source_generation: SessionGeneration,
+    source_slot_identity: Option<usize>,
+    pub agent: AgentId,
+    pub config: bridge_core::domain::EffectiveConfig,
+    billing: Option<bridge_core::accounting::BillingSnapshotV1>,
+}
+
+impl ForkSelection {
+    pub fn billing_snapshot(&self) -> Option<&bridge_core::accounting::BillingSnapshotV1> {
+        self.billing.as_ref()
+    }
+}
+
 /// An immutable transcript snapshot and the one target entry allowed to receive it.
 /// The source is read under its idle lock, never released or changed.
 pub struct HandoffPlan {
     entry: Arc<bridge_core::domain::AgentEntry>,
-    bound: Option<bridge_core::ports::BoundEntryUseV1>,
+    billing: Option<bridge_core::accounting::BillingSnapshotV1>,
     config: bridge_core::domain::EffectiveConfig,
     cwd: Option<SessionCwd>,
     target: ContextId,
@@ -212,9 +231,7 @@ impl HandoffPlan {
     }
 
     pub fn billing_snapshot(&self) -> Option<&bridge_core::accounting::BillingSnapshotV1> {
-        self.bound
-            .as_ref()
-            .and_then(|bound| bound.billing_snapshot())
+        self.billing.as_ref()
     }
 }
 
@@ -294,13 +311,17 @@ impl SessionManager {
         if !self.registry.supports_admitted_resolution() {
             return Err(denied);
         }
-        let bound = self.registry.bind_entry_use(agent);
-        let entry = match &bound {
-            Some(bound) => Arc::clone(&bound.entry),
-            None => self
-                .registry
-                .entry_snapshot(agent)
-                .ok_or_else(|| denied.clone())?,
+        let (entry, billing) = match self.registry.bind_entry_use(agent) {
+            Some(bound) => {
+                let billing = bound.billing_snapshot().cloned();
+                (bound.entry, billing)
+            }
+            None => (
+                self.registry
+                    .entry_snapshot(agent)
+                    .ok_or_else(|| denied.clone())?,
+                None,
+            ),
         };
         let config = effective_config(&entry, overrides);
         let tab = self.by_context.lock().await;
@@ -345,7 +366,7 @@ impl SessionManager {
         let seed = history.seed(caller)?;
         Ok(HandoffPlan {
             entry,
-            bound,
+            billing,
             config,
             cwd,
             target: target.clone(),
@@ -1449,18 +1470,21 @@ impl SessionManager {
     pub async fn compaction_snapshot_with_billing(
         &self,
         ctx: &ContextId,
-    ) -> Option<(
-        CompactionSnapshot,
-        Option<bridge_core::accounting::BillingSnapshotV1>,
-    )> {
+    ) -> Result<
+        Option<(
+            CompactionSnapshot,
+            Option<bridge_core::accounting::BillingSnapshotV1>,
+        )>,
+        BridgeError,
+    > {
         let tab = self.by_context.lock().await;
-        let h = tab.get(ctx)?;
+        let Some(h) = tab.get(ctx) else {
+            return Ok(None);
+        };
         let billing = self
             .registry
-            .billing_snapshot_for_lease(&h.agent, h.lease.as_ref())
-            .ok()
-            .flatten();
-        Some((CompactionSnapshot::from(h), billing))
+            .billing_snapshot_for_lease(&h.agent, h.lease.as_ref())?;
+        Ok(Some((CompactionSnapshot::from(h), billing)))
     }
 
     pub(crate) async fn retained_fingerprint(
@@ -1630,22 +1654,47 @@ impl SessionManager {
             .map(|h| (h.agent.clone(), h.fingerprint.config.clone()))
     }
 
-    pub async fn accounting_selection_with_billing(
+    pub async fn fork_selection(
         &self,
-        ctx: &ContextId,
-    ) -> Option<(
-        bridge_core::ids::AgentId,
-        bridge_core::domain::EffectiveConfig,
-        Option<bridge_core::accounting::BillingSnapshotV1>,
-    )> {
+        source: &ContextId,
+        overrides: Option<&AgentOverride>,
+    ) -> Result<Option<ForkSelection>, BridgeError> {
         let tab = self.by_context.lock().await;
-        let h = tab.get(ctx)?;
-        let billing = self
+        let Some(h) = tab.get(source) else {
+            return Ok(None);
+        };
+        let billing = match self
             .registry
             .billing_snapshot_for_lease(&h.agent, h.lease.as_ref())
-            .ok()
-            .flatten();
-        Some((h.agent.clone(), h.fingerprint.config.clone(), billing))
+        {
+            Ok(billing) => billing,
+            Err(BridgeError::SessionExpired) => {
+                return Err(BridgeError::ForkRefused {
+                    reason: ForkRefusal::SourceExpired,
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        let mut config = h.fingerprint.config.clone();
+        if let Some(ov) = overrides {
+            if ov.model.is_some() {
+                config.model = ov.model.clone();
+            }
+            if ov.effort.is_some() {
+                config.effort = ov.effort;
+            }
+            if ov.mode.is_some() {
+                config.mode = ov.mode.clone();
+            }
+        }
+        Ok(Some(ForkSelection {
+            source_handle: h.id.clone(),
+            source_generation: h.generation,
+            source_slot_identity: h.lease.slot_identity(),
+            agent: h.agent.clone(),
+            config,
+            billing,
+        }))
     }
 
     fn warm_turn_from_handle(
@@ -1965,9 +2014,9 @@ impl SessionManager {
                 }
             }
         }
-        let billing = self
+        let (entry, billing) = self
             .registry
-            .billing_snapshot_for_lease(&h.agent, h.lease.as_ref())?;
+            .entry_and_billing_for_lease(&h.agent, h.lease.as_ref())?;
         let claim = GovernedTurnClaim {
             sm: self.clone(),
             ctx: ctx.clone(),
@@ -1981,7 +2030,7 @@ impl SessionManager {
             fork_source: None,
             applying: false,
             attempt: None,
-            entry: self.registry.entry_snapshot(&h.agent),
+            entry,
             billing,
             armed: true,
             abort: CancellationToken::new(),
@@ -2207,6 +2256,7 @@ impl SessionManager {
     /// The fork's refusals, then the target's agent resolved exactly once. The resolved backend must
     /// be the one the source's session lives in: a registry reload since the source's first turn
     /// replaced it, and a session cannot be forked across backends.
+    #[allow(clippy::too_many_arguments)]
     async fn resolve_fork(
         &self,
         source: &ContextId,
@@ -2215,11 +2265,24 @@ impl SessionManager {
         overrides: Option<&AgentOverride>,
         cwd: Option<&SessionCwd>,
         observer: Arc<dyn DiagnosticObserver>,
+        pinned_source: Option<&ForkSelection>,
     ) -> Result<(ForkPlan, bridge_core::ports::Resolved), BridgeError> {
         // The source this fork was admitted against: resolving the agent takes time, and a source
         // released and recreated under the same id meanwhile is a different conversation.
         let admitted = {
             let tab = self.by_context.lock().await;
+            if let Some(pin) = pinned_source {
+                let matches_pin = tab.get(source).is_some_and(|h| {
+                    h.id == pin.source_handle
+                        && h.generation == pin.source_generation
+                        && h.lease.slot_identity() == pin.source_slot_identity
+                });
+                if !matches_pin {
+                    return Err(BridgeError::ForkRefused {
+                        reason: ForkRefusal::SourceExpired,
+                    });
+                }
+            }
             Self::fork_plan_locked(&tab, source, target, agent, overrides, cwd)?.source
         };
         let resolved = self.registry.resolve_observed(agent, observer).await?;
@@ -2251,6 +2314,23 @@ impl SessionManager {
         cwd: Option<SessionCwd>,
         observer: Arc<dyn DiagnosticObserver>,
     ) -> Result<WarmTurn, BridgeError> {
+        self.checkout_fork_turn_pinned_observed(
+            source, target, agent, overrides, cwd, observer, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn checkout_fork_turn_pinned_observed(
+        &self,
+        source: &ContextId,
+        target: &ContextId,
+        agent: AgentId,
+        overrides: Option<AgentOverride>,
+        cwd: Option<SessionCwd>,
+        observer: Arc<dyn DiagnosticObserver>,
+        pinned_source: Option<&ForkSelection>,
+    ) -> Result<WarmTurn, BridgeError> {
         let (plan, resolved) = self
             .resolve_fork(
                 source,
@@ -2259,6 +2339,7 @@ impl SessionManager {
                 overrides.as_ref(),
                 cwd.as_ref(),
                 observer,
+                pinned_source,
             )
             .await?;
         let backend_session = SessionId::parse(format!("ctx-{}-g0", target.as_str()))
@@ -2432,6 +2513,7 @@ impl SessionManager {
                 overrides.as_ref(),
                 cwd.as_ref(),
                 observer.clone(),
+                None,
             )
             .await?;
         let session = SessionId::parse(format!("ctx-{}-g0", target.as_str()))
@@ -2544,14 +2626,13 @@ impl SessionManager {
         }
 
         let resolution = match (&handoff, bound) {
-            (Some(p), _) => match &p.bound {
-                Some(bound) => self.registry.resolve_bound_entry(bound, observer).await,
-                None => {
-                    self.registry
-                        .resolve_admitted_observed(&p.entry, observer)
-                        .await
-                }
-            },
+            (Some(p), _) => {
+                // Handoff requires the exact admitted target entry to still be live in the
+                // registry (rejecting mode-only or replacing reloads after `plan_handoff`).
+                self.registry
+                    .resolve_admitted_observed(&p.entry, observer)
+                    .await
+            }
             (None, Some(bound)) => self.registry.resolve_bound_entry(bound, observer).await,
             (None, None) => self.registry.resolve_observed(&agent, observer).await,
         };
@@ -2584,8 +2665,13 @@ impl SessionManager {
             return (Err(BridgeError::SessionExpired), Vec::new());
         }
         if let Some(p) = &handoff {
+            let live_entry_matches = self
+                .registry
+                .entry_snapshot(&p.entry.id)
+                .is_some_and(|live| Arc::ptr_eq(&live, &p.entry));
             if tab.contains_key(ctx)
                 || !Arc::ptr_eq(&resolved.entry, &p.entry)
+                || !live_entry_matches
                 || resolved.lease.is_retired()
             {
                 return (Err(BridgeError::SessionExpired), Vec::new());
@@ -2603,7 +2689,10 @@ impl SessionManager {
             }
         }
         if let Some(h) = tab.get_mut(ctx) {
-            if h.lease.is_retired() {
+            if h.lease.is_retired()
+                || (bound.is_some()
+                    && (!Arc::ptr_eq(&h.backend, &resolved.backend) || resolved.lease.is_retired()))
+            {
                 return (Err(BridgeError::SessionExpired), Vec::new());
             }
             if h.state != SessionState::Idle {
@@ -3927,6 +4016,9 @@ impl SessionManager {
             let Some(h) = tab.get_mut(ctx) else {
                 return Ok(ResetOutcome::NotFound);
             };
+            if h.lease.is_retired() {
+                return Err(BridgeError::SessionExpired);
+            }
             if h.state != SessionState::Idle {
                 return Err(BridgeError::HandleBusy);
             }

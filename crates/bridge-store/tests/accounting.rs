@@ -1604,4 +1604,102 @@ async fn resolved_raw_model_recorded_without_mutating_effective_model_or_billing
     assert_eq!(parsed.attribution.resolved_raw_model, None);
     let reencoded = serde_json::to_string(&parsed).unwrap();
     assert!(!reencoded.contains("resolved_raw_model"));
+
+    // 3. `prompt_polled` path also records sanitized `resolved_raw_model`, while unsafe/secret/
+    //    path/oversized catalog values are rejected and never written to raw SQLite JSON.
+    let oversized = "m".repeat(300);
+    for unsafe_value in [
+        "sk-live-secret1234567890",
+        "Bearer my-secret-token",
+        "/Users/alice/private/model",
+        "bad\nmodel",
+        " model-with-space",
+        oversized.as_str(),
+    ] {
+        let attempt = service
+            .start(
+                &owner,
+                AttemptId::mint().unwrap(),
+                UsageAttributionV1 {
+                    agent: "claude".into(),
+                    effective_model: Some("opus".into()),
+                    attempt_kind: "direct".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let bad_id = attempt.id().to_owned();
+        let bad_backend = AccountingBackendV1::new(Arc::new(CatalogStubBackend {
+            raw_model: Some(unsafe_value.to_owned()),
+        }));
+        let mut stream = bad_backend
+            .prompt_accounted_v1(&session, vec![], attempt, None)
+            .await
+            .unwrap();
+        while let Some(item) = next(&mut stream).await {
+            let _ = item.unwrap();
+        }
+        // Direct store update must also reject unsafe values for defense in depth.
+        store
+            .update_usage_attempt_with_resolved_model_v1(
+                &bad_id,
+                false,
+                None,
+                true,
+                Some(unsafe_value),
+            )
+            .await
+            .unwrap();
+        let conn = rusqlite::Connection::open(usage_path(&db_path)).unwrap();
+        let raw_json: String = conn
+            .query_row(
+                "SELECT record_json FROM usage_attempts_v1 WHERE id=?1",
+                [&bad_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !raw_json.contains("resolved_raw_model") && !raw_json.contains(unsafe_value),
+            "unsafe catalog value {unsafe_value:?} leaked into SQLite JSON: {raw_json}"
+        );
+    }
+
+    // 4. `prompt_prepared_v1` with `with_provider_poll` (the `prompt_polled` path used by
+    //    workflows and served fallback) records adapter-confirmed raw model IDs.
+    let polled_observed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let polled_turn = bridge_core::translator::AccountingSelectionV1::new(
+        owner.clone(),
+        UsageAttributionV1 {
+            agent: "claude".into(),
+            effective_model: Some("opus".into()),
+            attempt_kind: "node".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .start(&service)
+    .await
+    .unwrap()
+    .with_provider_poll(polled_observed);
+    let polled_id = polled_turn.attribution().turn.clone().unwrap();
+    let polled_backend = AccountingBackendV1::new(Arc::new(CatalogStubBackend {
+        raw_model: Some("claude-opus-5-6".into()),
+    }));
+    let mut stream = polled_backend
+        .prompt_prepared_v1(&session, vec![], polled_turn.into_attempt(), None)
+        .await
+        .unwrap();
+    while let Some(item) = next(&mut stream).await {
+        let _ = item.unwrap();
+    }
+    let polled_row = load_row(&polled_id);
+    assert_eq!(
+        polled_row.attribution.effective_model.as_deref(),
+        Some("opus")
+    );
+    assert_eq!(
+        polled_row.attribution.resolved_raw_model.as_deref(),
+        Some("claude-opus-5-6")
+    );
 }

@@ -49,6 +49,69 @@ impl BillingIdentityProviderV1 for BillingSnapshotV1 {
         })
     }
 }
+/// Maximum byte length accepted for adapter-reported `resolved_raw_model` values
+/// persisted in usage attribution (matches `MAX_CATALOG_VALUE_BYTES` in compatibility/smoke).
+pub const MAX_RESOLVED_RAW_MODEL_BYTES: usize = 256;
+
+/// Validate an adapter-reported raw model ID before persisting it into durable usage
+/// attribution (Issue #211). Rejects empty/whitespace-padded, oversized, control-character,
+/// absolute-path/URL, secret-shaped, or redactor-modified strings so accidental adapter
+/// leakage can never land in the usage ledger.
+#[must_use]
+pub fn sanitize_resolved_raw_model(value: &str) -> Option<&str> {
+    if value.is_empty()
+        || value.trim() != value
+        || value.len() > MAX_RESOLVED_RAW_MODEL_BYTES
+        || value.chars().any(char::is_control)
+        || value.starts_with('/')
+        || value.starts_with("~/")
+        || value.contains('\\')
+        || value.contains("://")
+        || value.contains("-----BEGIN")
+    {
+        return None;
+    }
+    let lower = value.to_ascii_lowercase();
+    const FORBIDDEN_SUBSTRINGS: [&str; 12] = [
+        "bearer ",
+        "basic ",
+        "api_key=",
+        "api-key=",
+        "apikey=",
+        "token=",
+        "password=",
+        "passwd=",
+        "secret=",
+        "authorization=",
+        "credential=",
+        "client_secret=",
+    ];
+    if FORBIDDEN_SUBSTRINGS
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return None;
+    }
+    // Reject obvious secret-shaped token prefixes matching smoke/compatibility checks.
+    const SECRET_PREFIXES: [&str; 8] =
+        ["sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "akia", "xox"];
+    if value
+        .split(|c: char| c.is_whitespace() || c == ':' || c == '=' || c == '"' || c == '\'')
+        .any(|tok| {
+            let t = tok.to_ascii_lowercase();
+            SECRET_PREFIXES.iter().any(|prefix| t.starts_with(prefix))
+                || t.starts_with("eyj") && t.matches('.').count() >= 2
+        })
+    {
+        return None;
+    }
+    let redactor = crate::diagnostics::DiagnosticRedactor::default();
+    if redactor.sanitize_stderr_line(value, MAX_RESOLVED_RAW_MODEL_BYTES) != value {
+        return None;
+    }
+    Some(value)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageAttributionV1 {
     pub execution: Option<String>,

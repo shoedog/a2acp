@@ -121,6 +121,7 @@ struct RetainedChain {
     manager: Arc<crate::session_manager::SessionManager>,
     registry: Arc<dyn AgentRegistry>,
     entry: Arc<bridge_core::domain::AgentEntry>,
+    billing: Option<bridge_core::accounting::BillingSnapshotV1>,
     accounting: bridge_core::accounting::AccountingV1,
     history: Arc<dyn bridge_core::workflow_history::WorkflowHistoryStore>,
     owner: bridge_core::ids::AttemptIdentity,
@@ -216,7 +217,10 @@ impl bridge_core::translator::RetainedPrompt for RetainedChain {
             attr.effective_model = Some(candidate.model.clone());
             let selection = AccountingSelectionV1::new(self.owner.clone(), attr.clone())?;
             let id = selection.concrete.clone();
-            let prepared = match selection.start(&self.accounting).await {
+            let prepared = match selection
+                .start_with_billing(&self.accounting, self.billing.as_ref())
+                .await
+            {
                 Ok(p) => p,
                 Err(e) => {
                     failure.persistence = Some(e);
@@ -378,7 +382,8 @@ impl Coordinator {
             mode: config.mode.clone(),
         };
         let cwd = fp.cwd.as_deref().map(SessionCwd::parse).transpose().ok()?;
-        let entry = self.admit_served_candidate(&source, &overrides, cwd.as_ref())?;
+        let (entry, billing) =
+            self.admit_served_candidate_with_billing(&source, &overrides, cwd.as_ref())?;
         let run = bridge_core::fallback_runtime::FrozenFallbackInvocationV1::freeze(
             self.mcp_fallback.clone(),
             source,
@@ -389,6 +394,7 @@ impl Coordinator {
             manager: self.session_manager.clone(),
             registry: self.registry.clone(),
             entry,
+            billing,
             accounting: self.accounting.clone()?,
             history: self.workflow_history.as_ref()?.as_ref().ok()?.clone(),
             owner: attempt?.identity.clone(),
@@ -1420,19 +1426,23 @@ impl Coordinator {
         }
         let retained_requested = retained.is_some();
         let retained = match retained {
-            Some(ctx) => {
-                self.session_manager
-                    .accounting_selection_with_billing(ctx)
-                    .await
-            }
+            Some(ctx) => self
+                .session_manager
+                .fork_selection(ctx, None)
+                .await
+                .ok()
+                .flatten(),
             None => None,
         };
         let (agent, config, billing) = match retained {
-            Some(selection) => (
-                selection.0.as_str().to_owned(),
-                Some(selection.1),
-                selection.2,
-            ),
+            Some(selection) => {
+                let billing = selection.billing_snapshot().cloned();
+                (
+                    selection.agent.as_str().to_owned(),
+                    Some(selection.config),
+                    billing,
+                )
+            }
             None if retained_requested => ("unknown".into(), None, None),
             None => match self.registry.bind_entry_use(agent) {
                 Some(bound) => {

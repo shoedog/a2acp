@@ -74,7 +74,10 @@ impl AccountingBackendV1 {
                 let resolved_raw_model = self
                     .inner
                     .session_catalog(session)
-                    .and_then(|caps| caps.current_model);
+                    .and_then(|caps| caps.current_model)
+                    .and_then(|raw| {
+                        crate::accounting::sanitize_resolved_raw_model(&raw).map(str::to_owned)
+                    });
                 Ok(capture(stream, attempt, disconnect, resolved_raw_model))
             }
             Err(error) => {
@@ -169,7 +172,10 @@ impl AgentBackend for AccountingBackendV1 {
         let resolved_raw_model = self
             .inner
             .session_catalog(session)
-            .and_then(|caps| caps.current_model);
+            .and_then(|caps| caps.current_model)
+            .and_then(|raw| {
+                crate::accounting::sanitize_resolved_raw_model(&raw).map(str::to_owned)
+            });
         Ok(capture(stream, attempt, disconnect, resolved_raw_model))
     }
     async fn cancel(&self, session: &SessionId) -> Result<(), BridgeError> {

@@ -4326,7 +4326,7 @@ impl AcpBackend {
             model_current,
             applied_model,
             effort_folded,
-            model_unconfirmed,
+            mut model_unconfirmed,
         ) = if let Some(models) = surface.models.as_ref() {
             let (models, current, applied, folded) =
                 Self::configure_model_state(cx, agent_session_id, agent_id, models, model, effort)
@@ -4420,6 +4420,13 @@ impl AcpBackend {
                             {
                                 Ok((decision, refreshed)) => {
                                     if let Some(opts) = refreshed {
+                                        if model_unconfirmed
+                                            && model_values(&opts).is_some_and(|(_, current, _)| {
+                                                !is_blocked_model(&current)
+                                            })
+                                        {
+                                            model_unconfirmed = false;
+                                        }
                                         refreshed_opts = opts;
                                     }
                                     decision
@@ -20431,6 +20438,54 @@ mod tests {
         assert_eq!(
             catalog.current_model, None,
             "empty refreshed config_options must clear current_model rather than report stale pre-change model"
+        );
+    }
+
+    #[tokio::test]
+    async fn effort_refresh_restores_model_confirmation_after_empty_model_response() {
+        let rec = Recorder::new("agent-sess-RECONFIRMED");
+        *rec.model_config_current.lock().await = "default".to_string();
+        // Model set_config_option returns empty options (unconfirmed), then effort
+        // set_config_option returns a fresh full option list reporting current model "m".
+        rec.empty_config_response_on_set
+            .store(true, Ordering::SeqCst);
+        let flip = Arc::clone(&rec.empty_config_response_on_set);
+        let seen = Arc::clone(&rec.set_config_seen);
+        let flipper = tokio::spawn(async move {
+            // Wait for the first set_config_option (model), then re-enable refreshed options
+            // before the second set_config_option (effort) runs.
+            seen.notified().await;
+            flip.store(false, Ordering::SeqCst);
+        });
+        let backend = connect_recording(rec.clone()).await;
+        let session = bkey("bridge-RECONFIRMED");
+        backend
+            .configure_session(
+                &session,
+                &SessionSpec::from_config(EffectiveConfig {
+                    model: Some("m".to_string()),
+                    effort: Some(Effort::High),
+                    mode: None,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let mut stream = backend.prompt(&session, Vec::new()).await.unwrap();
+        while let Some(update) = stream.next().await {
+            if matches!(update.unwrap(), Update::Done { .. }) {
+                break;
+            }
+        }
+        flipper.await.unwrap();
+
+        let catalog = backend
+            .session_catalog(&session)
+            .expect("session catalog retained");
+        assert_eq!(
+            catalog.current_model.as_deref(),
+            Some("m"),
+            "subsequent non-empty effort refresh reporting current model must restore confirmation"
         );
     }
 

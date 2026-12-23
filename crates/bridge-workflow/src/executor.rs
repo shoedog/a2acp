@@ -2487,6 +2487,7 @@ enum WorkflowAttemptUse {
     Legacy {
         resolved: Resolved,
         config: EffectiveConfig,
+        bound: Option<Box<BoundEntryUseV1>>,
     },
     Bound(FrozenAttemptUse),
 }
@@ -2520,7 +2521,9 @@ impl WorkflowAttemptUse {
         legacy_cwd: Option<SessionCwd>,
     ) -> Result<(), BridgeError> {
         match self {
-            Self::Legacy { resolved, config } => {
+            Self::Legacy {
+                resolved, config, ..
+            } => {
                 resolved
                     .backend
                     .configure_session(
@@ -2549,7 +2552,10 @@ impl WorkflowAttemptUse {
 
     fn into_retry_invalidation(self, agent: &bridge_core::ids::AgentId) -> RetryInvalidation {
         match self {
-            Self::Legacy { .. } => RetryInvalidation::Legacy(agent.clone()),
+            Self::Legacy {
+                bound: Some(bound), ..
+            } => RetryInvalidation::LegacyBound(bound),
+            Self::Legacy { bound: None, .. } => RetryInvalidation::Legacy(agent.clone()),
             Self::Bound(bound) => bound.frozen.into_retry_invalidation(),
         }
     }
@@ -2557,6 +2563,7 @@ impl WorkflowAttemptUse {
 
 enum RetryInvalidation {
     Legacy(bridge_core::ids::AgentId),
+    LegacyBound(Box<BoundEntryUseV1>),
     Bound {
         bound: BoundEntryUseV1,
         effect_digest: Sha256HexV1,
@@ -2576,6 +2583,7 @@ impl RetryInvalidation {
     async fn apply(self, registry: &dyn AgentRegistry) {
         match self {
             Self::Legacy(agent) => registry.invalidate(&agent).await,
+            Self::LegacyBound(bound) => registry.invalidate_bound_entry(&bound).await,
             Self::Bound {
                 bound,
                 effect_digest,
@@ -3886,13 +3894,24 @@ impl WorkflowExecutor {
                                 }
                             } => result,
                         };
-                        resolved_result
-                            .map(|resolved| {
+                        match resolved_result {
+                            Ok(resolved) => {
                                 let mut config = node.effective_config(&resolved.entry);
                                 config.model = model.clone();
-                                WorkflowAttemptUse::Legacy { resolved, config }
-                            })
-                            .map_err(|error| (error, RetryInvalidation::Legacy(agent.clone())))
+                                Ok(WorkflowAttemptUse::Legacy {
+                                    resolved,
+                                    config,
+                                    bound: bound.map(Box::new),
+                                })
+                            }
+                            Err(error) => {
+                                let invalidation = match bound {
+                                    Some(bound) => RetryInvalidation::LegacyBound(Box::new(bound)),
+                                    None => RetryInvalidation::Legacy(agent.clone()),
+                                };
+                                Err((error, invalidation))
+                            }
+                        }
                     }
                     PreflightPrepared::Bound(frozen) => {
                         tokio::select! {
@@ -5976,11 +5995,17 @@ impl WorkflowExecutor {
                                 Ok(resolved) => resolved,
                                 Err(error) => {
                                     if retry_enabled && error.is_transient() {
+                                        let invalidation = match legacy_bound.take() {
+                                            Some(bound) => {
+                                                RetryInvalidation::LegacyBound(Box::new(bound))
+                                            }
+                                            None => RetryInvalidation::Legacy(node.agent.clone()),
+                                        };
                                         break 'attempt Attempt::Transient {
                                             err: error,
                                             usage: None,
                                             cleanup_allows_retry: true,
-                                            invalidation: RetryInvalidation::Legacy(node.agent.clone()),
+                                            invalidation,
                                         };
                                     }
                                     break 'attempt Attempt::Fatal {
@@ -5992,6 +6017,7 @@ impl WorkflowExecutor {
                                 }
                             },
                         };
+                        let preflight_ran_after_resolve = admitted_selection.is_none();
                         let decision = match admitted_selection.take() {
                             Some((config, decision))
                                 if config == node.effective_config(&resolved.entry)
@@ -6062,7 +6088,7 @@ impl WorkflowExecutor {
                                 }
                             },
                         };
-                        if decision.substituted_from.is_some() {
+                        if preflight_ran_after_resolve && decision.substituted_from.is_some() {
                             resolved = match self
                                 .registry
                                 .resolve_observed(&node.agent, diagnostic.clone())
@@ -6085,7 +6111,14 @@ impl WorkflowExecutor {
                         }
                         let mut config = node.effective_config(&resolved.entry);
                         config.model = decision.selected_model.clone();
-                        (WorkflowAttemptUse::Legacy { resolved, config }, decision)
+                        (
+                            WorkflowAttemptUse::Legacy {
+                                resolved,
+                                config,
+                                bound: legacy_bound.map(Box::new),
+                            },
+                            decision,
+                        )
                     };
                     if candidate.is_some() && cancel.is_cancelled() {
                         cleanup_tracker.record_checkout(&node.id, &session, attempt_use.backend());

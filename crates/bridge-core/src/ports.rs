@@ -1137,6 +1137,28 @@ pub trait AgentRegistry: Send + Sync {
         }
         Ok(None)
     }
+    /// Atomically read both the current entry and billing snapshot paired with a live retained
+    /// `lease` from ONE immutable registry state load (Issue #212). Prevents config-only reload
+    /// skew between `claim.entry` and `claim.billing`.
+    fn entry_and_billing_for_lease(
+        &self,
+        agent: &crate::ids::AgentId,
+        lease: &dyn Lease,
+    ) -> Result<
+        (
+            Option<std::sync::Arc<AgentEntry>>,
+            Option<crate::accounting::BillingSnapshotV1>,
+        ),
+        BridgeError,
+    > {
+        let billing = self.billing_snapshot_for_lease(agent, lease)?;
+        Ok((self.entry_snapshot(agent), billing))
+    }
+    /// Retire ONLY the exact slot captured in `bound`, without touching a healthy replacement
+    /// slot installed by a concurrent reload (Issue #212).
+    async fn invalidate_bound_entry(&self, bound: &BoundEntryUseV1) {
+        self.invalidate(&bound.entry.id).await;
+    }
     /// Current billing snapshot from this registry, when backed by atomic registry snapshots.
     fn billing_snapshot(&self) -> Option<crate::accounting::BillingSnapshotV1> {
         None

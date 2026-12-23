@@ -1591,3 +1591,288 @@ async fn direct_cold_and_warm_accounting_and_backend_never_skew_across_replacing
         );
     }
 }
+
+#[tokio::test]
+async fn compaction_bound_warm_fork_and_handoff_refuse_reload_skew_and_admission_drift() {
+    use bridge_core::accounting::{AccountingV1, BillingIdentityProviderV1};
+    use bridge_core::domain::{AgentEntry, AgentKind, Part, RegistrySnapshot};
+    use bridge_core::error::ForkRefusal;
+    use bridge_core::ports::{
+        AgentBackend, AgentRegistry, BackendResourceFlightV1, BackendStream, Update,
+    };
+    use bridge_core::routing::{BillingIdentityV1, BillingModeV1};
+    use bridge_registry::registry::Registry;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    struct ForkableGenBackend {
+        tag: &'static str,
+        prompts: Arc<Mutex<Vec<&'static str>>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentBackend for ForkableGenBackend {
+        async fn prompt(&self, _: &SessionId, _: Vec<Part>) -> Result<BackendStream, BridgeError> {
+            self.prompts.lock().unwrap().push(self.tag);
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(Update::Text(format!("from-{}", self.tag))),
+                Ok(Update::done("end_turn")),
+            ])))
+        }
+        async fn cancel(&self, _: &SessionId) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        fn resource_flight_v1(&self) -> Result<BackendResourceFlightV1, BridgeError> {
+            Ok(BackendResourceFlightV1::LegacyV2)
+        }
+        fn fork_support(&self) -> Result<(), ForkRefusal> {
+            Ok(())
+        }
+        async fn fork_session(&self, _: &SessionId, _: &SessionId) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        async fn retire(&self) -> Result<(), BridgeError> {
+            Ok(())
+        }
+    }
+
+    let make_entry = |id: &str, auth: &str, mode: Option<&str>| AgentEntry {
+        id: AgentId::parse(id).unwrap(),
+        cmd: Some("bin".into()),
+        base_url: None,
+        api_key_env: None,
+        args: vec![],
+        kind: AgentKind::Acp,
+        model_provider: None,
+        model: Some("m".into()),
+        effort: None,
+        mode: mode.map(str::to_owned),
+        preflight: false,
+        fallback_models: vec![],
+        cwd: None,
+        session_cwd: None,
+        sandbox: None,
+        watchdog: None,
+        liveness: None,
+        auth_method: Some(auth.into()),
+        pre_authenticated: false,
+        host_fallback_eligible: false,
+        rename_new_sessions: false,
+        name: Some(id.to_owned()),
+        description: None,
+        tags: vec![],
+        version: None,
+        mcp: vec![],
+        mcp_delivery: Default::default(),
+        extensions: Default::default(),
+    };
+    let make_snap = |auth: &str, group: &str, mode: Option<&str>| RegistrySnapshot {
+        default: AgentId::parse("agent").unwrap(),
+        entries: vec![
+            make_entry("agent", auth, mode),
+            make_entry("target", auth, mode),
+        ],
+        allowed_cmds: vec!["bin".into()],
+        billing_identities: vec![
+            BillingIdentityV1 {
+                agent: AgentId::parse("agent").unwrap(),
+                effective_model: "m".into(),
+                billing_mode: BillingModeV1::Metered,
+                account_group: group.into(),
+            },
+            BillingIdentityV1 {
+                agent: AgentId::parse("target").unwrap(),
+                effective_model: "m".into(),
+                billing_mode: BillingModeV1::Metered,
+                account_group: group.into(),
+            },
+        ],
+    };
+
+    let prompts = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let spawn: bridge_registry::registry::ObservedSpawnFn = {
+        let prompts = Arc::clone(&prompts);
+        Arc::new(move |entry, _| {
+            let tag: &'static str = match entry.auth_method.as_deref() {
+                Some("auth-a") => "gen-a",
+                Some("auth-b") => "gen-b",
+                _ => "other",
+            };
+            let prompts = Arc::clone(&prompts);
+            Box::pin(async move {
+                Ok(Arc::new(ForkableGenBackend { tag, prompts }) as Arc<dyn AgentBackend>)
+            })
+        })
+    };
+
+    let registry = Arc::new(
+        Registry::new_observed(make_snap("auth-a", "acct-a", Some("plan")), spawn).unwrap(),
+    );
+    let reg_trait: Arc<dyn AgentRegistry> = registry.clone();
+    let sm = Arc::new(bridge_coordinator::session_manager::SessionManager::new(
+        Arc::clone(&reg_trait),
+        Duration::from_secs(3600),
+    ));
+    let agent = AgentId::parse("agent").unwrap();
+    let target = AgentId::parse("target").unwrap();
+    let new_obs = || {
+        Arc::new(bridge_core::diagnostics::NoopDiagnosticObserver::default())
+            as Arc<dyn bridge_core::ports::DiagnosticObserver>
+    };
+
+    // 1. Handoff mode-only reload after planning must refuse BEFORE checkout sends any transcript.
+    let src_ctx = ContextId::parse("ctx-handoff-src").unwrap();
+    let dst_ctx = ContextId::parse("ctx-handoff-dst").unwrap();
+    let caller = bridge_core::ids::CallerId::parse("caller-1").unwrap();
+    let t = sm
+        .checkout_turn(&src_ctx, agent.clone(), None, None)
+        .await
+        .unwrap();
+    let history_log = sm
+        .transcript(
+            &caller,
+            Some(&bridge_core::permission::TurnMeta {
+                context_id: src_ctx.clone(),
+                op: t.op.clone(),
+                generation: t.generation.get(),
+                turn_id: TurnId::parse("handoff-turn-1").unwrap(),
+                requested_mode: bridge_core::attestation::HarvestSanitizationMode::Off,
+                prefix_attestation_request: Default::default(),
+                liveness: Default::default(),
+            }),
+        )
+        .await;
+    assert!(history_log.is_some());
+    let mem_store = bridge_store::sqlite::SqliteStore::open_in_memory().unwrap();
+    let seed_task = TaskId::parse("handoff-seed-task").unwrap();
+    let mut seed_stream = bridge_core::translator::Translator::new()
+        .with_transcript(history_log)
+        .run(
+            t.backend.as_ref(),
+            &mem_store,
+            &bridge_policy::permission::AutoPolicy,
+            &seed_task,
+            &t.session,
+            vec![bridge_core::domain::Part { text: "hi".into() }],
+        );
+    while futures::StreamExt::next(&mut seed_stream).await.is_some() {}
+    sm.finish_turn(&src_ctx, t.generation, &t.op).await;
+    prompts.lock().unwrap().clear();
+    let plan = sm
+        .plan_handoff(&caller, &src_ctx, &dst_ctx, &target, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        plan.billing_snapshot()
+            .and_then(|s| s.identity("target", Some("m")))
+            .map(|b| b.account_group),
+        Some("acct-a".into())
+    );
+    // Config-only mode change on target (same slot, new Arc<AgentEntry>).
+    registry
+        .apply(make_snap("auth-a", "acct-a", Some("write")))
+        .await
+        .unwrap();
+    assert!(
+        sm.checkout_handoff(plan, new_obs()).await.is_err(),
+        "mode-only reload after plan_handoff must refuse handoff"
+    );
+    assert!(prompts.lock().unwrap().is_empty());
+
+    // 2. Compaction after replacing reload must refuse SessionExpired with zero summarize calls.
+    let compact_ctx = ContextId::parse("ctx-compact").unwrap();
+    let t = sm
+        .checkout_turn(&compact_ctx, agent.clone(), None, None)
+        .await
+        .unwrap();
+    sm.finish_turn(&compact_ctx, t.generation, &t.op).await;
+    let snap_before = sm.compaction_snapshot(&compact_ctx).await;
+
+    // Also capture a fresh gen-A bound entry and a pinned gen-A fork selection before reload.
+    let fresh_ctx = ContextId::parse("ctx-fresh-race").unwrap();
+    let bound_a = registry.bind_entry_use(&agent).unwrap();
+    let fork_src_ctx = ContextId::parse("ctx-fork-src").unwrap();
+    let t = sm
+        .checkout_turn(&fork_src_ctx, agent.clone(), None, None)
+        .await
+        .unwrap();
+    sm.finish_turn(&fork_src_ctx, t.generation, &t.op).await;
+    let pinned_fork = sm
+        .fork_selection(&fork_src_ctx, None)
+        .await
+        .unwrap()
+        .expect("gen-a fork selection");
+
+    // Replacing reload: auth-a/acct-a -> auth-b/acct-b (same model/mode).
+    registry
+        .apply(make_snap("auth-b", "acct-b", Some("write")))
+        .await
+        .unwrap();
+
+    // Compaction snapshot and compact_session_prepared BOTH refuse SessionExpired with 0 calls.
+    assert!(matches!(
+        sm.compaction_snapshot_with_billing(&compact_ctx).await,
+        Err(BridgeError::SessionExpired)
+    ));
+    let mut summarize_called = false;
+    let compact_res = sm
+        .compact_session_prepared(&compact_ctx, &snap_before, |_, _| {
+            summarize_called = true;
+            async { Ok("summary".into()) }
+        })
+        .await;
+    assert!(
+        matches!(compact_res, Err(BridgeError::SessionExpired)),
+        "compaction on retired handle must refuse SessionExpired, got {compact_res:?}"
+    );
+    assert!(!summarize_called, "retired handle must never be summarized");
+
+    // 3. Fresh warm bound checkout must refuse if a concurrent gen-B request created the handle.
+    let t_b = sm
+        .checkout_turn(&fresh_ctx, agent.clone(), None, None)
+        .await
+        .unwrap();
+    sm.finish_turn(&fresh_ctx, t_b.generation, &t_b.op).await;
+    let bound_res = sm
+        .checkout_bound_turn_observed(&fresh_ctx, &bound_a, None, None, new_obs())
+        .await;
+    assert!(
+        matches!(bound_res, Err(BridgeError::SessionExpired)),
+        "gen-a bound checkout must refuse concurrently-created gen-b handle, got {:?}",
+        bound_res.err()
+    );
+
+    // 4. Pinned fork selection must refuse if source was released and recreated on gen B.
+    sm.release(&fork_src_ctx).await;
+    let t_b_src = sm
+        .checkout_turn(&fork_src_ctx, agent.clone(), None, None)
+        .await
+        .unwrap();
+    sm.finish_turn(&fork_src_ctx, t_b_src.generation, &t_b_src.op)
+        .await;
+    let fork_dst = ContextId::parse("ctx-fork-dst").unwrap();
+    let fork_res = sm
+        .checkout_fork_turn_pinned_observed(
+            &fork_src_ctx,
+            &fork_dst,
+            agent,
+            None,
+            None,
+            new_obs(),
+            Some(&pinned_fork),
+        )
+        .await;
+    assert!(
+        matches!(
+            fork_res,
+            Err(BridgeError::ForkRefused {
+                reason: ForkRefusal::SourceExpired
+            })
+        ),
+        "pinned fork must refuse recreated gen-b source, got {:?}",
+        fork_res.err()
+    );
+    assert!(prompts.lock().unwrap().is_empty());
+    let _ = AccountingV1::new(Arc::new(
+        bridge_store::sqlite::SqliteStore::open_in_memory().unwrap(),
+    ));
+}
