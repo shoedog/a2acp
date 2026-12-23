@@ -9,38 +9,38 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Pin the ACP agent CLIs (portable Node packages; candidate evidence for these pins: docs/compatibility.md,
-# provider refresh 2026-12-11).
+# provider refresh 2026-12-22).
 # claude-agent-acp pulls @anthropic-ai/claude-agent-sdk, whose optional dep is the platform `claude`
 # binary — the LINUX build resolves here, not the host's macOS one.
 RUN npm install -g \
-      @agentclientprotocol/claude-agent-acp@0.117.1 \
-      @agentclientprotocol/codex-acp@2.14.0 \
+      @agentclientprotocol/claude-agent-acp@0.119.2 \
+      @agentclientprotocol/codex-acp@2.17.0 \
       opencode-ai@1.19.6 \
     && npm install \
       --prefix /usr/local/lib/node_modules/@agentclientprotocol/claude-agent-acp \
       --omit=dev --no-save --package-lock=false \
-      @anthropic-ai/claude-agent-sdk@0.3.341 \
+      @anthropic-ai/claude-agent-sdk@0.3.355 \
     && npm install \
       --prefix /usr/local/lib/node_modules/@agentclientprotocol/codex-acp \
       --omit=dev --no-save --package-lock=false \
-      @openai/codex@0.177.3
+      @openai/codex@0.179.0
 
 # R3b: a pinned compatibility canary must bind the package identities inside the immutable image,
 # not guess from the host. Fail the build if npm resolved different transitive agent packages, then
 # publish only these non-secret exact identities as image metadata for bounded `image inspect`.
-RUN test "$(node -p "require('/usr/local/lib/node_modules/@agentclientprotocol/codex-acp/package.json').version")" = "2.14.0" \
-    && test "$(node -p "require('/usr/local/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex/package.json').version")" = "0.177.3" \
-    && test "$(node -p "require('/usr/local/lib/node_modules/@agentclientprotocol/claude-agent-acp/package.json').version")" = "0.117.1" \
-    && test "$(node -p "require('/usr/local/lib/node_modules/@agentclientprotocol/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk/package.json').version")" = "0.3.341" \
-    && test "$(node -p "require('/usr/local/lib/node_modules/@agentclientprotocol/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk/package.json').claudeCodeVersion")" = "2.1.341" \
+RUN test "$(node -p "require('/usr/local/lib/node_modules/@agentclientprotocol/codex-acp/package.json').version")" = "2.17.0" \
+    && test "$(node -p "require('/usr/local/lib/node_modules/@agentclientprotocol/codex-acp/node_modules/@openai/codex/package.json').version")" = "0.179.0" \
+    && test "$(node -p "require('/usr/local/lib/node_modules/@agentclientprotocol/claude-agent-acp/package.json').version")" = "0.119.2" \
+    && test "$(node -p "require('/usr/local/lib/node_modules/@agentclientprotocol/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk/package.json').version")" = "0.3.355" \
+    && test "$(node -p "require('/usr/local/lib/node_modules/@agentclientprotocol/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk/package.json').claudeCodeVersion")" = "2.1.355" \
     && test "$(opencode --version)" = "1.19.6"
 
-LABEL io.a2a-bridge.provenance.codex.adapter="@agentclientprotocol/codex-acp=2.14.0" \
-      io.a2a-bridge.provenance.codex.agent-cli="@openai/codex=0.177.3" \
-      io.a2a-bridge.provenance.claude.adapter="@agentclientprotocol/claude-agent-acp=0.117.1" \
-      io.a2a-bridge.provenance.claude.agent-cli="@anthropic-ai/claude-agent-sdk=0.3.341" \
+LABEL io.a2a-bridge.provenance.codex.adapter="@agentclientprotocol/codex-acp=2.17.0" \
+      io.a2a-bridge.provenance.codex.agent-cli="@openai/codex=0.179.0" \
+      io.a2a-bridge.provenance.claude.adapter="@agentclientprotocol/claude-agent-acp=0.119.2" \
+      io.a2a-bridge.provenance.claude.agent-cli="@anthropic-ai/claude-agent-sdk=0.3.355" \
       io.a2a-bridge.provenance.opencode.agent-cli="opencode-ai=1.19.6" \
-      io.a2a-bridge.provenance.kiro.agent-cli="kiro-cli=3.10.2"
+      io.a2a-bridge.provenance.kiro.agent-cli="kiro-cli=3.14.0"
 
 # kiro-cli: install the LINUX build (the host's macOS binary can't run in this Linux image). Official
 # zip method (https://kiro.dev/docs/cli/installation/#with-a-zip-file); arch-aware so it works whether
@@ -50,9 +50,9 @@ LABEL io.a2a-bridge.provenance.codex.adapter="@agentclientprotocol/codex-acp=2.1
 # statically linked (no glibc dep) and runs on the bookworm base. install.sh drops the binary under
 # ~/.local/bin (root -> /root/.local/bin). The version and per-architecture digests come from Kiro's
 # official stable manifest; do not replace the versioned URL with the mutable `latest` channel.
-ARG KIRO_CLI_VERSION=3.10.2
-ARG KIRO_CLI_AMD64_SHA256=02242de0b20da65caa1daec3ddc5f550daf86a0dc4a84f9254ae9a96406b6ca5
-ARG KIRO_CLI_ARM64_SHA256=1d6f51c73d53923ba79244f9deade5331fddcd481de794c04b9d4505c0365b33
+ARG KIRO_CLI_VERSION=3.14.0
+ARG KIRO_CLI_AMD64_SHA256=73e3622c4f0b6b5c8271029b3b801acc6a7fab6c5934050ece83ee01bd41f624
+ARG KIRO_CLI_ARM64_SHA256=0888cb091d73c16e2a101c31190a9d81ac2ee9003c7e5a467c7de42ef54a8d9e
 RUN set -eux; \
     case "$(dpkg --print-architecture)" in \
       amd64) archive="kirocli-x86_64-linux-musl.zip"; sha256="${KIRO_CLI_AMD64_SHA256}" ;; \

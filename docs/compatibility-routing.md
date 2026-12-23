@@ -26,7 +26,7 @@ causing a fallback.
 | Bounded summary, docs, lightweight brainstorming | Luna, Haiku, or another inexpensive eligible model | low/medium | Sol when scope or consequences expand |
 | Small, tightly specified implementation | Luna or Sonnet | medium/high | Sol for cross-cutting or difficult work |
 | Normal implementation | Sol | high | Opus for a genuinely independent architecture lens |
-| Spec, design, or technical-architecture authoring | Sol | high/xhigh | Opus 4.8 for assumptions, alternatives, gaps, and cross-cutting concerns |
+| Spec, design, or technical-architecture authoring | Sol | high/xhigh | Opus 5.6 for assumptions, alternatives, gaps, and cross-cutting concerns |
 | Clean-room spec or technical design | Same as authoring, without inherited conclusions | high/xhigh | Opus independent lens; no nested helpers unless explicitly authorized |
 | Adversarial design or implementation review | Sol | xhigh | Opus xhigh for uncertain assumptions and gaps; Fable xhigh only for hard or complex cases |
 | Release or compatibility review | Sol | xhigh | Opus or Fable release lens only after the primary review is green |

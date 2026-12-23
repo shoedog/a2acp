@@ -7,6 +7,26 @@ release (see [`docs/adr/`](docs/adr/) for the full architectural record).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-22
+
+### Added
+
+- Added routine release and operator-swap tooling and documentation:
+  `docs/release-and-operator-swap-runbook.md`, `tools/provider_refresh.py`
+  (`check`, `apply`, `verify-local`), and `tools/operator_swap.zsh`.
+
+### Changed
+
+- Bumped Claude container model pins to Opus 5.6 and Sonnet 5.6: updated
+  `deploy/containers/claude-sonnet-impl-settings.json` to `claude-sonnet-5-6`
+  and added `deploy/containers/claude-opus-impl-settings.json` pinned to
+  `claude-opus-5-6`.
+- Refreshed the shared reader and implementor harnesses for serve, CLI and MCP:
+  Claude ACP `0.119.2` with Agent SDK `0.3.355` (bundled Claude Code `2.1.355`),
+  Codex ACP `2.17.0` with Codex `0.179.0`, OpenCode `1.19.6`, Kiro CLI `3.14.0`,
+  and host Antigravity `agy` `1.6.2`. See [compatibility](docs/compatibility.md)
+  for verification limits.
+
 ## [0.5.0] - 2026-12-16
 
 ### Added
