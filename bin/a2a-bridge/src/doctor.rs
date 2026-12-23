@@ -495,7 +495,7 @@ pub(crate) fn read_installed_package(manifest_path: &Path) -> Result<InstalledPa
 fn is_known_adapter_package(name: &str) -> bool {
     matches!(
         name,
-        "@agentclientprotocol/codex-acp" | "@agentclientprotocol/claude-agent-acp"
+        "@agentclientprotocol/codex-acp" | "@agentclientprotocol/claude-agent-acp" | "opencode-ai"
     )
 }
 
@@ -1253,6 +1253,7 @@ struct ContainerPackageLabels {
     adapter_package: &'static str,
     cli_key: &'static str,
     cli_package: &'static str,
+    direct_cli: bool,
 }
 
 fn container_package_labels(cmd: Option<&str>) -> Option<ContainerPackageLabels> {
@@ -1265,12 +1266,28 @@ fn container_package_labels(cmd: Option<&str>) -> Option<ContainerPackageLabels>
             adapter_package: "@agentclientprotocol/codex-acp",
             cli_key: "io.a2a-bridge.provenance.codex.agent-cli",
             cli_package: "@openai/codex",
+            direct_cli: false,
         }),
         Some("claude-agent-acp") => Some(ContainerPackageLabels {
             adapter_key: "io.a2a-bridge.provenance.claude.adapter",
             adapter_package: "@agentclientprotocol/claude-agent-acp",
             cli_key: "io.a2a-bridge.provenance.claude.agent-cli",
             cli_package: "@anthropic-ai/claude-agent-sdk",
+            direct_cli: false,
+        }),
+        Some("opencode") => Some(ContainerPackageLabels {
+            adapter_key: "io.a2a-bridge.provenance.opencode.agent-cli",
+            adapter_package: "opencode-ai",
+            cli_key: "io.a2a-bridge.provenance.opencode.agent-cli",
+            cli_package: "opencode-ai",
+            direct_cli: true,
+        }),
+        Some("kiro-cli") => Some(ContainerPackageLabels {
+            adapter_key: "io.a2a-bridge.provenance.kiro.agent-cli",
+            adapter_package: "kiro-cli",
+            cli_key: "io.a2a-bridge.provenance.kiro.agent-cli",
+            cli_package: "kiro-cli",
+            direct_cli: true,
         }),
         _ => None,
     }
@@ -1520,29 +1537,42 @@ fn check_provenance(
             let package_rows = runtime_is_allowed(runtime, &snapshot.allowed_cmds)
                 .then(|| {
                     container_package_labels(entry.cmd.as_deref()).map(|spec| {
-                        probes
-                            .image_labels(runtime, &sandbox.image)
-                            .and_then(|labels| {
-                                let adapter_version = exact_labeled_package(
-                                    &labels,
-                                    spec.adapter_key,
-                                    spec.adapter_package,
-                                )?;
-                                let cli_version =
-                                    exact_labeled_package(&labels, spec.cli_key, spec.cli_package)?;
-                                Ok((spec, adapter_version.to_string(), cli_version.to_string()))
-                            })
+                        let resolved =
+                            probes
+                                .image_labels(runtime, &sandbox.image)
+                                .and_then(|labels| {
+                                    let adapter_version = exact_labeled_package(
+                                        &labels,
+                                        spec.adapter_key,
+                                        spec.adapter_package,
+                                    )?;
+                                    let cli_version = exact_labeled_package(
+                                        &labels,
+                                        spec.cli_key,
+                                        spec.cli_package,
+                                    )?;
+                                    Ok((adapter_version.to_string(), cli_version.to_string()))
+                                });
+                        (spec, resolved)
                     })
                 })
                 .flatten();
             match package_rows {
-                Some(Ok((spec, adapter_version, cli_version))) => {
-                    out.push(CheckResult::ok(
-                        format!("provenance:{id}:adapter"),
+                Some((spec, Ok((adapter_version, cli_version)))) => {
+                    let adapter_detail = if spec.direct_cli {
+                        format!(
+                            "source=immutable-image-label kind=direct-cli package={} version={adapter_version}",
+                            spec.adapter_package
+                        )
+                    } else {
                         format!(
                             "source=immutable-image-label package={} version={adapter_version}",
                             spec.adapter_package
-                        ),
+                        )
+                    };
+                    out.push(CheckResult::ok(
+                        format!("provenance:{id}:adapter"),
+                        adapter_detail,
                     ));
                     out.push(CheckResult::ok(
                         format!("provenance:{id}:agent-cli"),
@@ -1552,7 +1582,7 @@ fn check_provenance(
                         ),
                     ));
                 }
-                Some(Err(reason)) => {
+                Some((spec, Err(reason))) => {
                     out.push(CheckResult::warn(
                         format!("provenance:{id}:adapter"),
                         format!(
@@ -1560,11 +1590,13 @@ fn check_provenance(
                         ),
                         "record exact package identities in the immutable image labels",
                     ));
-                    out.push(CheckResult::warn(
-                        format!("provenance:{id}:agent-cli"),
-                        "container agent CLI provenance is unknown",
-                        "record exact agent CLI/SDK identity in the immutable image labels",
-                    ));
+                    if !spec.direct_cli {
+                        out.push(CheckResult::warn(
+                            format!("provenance:{id}:agent-cli"),
+                            "container agent CLI provenance is unknown",
+                            "record exact agent CLI/SDK identity in the immutable image labels",
+                        ));
+                    }
                 }
                 None => {
                     out.push(CheckResult::warn(
@@ -4898,5 +4930,77 @@ mod tests {
         let cfg = crate::config::RegistryConfig::parse(toml).unwrap();
         let loaded = build_loaded_config(cfg, Path::new("/repo/cfgdir"), Ok(ok_summary())).unwrap();
         assert_eq!(loaded.store_path, Some(PathBuf::from("/abs/tasks.db")));
+    }
+
+    #[test]
+    fn r2a_container_opencode_and_kiro_read_direct_cli_image_labels() {
+        const IMAGE: &str =
+            "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        let mut opencode = acp_entry("opencode-go", "opencode");
+        opencode.sandbox = Some(locked_sandbox(IMAGE, "a2a-net", vec![]));
+        let mut kiro = acp_entry("kiro", "kiro-cli");
+        kiro.sandbox = Some(locked_sandbox(IMAGE, "a2a-net", vec![]));
+
+        let cfg = base_loaded(snapshot(
+            "opencode-go",
+            vec![opencode, kiro],
+            vec!["docker"],
+        ));
+        let probes = FakeProbes::new()
+            .allow_runtime("docker")
+            .allow_network("a2a-net")
+            .allow_image(IMAGE)
+            .with_image_id("docker", IMAGE, IMAGE)
+            .with_image_labels(
+                "docker",
+                IMAGE,
+                &[
+                    (
+                        "io.a2a-bridge.provenance.opencode.agent-cli",
+                        "opencode-ai=1.19.6",
+                    ),
+                    ("io.a2a-bridge.provenance.kiro.agent-cli", "kiro-cli=3.14.0"),
+                ],
+            );
+
+        let results = run_checks(&cfg, &probes);
+        let oc_adapter = find(&results, "provenance:opencode-go:adapter");
+        assert_eq!(oc_adapter.status, CheckStatus::Ok);
+        assert!(oc_adapter.detail.contains("kind=direct-cli"));
+        assert!(oc_adapter
+            .detail
+            .contains("package=opencode-ai version=1.19.6"));
+        let oc_cli = find(&results, "provenance:opencode-go:agent-cli");
+        assert_eq!(oc_cli.status, CheckStatus::Ok);
+        assert!(oc_cli.detail.contains("package=opencode-ai version=1.19.6"));
+
+        let kiro_adapter = find(&results, "provenance:kiro:adapter");
+        assert_eq!(kiro_adapter.status, CheckStatus::Ok);
+        assert!(kiro_adapter
+            .detail
+            .contains("package=kiro-cli version=3.14.0"));
+        let kiro_cli = find(&results, "provenance:kiro:agent-cli");
+        assert_eq!(kiro_cli.status, CheckStatus::Ok);
+        assert!(kiro_cli.detail.contains("package=kiro-cli version=3.14.0"));
+    }
+
+    #[test]
+    fn r2a_host_opencode_package_json_bin_proves_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_root = dir.path().join("lib/node_modules/opencode-ai");
+        let bin_dir = pkg_root.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let exe = bin_dir.join("opencode.exe");
+        std::fs::write(&exe, b"binary").unwrap();
+        std::fs::write(
+            pkg_root.join("package.json"),
+            r#"{"name":"opencode-ai","version":"1.19.6","bin":{"opencode":"./bin/opencode.exe"}}"#,
+        )
+        .unwrap();
+        let canonical = std::fs::canonicalize(&exe).unwrap();
+        let pkg = nearest_installed_package(&canonical).unwrap();
+        assert_eq!(pkg.name, "opencode-ai");
+        assert_eq!(pkg.version, "1.19.6");
+        assert!(!known_agent_cli(Some("opencode"), Some(&pkg)));
     }
 }

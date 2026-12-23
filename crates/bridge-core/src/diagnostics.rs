@@ -292,6 +292,12 @@ impl DiagnosticRedactor {
         self.sanitize_id(value)
     }
 
+    /// Longest bridge-known secret byte length, used by bounded preview callers to avoid
+    /// slicing a known credential across a raw capture cutoff before redaction.
+    pub fn max_known_value_bytes(&self) -> usize {
+        self.known_values.iter().map(String::len).max().unwrap_or(0)
+    }
+
     fn contains_known_value(&self, value: &str) -> bool {
         self.known_values.iter().any(|known| value.contains(known))
     }

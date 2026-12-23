@@ -268,7 +268,8 @@ const SMOKE_USAGE: &str = "\
 usage: a2a-bridge smoke --agent <id> --config <path> --acknowledge-billable
                         [--model <raw-id>] [--effort <level>] [--mode <id>]
                         [--session-cwd <trusted-repo>] [--timeout-secs <1..900>]
-                        [--include-redacted-stderr] [--out <path>]
+                        [--include-redacted-stderr] [--include-redacted-output-preview]
+                        [--out <path>]
                         [--expected-config-sha256 <hex>
                          --expected-executable-sha256 <hex>
                          --expected-session-cwd <canonical-repo>

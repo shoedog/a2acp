@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
-"""Routine provider/ACP pin discovery, repo pin updates, and clean-env local gates.
+"""Routine provider/ACP pin discovery, repo pin updates, candidate image builds,
+host upgrades, and clean-env local verification gates.
 
 Authority boundary:
-- `check` performs read-only registry/manifest queries and local CLI version inspection.
+- `check` performs read-only registry/manifest/OpenRouter queries and local CLI inspection.
   It never installs packages, starts provider sessions, sends prompts, or mutates files.
 - `apply` updates pinned versions in repository files only. It never commits, tags,
   builds images, mutates host packages, or touches the running operator.
+- `image-build` builds uniquely tagged candidate reader/toolchain images (refuses `latest`,
+  never moves `:latest`).
+- `host-upgrade` defaults to dry-run; with explicit `--apply --confirm-paused --rollback-dir <dir>`,
+  verifies operator drain (metrics + empty task list), refuses to overwrite existing rollback
+  archives, pre-downloads and SHA-256-verifies Kiro before mutating npm, pins global and nested
+  npm packages inside one resolved prefix, and verifies exact installed versions. Never sends
+  prompts or restarts serve.
 - `verify-local` runs deterministic local Rust/hygiene/compatibility checks with host
   Claude auth overrides scrubbed so OAuth refusal tests do not inherit shell credentials.
 """
@@ -13,18 +21,27 @@ Authority boundary:
 from __future__ import annotations
 
 import argparse
+import datetime as dt
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.request
 from pathlib import Path
 from typing import Any
 
+try:
+    import tomllib  # Python 3.11+
+except ModuleNotFoundError:  # pragma: no cover - Python 3.9/3.10 fallback
+    tomllib = None  # type: ignore[assignment]
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 READER_FILE = REPO_ROOT / "deploy/containers/reader.Containerfile"
+TOOLCHAIN_FILE = REPO_ROOT / "deploy/containers/toolchain.Containerfile"
 READER_PINS_TEST = REPO_ROOT / "bin/a2a-bridge/tests/reader_dependency_pins.rs"
 OPENCODE_CONTRACT_TEST = REPO_ROOT / "bin/a2a-bridge/tests/opencode_container_contract.rs"
 SONNET_SETTINGS = REPO_ROOT / "deploy/containers/claude-sonnet-impl-settings.json"
@@ -33,6 +50,10 @@ CARGO_TOML = REPO_ROOT / "Cargo.toml"
 
 KIRO_MANIFEST_URL = "https://prod.download.cli.kiro.dev/stable/latest/manifest.json"
 NPM_REGISTRY = "https://registry.npmjs.org"
+OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
+DEFAULT_OPERATOR_CONFIG = (
+    Path.home() / "Library/Application Support/a2a-bridge/operator/a2a-bridge.toml"
+)
 
 CLAUDE_ENV_SCRUB_KEYS = (
     "ANTHROPIC_API_KEY",
@@ -46,11 +67,20 @@ CLAUDE_ENV_SCRUB_KEYS = (
     "CLAUDE_CODE_USE_MANTLE",
 )
 
+FORBIDDEN_CANDIDATE_TAGS = frozenset({"latest", "stable", "current"})
+VALID_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
 
 def fetch_json(url: str) -> Any:
     req = urllib.request.Request(url, headers={"User-Agent": "a2a-bridge-provider-refresh/1.0"})
     with urllib.request.urlopen(req, timeout=30) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def fetch_bytes(url: str, timeout: int = 120) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "a2a-bridge-provider-refresh/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
 
 
 def npm_latest(pkg: str) -> dict[str, Any]:
@@ -96,20 +126,218 @@ def read_current_pins() -> dict[str, str]:
     return out
 
 
-def discover_upstream() -> dict[str, Any]:
-    claude_acp = npm_latest("@agentclientprotocol/claude-agent-acp")
-    declared_sdk = claude_acp.get("dependencies", {}).get("@anthropic-ai/claude-agent-sdk")
-    if not declared_sdk or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", declared_sdk):
-        raise RuntimeError(f"expected exact Claude Agent SDK pin, got {declared_sdk!r}")
-    claude_sdk = npm_version("@anthropic-ai/claude-agent-sdk", declared_sdk)
-    claude_code = claude_sdk.get("claudeCodeVersion")
-    if not claude_code:
-        raise RuntimeError(f"missing claudeCodeVersion on @anthropic-ai/claude-agent-sdk@{declared_sdk}")
+def _strip_toml_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == "#":
+                return line[:idx]
+    return line
 
-    codex_acp = npm_latest("@agentclientprotocol/codex-acp")
-    codex_cli = npm_latest("@openai/codex")
-    opencode = npm_latest("opencode-ai")
 
+def _parse_toml_string(token: str) -> str | None:
+    token = token.strip()
+    if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
+        try:
+            return json.loads(token)
+        except json.JSONDecodeError:
+            return token[1:-1]
+    if len(token) >= 2 and token[0] == "'" and token[-1] == "'":
+        return token[1:-1]
+    return None
+
+
+def _parse_toml_string_array(raw: str) -> list[str]:
+    items: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch in '"\'':
+            quote = ch
+            start = i
+            i += 1
+            escaped = False
+            while i < n:
+                c = raw[i]
+                if quote == '"' and escaped:
+                    escaped = False
+                elif quote == '"' and c == "\\":
+                    escaped = True
+                elif c == quote:
+                    i += 1
+                    break
+                i += 1
+            val = _parse_toml_string(raw[start:i])
+            if val is not None:
+                items.append(val)
+        else:
+            i += 1
+    return items
+
+
+def _fallback_parse_agents_toml(text: str) -> list[dict[str, Any]]:
+    """Minimal TOML reader for [[agents]] tables when stdlib tomllib is unavailable (<3.11)."""
+    agents: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    in_agent_table = False
+    pending_key: str | None = None
+    pending_buf: list[str] = []
+
+    for raw_line in text.splitlines():
+        line = _strip_toml_comment(raw_line).strip()
+        if not line:
+            continue
+        if pending_key is not None:
+            pending_buf.append(line)
+            joined = " ".join(pending_buf)
+            if "]" in line:
+                assert current is not None
+                current[pending_key] = _parse_toml_string_array(joined)
+                pending_key = None
+                pending_buf = []
+            continue
+        if line.startswith("[[") and line.endswith("]]"):
+            header = line[2:-2].strip()
+            if header == "agents":
+                current = {}
+                agents.append(current)
+                in_agent_table = True
+            else:
+                in_agent_table = False
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_agent_table = False
+            continue
+        if not in_agent_table or current is None or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if val.startswith("["):
+            if "]" in val:
+                current[key] = _parse_toml_string_array(val)
+            else:
+                pending_key = key
+                pending_buf = [val]
+        else:
+            parsed = _parse_toml_string(val)
+            if parsed is not None:
+                current[key] = parsed
+    return agents
+
+
+def parse_openrouter_models_from_text(text: str) -> list[str]:
+    if tomllib is not None:
+        parsed = tomllib.loads(text)
+        agents = parsed.get("agents", [])
+    else:
+        agents = _fallback_parse_agents_toml(text)
+
+    models: list[str] = []
+    seen: set[str] = set()
+    for agent in agents:
+        if not isinstance(agent, dict):
+            continue
+        base_url = str(agent.get("base_url") or "").lower()
+        is_openrouter = (
+            agent.get("kind") == "api" and "openrouter.ai" in base_url
+        ) or agent.get("id") == "openrouter"
+        if not is_openrouter:
+            continue
+        primary = agent.get("model")
+        if isinstance(primary, str) and primary and primary not in seen:
+            seen.add(primary)
+            models.append(primary)
+        fallbacks = agent.get("fallback_models") or []
+        if isinstance(fallbacks, list):
+            for fb in fallbacks:
+                if isinstance(fb, str) and fb and fb not in seen:
+                    seen.add(fb)
+                    models.append(fb)
+    return models
+
+
+def parse_openrouter_models_from_config(cfg_path: Path) -> list[str]:
+    if not cfg_path.is_file():
+        return []
+    return parse_openrouter_models_from_text(cfg_path.read_text(encoding="utf-8"))
+
+
+def check_openrouter_fallbacks(cfg_path: Path) -> dict[str, Any]:
+    configured = parse_openrouter_models_from_config(cfg_path)
+    if not configured:
+        return {"config_path": str(cfg_path), "configured": [], "results": [], "drift": False}
+
+    try:
+        catalog = fetch_json(OPENROUTER_MODELS_URL).get("data", [])
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "config_path": str(cfg_path),
+            "configured": configured,
+            "results": [],
+            "drift": False,
+            "error": str(exc),
+        }
+
+    by_id = {m["id"]: m for m in catalog if "id" in m}
+    results = []
+    drift = False
+    for mid in configured:
+        entry = by_id.get(mid)
+        if not entry:
+            results.append({"id": mid, "status": "MISSING"})
+            drift = True
+            continue
+        pricing = entry.get("pricing") or {}
+        free = pricing.get("prompt") == "0" and pricing.get("completion") == "0"
+        tools = "tools" in (entry.get("supported_parameters") or [])
+        ok = free and tools
+        if not ok:
+            drift = True
+        results.append(
+            {
+                "id": mid,
+                "status": "ok" if ok else "DRIFT",
+                "free": free,
+                "tools": tools,
+            }
+        )
+
+    candidates = [
+        m["id"]
+        for m in catalog
+        if (m.get("pricing") or {}).get("prompt") == "0"
+        and (m.get("pricing") or {}).get("completion") == "0"
+        and "tools" in (m.get("supported_parameters") or [])
+        and not m["id"].startswith("~")
+    ][:10]
+    return {
+        "config_path": str(cfg_path),
+        "configured": configured,
+        "results": results,
+        "drift": drift,
+        "sample_free_tools_candidates": candidates,
+    }
+
+
+def fetch_kiro_manifest() -> tuple[str, dict[str, str]]:
     kiro = fetch_json(KIRO_MANIFEST_URL)
     kiro_ver = kiro["version"]
     kiro_hashes: dict[str, str] = {}
@@ -125,6 +353,23 @@ def discover_upstream() -> dict[str, Any]:
     for req_key in ("amd64_musl_zip", "arm64_musl_zip", "darwin_zip"):
         if req_key not in kiro_hashes:
             raise RuntimeError(f"Kiro manifest {kiro_ver} missing {req_key}")
+    return kiro_ver, kiro_hashes
+
+
+def discover_upstream() -> dict[str, Any]:
+    claude_acp = npm_latest("@agentclientprotocol/claude-agent-acp")
+    declared_sdk = claude_acp.get("dependencies", {}).get("@anthropic-ai/claude-agent-sdk")
+    if not declared_sdk or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", declared_sdk):
+        raise RuntimeError(f"expected exact Claude Agent SDK pin, got {declared_sdk!r}")
+    claude_sdk = npm_version("@anthropic-ai/claude-agent-sdk", declared_sdk)
+    claude_code = claude_sdk.get("claudeCodeVersion")
+    if not claude_code:
+        raise RuntimeError(f"missing claudeCodeVersion on @anthropic-ai/claude-agent-sdk@{declared_sdk}")
+
+    codex_acp = npm_latest("@agentclientprotocol/codex-acp")
+    codex_cli = npm_latest("@openai/codex")
+    opencode = npm_latest("opencode-ai")
+    kiro_ver, kiro_hashes = fetch_kiro_manifest()
 
     local_clis: dict[str, str] = {}
     for name, argv in (
@@ -136,7 +381,11 @@ def discover_upstream() -> dict[str, Any]:
     ):
         if shutil.which(argv[0]):
             res = subprocess.run(argv, capture_output=True, text=True, timeout=10)
-            local_clis[name] = (res.stdout.strip() or res.stderr.strip()).splitlines()[0] if (res.stdout or res.stderr) else ""
+            local_clis[name] = (
+                (res.stdout.strip() or res.stderr.strip()).splitlines()[0]
+                if (res.stdout or res.stderr)
+                else ""
+            )
         else:
             local_clis[name] = "not-on-PATH"
 
@@ -159,6 +408,16 @@ def discover_upstream() -> dict[str, Any]:
 def cmd_check(args: argparse.Namespace) -> int:
     current = read_current_pins()
     upstream = discover_upstream()
+    openrouter = None
+    if not args.skip_openrouter:
+        if args.operator_config:
+            cfg_path = Path(args.operator_config).expanduser()
+            if not cfg_path.is_file():
+                raise RuntimeError(f"explicit --operator-config path not found: {cfg_path}")
+            openrouter = check_openrouter_fallbacks(cfg_path)
+        elif DEFAULT_OPERATOR_CONFIG.is_file():
+            openrouter = check_openrouter_fallbacks(DEFAULT_OPERATOR_CONFIG)
+
     rows = [
         ("claude_acp", current["claude_acp"], upstream["claude_acp"]),
         ("claude_sdk", current["claude_sdk"], upstream["claude_sdk"]),
@@ -169,7 +428,10 @@ def cmd_check(args: argparse.Namespace) -> int:
         ("kiro_version", current["kiro_version"], upstream["kiro_version"]),
     ]
     if args.json:
-        print(json.dumps({"current": current, "upstream": upstream}, indent=2))
+        payload: dict[str, Any] = {"current": current, "upstream": upstream}
+        if openrouter is not None:
+            payload["openrouter"] = openrouter
+        print(json.dumps(payload, indent=2))
         return 0
 
     print(f"Bridge version: {current.get('bridge_version', 'unknown')}")
@@ -189,6 +451,17 @@ def cmd_check(args: argparse.Namespace) -> int:
     print("Local host CLIs on PATH:")
     for name, ver in upstream["local_clis"].items():
         print(f"  {name:<10} {ver}")
+    if openrouter is not None:
+        print()
+        if openrouter.get("error"):
+            print(f"OpenRouter free+tools check ({openrouter['config_path']}): UNAVAILABLE ({openrouter['error']})")
+        elif openrouter["results"]:
+            print(f"OpenRouter free+tools check ({openrouter['config_path']}):")
+            for item in openrouter["results"]:
+                extra = "" if item["status"] == "MISSING" else f" (free={item['free']} tools={item['tools']})"
+                print(f"  {item['status']:<7} {item['id']}{extra}")
+            if openrouter["drift"]:
+                print("  Suggested free+tools candidates:", ", ".join(openrouter["sample_free_tools_candidates"][:5]))
     return 0
 
 
@@ -280,8 +553,303 @@ def cmd_apply(args: argparse.Namespace) -> int:
     print("Next manual updates before PR:")
     print("  1. Update CHANGELOG.md and docs/compatibility.md with observed catalogs and image IDs.")
     print("  2. Update docs/onboarding.md and examples/*.toml comments if versions/models changed.")
-    print("  3. Build candidate reader + toolchain images under refresh-YYYYMMDD tags.")
+    print("  3. Run tools/provider_refresh.py image-build --apply.")
     print("  4. Run tools/provider_refresh.py verify-local.")
+    return 0
+
+
+def validate_candidate_tag_suffix(tag_suffix: str) -> str:
+    if not tag_suffix or tag_suffix.lower() in FORBIDDEN_CANDIDATE_TAGS:
+        raise RuntimeError(
+            f"refusing forbidden mutable tag suffix {tag_suffix!r}; candidate builds never target :latest"
+        )
+    if not VALID_TAG_RE.fullmatch(tag_suffix):
+        raise RuntimeError(f"invalid candidate tag suffix: {tag_suffix!r}")
+    return tag_suffix
+
+
+def cmd_image_build(args: argparse.Namespace) -> int:
+    default_suffix = f"refresh-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%SZ')}"
+    tag_suffix = validate_candidate_tag_suffix(args.tag_suffix or default_suffix)
+    reader_tag = f"a2a-agent-reader:{tag_suffix}"
+    toolchain_tag = f"a2a-toolchain:{tag_suffix}"
+    reader_cmd = [
+        "docker",
+        "build",
+        "-t",
+        reader_tag,
+        "-f",
+        str(READER_FILE),
+        str(READER_FILE.parent),
+    ]
+    toolchain_cmd = [
+        "docker",
+        "build",
+        "--build-arg",
+        f"READER_IMAGE={reader_tag}",
+        "-t",
+        toolchain_tag,
+        "-f",
+        str(TOOLCHAIN_FILE),
+        str(REPO_ROOT),
+    ]
+    if not args.apply:
+        print("[dry-run] pass --apply to build candidate images (never touches :latest):")
+        print("  +", " ".join(reader_cmd))
+        print("  +", " ".join(toolchain_cmd))
+        return 0
+
+    for existing_tag in (reader_tag, toolchain_tag):
+        probe = subprocess.run(
+            ["docker", "image", "inspect", existing_tag],
+            capture_output=True,
+            text=True,
+        )
+        if probe.returncode == 0:
+            raise RuntimeError(
+                f"refusing to overwrite existing candidate tag {existing_tag}; pass a unique --tag-suffix"
+            )
+
+    subprocess.run(reader_cmd, cwd=REPO_ROOT, check=True)
+    before = subprocess.check_output(
+        ["docker", "image", "inspect", reader_tag, "--format", "{{.Id}}"],
+        text=True,
+    ).strip()
+    subprocess.run(toolchain_cmd, cwd=REPO_ROOT, check=True)
+    after = subprocess.check_output(
+        ["docker", "image", "inspect", reader_tag, "--format", "{{.Id}}"],
+        text=True,
+    ).strip()
+    if before != after:
+        raise RuntimeError(f"reader tag {reader_tag} drifted during toolchain build: {before} != {after}")
+
+    tc_id = subprocess.check_output(
+        ["docker", "image", "inspect", toolchain_tag, "--format", "{{.Id}}"],
+        text=True,
+    ).strip()
+    summary = subprocess.check_output(
+        [
+            "docker",
+            "image",
+            "inspect",
+            reader_tag,
+            toolchain_tag,
+            "--format",
+            "{{.RepoTags}} {{.Id}} {{json .Config.Labels}}",
+        ],
+        text=True,
+    )
+    print(summary.strip())
+    print(f"READER_TAG={reader_tag}")
+    print(f"READER_IMAGE_ID={before}")
+    print(f"TOOLCHAIN_TAG={toolchain_tag}")
+    print(f"TOOLCHAIN_IMAGE_ID={tc_id}")
+    return 0
+
+
+def check_operator_drained(operator_url: str, bridge_bin: str) -> None:
+    req = urllib.request.Request(
+        f"{operator_url.rstrip('/')}/metrics",
+        headers={"Authorization": "Bearer local-readiness"},
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        metrics = resp.read().decode("utf-8")
+    metric_lines = {line.strip() for line in metrics.splitlines()}
+    if "bridge_queue_depth 0" not in metric_lines or "bridge_turns_in_flight 0" not in metric_lines:
+        raise RuntimeError(
+            "operator metrics show active turns or queued work; drain before upgrading host CLIs"
+        )
+    tasks = subprocess.run(
+        [bridge_bin, "task", "list", "--url", operator_url],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    if tasks.stdout.strip():
+        raise RuntimeError(
+            f"operator reports active/pending tasks; drain before upgrading host CLIs:\n{tasks.stdout.strip()}"
+        )
+
+
+def cmd_host_upgrade(args: argparse.Namespace) -> int:
+    pins = read_current_pins()
+    kiro_manifest_ver, kiro_hashes = fetch_kiro_manifest()
+    if kiro_manifest_ver != pins["kiro_version"]:
+        raise RuntimeError(
+            f"Kiro stable manifest version ({kiro_manifest_ver}) differs from repo pin ({pins['kiro_version']}); "
+            "run `apply` first or verify the manifest pin explicitly."
+        )
+    darwin_sha256 = kiro_hashes["darwin_zip"]
+    node_prefix = Path(args.node_prefix).expanduser().resolve()
+
+    plan = [
+        f"Claude ACP:  @agentclientprotocol/claude-agent-acp@{pins['claude_acp']} + SDK @{pins['claude_sdk']} (CC {pins['claude_code']})",
+        f"Codex ACP:   @agentclientprotocol/codex-acp@{pins['codex_acp']} + nested & global @openai/codex@{pins['codex_cli']}",
+        f"OpenCode:    opencode-ai@{pins['opencode']}",
+        f"Kiro CLI:    kiro-cli {pins['kiro_version']} (darwin zip sha256={darwin_sha256})",
+        f"Node prefix: {node_prefix}",
+    ]
+    if not args.apply:
+        print("[dry-run] pass --apply --confirm-paused --rollback-dir <new-dir> to execute host provider upgrade:")
+        for line in plan:
+            print(" ", line)
+        return 0
+
+    if not args.confirm_paused:
+        raise RuntimeError(
+            "refusing host upgrade: --confirm-paused is required after operator confirms submissions "
+            "are paused and no warm contexts or detached tasks are owned (SERVICE.md)"
+        )
+    if not args.rollback_dir:
+        raise RuntimeError("--rollback-dir is required with --apply")
+    rollback_dir = Path(args.rollback_dir).expanduser()
+    prev_tar = rollback_dir / "prev-node-modules.tgz"
+    prev_kiro = rollback_dir / "kiro-cli.prev"
+    if prev_tar.exists() or prev_kiro.exists():
+        raise RuntimeError(
+            f"refusing to overwrite existing rollback archive in {rollback_dir}; "
+            "use a new rollback directory or restore from the preserved archive first"
+        )
+    rollback_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(rollback_dir, 0o700)
+
+    if not args.skip_drain_check:
+        check_operator_drained(args.operator_url, args.bridge_bin)
+
+    # Pre-download and SHA-256-verify Kiro archive BEFORE mutating any host package tree.
+    kiro_url = f"https://prod.download.cli.kiro.dev/stable/{pins['kiro_version']}/kirocli-universal-darwin.zip"
+    kiro_zip_bytes = fetch_bytes(kiro_url, timeout=120)
+    kiro_digest = hashlib.sha256(kiro_zip_bytes).hexdigest()
+    if kiro_digest != darwin_sha256:
+        raise RuntimeError(f"Kiro darwin archive digest mismatch: {kiro_digest} != {darwin_sha256}")
+
+    env = os.environ.copy()
+    # Scrub npm prefix overrides so global npm install cannot target a different prefix than rollback/verify.
+    for key in list(env):
+        if key.lower() == "npm_config_prefix":
+            env.pop(key, None)
+    env["PATH"] = f"{node_prefix / 'bin'}:{Path.home() / '.local/bin'}:{env.get('PATH', '')}"
+
+    # 1. Archive prior host npm trees & kiro-cli for rollback.
+    subprocess.run(
+        [
+            "tar",
+            "-czf",
+            str(prev_tar),
+            "-C",
+            str(node_prefix / "lib/node_modules"),
+            "./@agentclientprotocol/claude-agent-acp",
+            "./@agentclientprotocol/codex-acp",
+            "./@openai/codex",
+            "./opencode-ai",
+        ],
+        check=True,
+    )
+    kiro_bin = Path.home() / ".local/bin/kiro-cli"
+    if kiro_bin.is_file():
+        shutil.copy2(kiro_bin, prev_kiro)
+
+    try:
+        # 2. Install exact pinned global + nested npm packages inside the single resolved node_prefix.
+        subprocess.run(
+            [
+                "npm",
+                "install",
+                "-g",
+                "--prefix",
+                str(node_prefix),
+                f"@agentclientprotocol/claude-agent-acp@{pins['claude_acp']}",
+                f"@agentclientprotocol/codex-acp@{pins['codex_acp']}",
+                f"@openai/codex@{pins['codex_cli']}",
+                f"opencode-ai@{pins['opencode']}",
+            ],
+            env=env,
+            check=True,
+        )
+        subprocess.run(
+            [
+                "npm",
+                "install",
+                "--prefix",
+                str(node_prefix / "lib/node_modules/@agentclientprotocol/claude-agent-acp"),
+                "--omit=dev",
+                "--no-save",
+                "--package-lock=false",
+                f"@anthropic-ai/claude-agent-sdk@{pins['claude_sdk']}",
+            ],
+            env=env,
+            check=True,
+        )
+        subprocess.run(
+            [
+                "npm",
+                "install",
+                "--prefix",
+                str(node_prefix / "lib/node_modules/@agentclientprotocol/codex-acp"),
+                "--omit=dev",
+                "--no-save",
+                "--package-lock=false",
+                f"@openai/codex@{pins['codex_cli']}",
+            ],
+            env=env,
+            check=True,
+        )
+        opencode_bin = str(node_prefix / "bin/opencode")
+        if subprocess.run([opencode_bin, "--version"], env=env, capture_output=True).returncode != 0:
+            subprocess.run(
+                ["node", str(node_prefix / "lib/node_modules/opencode-ai/postinstall.mjs")],
+                env=env,
+                check=True,
+            )
+
+        # 3. Verify exact installed npm versions inside node_prefix.
+        nm = node_prefix / "lib/node_modules"
+        checks = [
+            (nm / "@agentclientprotocol/claude-agent-acp/package.json", "version", pins["claude_acp"]),
+            (
+                nm / "@agentclientprotocol/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk/package.json",
+                "version",
+                pins["claude_sdk"],
+            ),
+            (
+                nm / "@agentclientprotocol/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk/package.json",
+                "claudeCodeVersion",
+                pins["claude_code"],
+            ),
+            (nm / "@agentclientprotocol/codex-acp/package.json", "version", pins["codex_acp"]),
+            (
+                nm / "@agentclientprotocol/codex-acp/node_modules/@openai/codex/package.json",
+                "version",
+                pins["codex_cli"],
+            ),
+            (nm / "@openai/codex/package.json", "version", pins["codex_cli"]),
+        ]
+        for pkg_json, field, expected in checks:
+            got = json.loads(pkg_json.read_text(encoding="utf-8")).get(field)
+            if got != expected:
+                raise RuntimeError(f"host mismatch in {pkg_json}: {field}={got!r}, expected {expected!r}")
+        oc_got = subprocess.check_output([opencode_bin, "--version"], env=env, text=True).strip()
+        if oc_got != pins["opencode"]:
+            raise RuntimeError(f"host opencode mismatch: {oc_got!r} != {pins['opencode']!r}")
+
+        # 4. Install pre-verified macOS kiro-cli archive.
+        with tempfile.TemporaryDirectory(prefix="kiro-upgrade-") as tmp:
+            zip_path = Path(tmp) / "kirocli.zip"
+            zip_path.write_bytes(kiro_zip_bytes)
+            subprocess.run(["unzip", "-q", str(zip_path), "-d", tmp], check=True)
+            subprocess.run([str(Path(tmp) / "kirocli/install.sh"), "--no-modify-path"], env=env, check=True)
+
+        kiro_got = subprocess.check_output([str(kiro_bin), "--version"], env=env, text=True).strip()
+        if kiro_got != f"kiro-cli {pins['kiro_version']}":
+            raise RuntimeError(f"host kiro-cli mismatch: {kiro_got!r} != 'kiro-cli {pins['kiro_version']}'")
+    except Exception:
+        print(
+            f"Host upgrade failed; rollback archives preserved at {prev_tar} and {prev_kiro}",
+            file=sys.stderr,
+        )
+        raise
+
+    print("Host provider upgrade complete and verified. Rollback archive:", rollback_dir)
     return 0
 
 
@@ -372,6 +940,8 @@ def main() -> int:
 
     p_check = sub.add_parser("check", help="Discover latest upstream provider/ACP pins and diff against repo.")
     p_check.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    p_check.add_argument("--operator-config", help="Operator TOML path for OpenRouter free+tools drift check.")
+    p_check.add_argument("--skip-openrouter", action="store_true", help="Skip OpenRouter API fallback drift check.")
     p_check.set_defaults(func=cmd_check)
 
     p_apply = sub.add_parser("apply", help="Apply discovered provider/ACP pins to repo files.")
@@ -380,6 +950,33 @@ def main() -> int:
     p_apply.add_argument("--bridge-version", help="Bump [workspace.package].version and Cargo.lock workspace entries.")
     p_apply.add_argument("--dry-run", action="store_true", help="Preview files that would change.")
     p_apply.set_defaults(func=cmd_apply)
+
+    p_img = sub.add_parser("image-build", help="Build uniquely tagged reader + toolchain candidate images.")
+    p_img.add_argument("--tag-suffix", help="Unique candidate tag suffix (default: refresh-YYYYMMDD-HHMMSSZ; refuses latest).")
+    p_img.add_argument("--apply", action="store_true", help="Execute docker builds (dry-run without this flag).")
+    p_img.set_defaults(func=cmd_image_build)
+
+    p_host = sub.add_parser("host-upgrade", help="Upgrade host npm ACP adapters/CLIs and macOS kiro-cli to repo pins.")
+    p_host.add_argument("--apply", action="store_true", help="Execute host upgrades (dry-run without this flag).")
+    p_host.add_argument(
+        "--confirm-paused",
+        action="store_true",
+        help="Required with --apply after operator confirms submissions are paused and no warm contexts/tasks are owned.",
+    )
+    p_host.add_argument("--rollback-dir", help="New private directory for rollback npm archive and kiro-cli backup.")
+    p_host.add_argument(
+        "--node-prefix",
+        default="~/.local/share/mise/installs/node/lts",
+        help="Host Node prefix (default: ~/.local/share/mise/installs/node/lts).",
+    )
+    p_host.add_argument("--operator-url", default="http://127.0.0.1:18080", help="Operator URL for drain check.")
+    p_host.add_argument(
+        "--bridge-bin",
+        default=str(Path.home() / ".local/bin/a2a-bridge"),
+        help="Bridge CLI binary used for `task list` drain verification.",
+    )
+    p_host.add_argument("--skip-drain-check", action="store_true", help="Skip live operator drain check.")
+    p_host.set_defaults(func=cmd_host_upgrade)
 
     p_verify = sub.add_parser("verify-local", help="Run clean-env local lint, deny, hygiene, and test gates.")
     p_verify.add_argument("--fast", action="store_true", help="Run only container pin contract tests instead of full workspace suite.")

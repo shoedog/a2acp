@@ -48,6 +48,8 @@ const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MAX_TIMEOUT_SECS: u64 = 900;
 const CLEANUP_TIMEOUT_SECS: u64 = 10;
 const MAX_CAPTURED_TEXT_BYTES: usize = 1024;
+const MAX_OUTPUT_PREVIEW_BYTES: usize = 512;
+const MAX_RAW_PREVIEW_CAPTURE_BYTES: usize = 4096;
 const DIAGNOSTIC_CAPACITY: usize = 128;
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 // Shared with `compatibility` so plan-time pinning and smoke-time rechecks agree
@@ -109,6 +111,7 @@ struct SmokeArgs {
     session_cwd: Option<PathBuf>,
     timeout_secs: u64,
     include_redacted_stderr: bool,
+    include_redacted_output_preview: bool,
     out: Option<PathBuf>,
     fallback_guard: Option<FallbackSmokeGuard>,
     internal_compat_executable_fd: Option<i32>,
@@ -133,6 +136,7 @@ fn parse_args(args: &[String]) -> Result<SmokeArgs, BoxError> {
     let mut session_cwd = None;
     let mut timeout_secs = None;
     let mut include_redacted_stderr = false;
+    let mut include_redacted_output_preview = false;
     let mut out = None;
     let mut expected_config_sha256 = None;
     let mut expected_executable_sha256 = None;
@@ -166,6 +170,10 @@ fn parse_args(args: &[String]) -> Result<SmokeArgs, BoxError> {
                 return Err("smoke: duplicate --include-redacted-stderr".into());
             }
             "--include-redacted-stderr" => include_redacted_stderr = true,
+            "--include-redacted-output-preview" if include_redacted_output_preview => {
+                return Err("smoke: duplicate --include-redacted-output-preview".into());
+            }
+            "--include-redacted-output-preview" => include_redacted_output_preview = true,
             "--agent" if agent.is_some() => return Err("smoke: duplicate --agent".into()),
             "--agent" => agent = Some(value(&mut it, "--agent")?),
             "--config" if config.is_some() => return Err("smoke: duplicate --config".into()),
@@ -452,6 +460,7 @@ fn parse_args(args: &[String]) -> Result<SmokeArgs, BoxError> {
         session_cwd,
         timeout_secs,
         include_redacted_stderr,
+        include_redacted_output_preview,
         out,
         fallback_guard,
         internal_compat_executable_fd,
@@ -681,6 +690,20 @@ struct TurnRecord {
     stop_reason: Option<&'static str>,
     exact_pong: bool,
     text_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text_chunk_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    final_answer_chunk_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contains_pong: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    redacted_output_preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_preview_redaction: Option<&'static str>,
+    #[serde(skip)]
+    raw_output_preview: Option<String>,
+    #[serde(skip)]
+    raw_output_preview_truncated: bool,
     tool_event_count: u64,
     permission_update_count: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -696,6 +719,13 @@ impl Default for TurnRecord {
             stop_reason: None,
             exact_pong: false,
             text_bytes: 0,
+            text_chunk_count: None,
+            final_answer_chunk_count: None,
+            contains_pong: None,
+            redacted_output_preview: None,
+            output_preview_redaction: None,
+            raw_output_preview: None,
+            raw_output_preview_truncated: false,
             tool_event_count: 0,
             permission_update_count: 0,
             usage: None,
@@ -1638,6 +1668,12 @@ async fn drain_stream(
     };
     let mut captured = Vec::new();
     let mut capture_overflow = false;
+    let mut preview_buf = Vec::new();
+    let mut preview_truncated = false;
+    let mut text_chunks: u64 = 0;
+    let mut final_answer_chunks: u64 = 0;
+    let mut pong_seen = false;
+    let mut pong_tail = Vec::with_capacity(3);
     let mut usage: Option<UsageSnapshot> = None;
     let mut invalid_cost_observed = false;
 
@@ -1656,8 +1692,49 @@ async fn drain_stream(
                     deadline_timeout: None,
                 };
             }
-            Ok(Update::Text(text) | Update::FinalAnswer(text)) => {
+            Ok(update @ (Update::Text(_) | Update::FinalAnswer(_))) => {
+                let is_final = matches!(update, Update::FinalAnswer(_));
+                let (Update::Text(text) | Update::FinalAnswer(text)) = update else {
+                    unreachable!();
+                };
+                if is_final {
+                    final_answer_chunks = final_answer_chunks.saturating_add(1);
+                } else {
+                    text_chunks = text_chunks.saturating_add(1);
+                }
+                if !pong_seen {
+                    let bytes = text.as_bytes();
+                    if bytes.windows(4).any(|w| w == b"PONG") {
+                        pong_seen = true;
+                    } else if !pong_tail.is_empty() && !bytes.is_empty() {
+                        let boundary_take = bytes.len().min(3);
+                        let mut window = Vec::with_capacity(pong_tail.len() + boundary_take);
+                        window.extend_from_slice(&pong_tail);
+                        window.extend_from_slice(&bytes[..boundary_take]);
+                        if window.windows(4).any(|w| w == b"PONG") {
+                            pong_seen = true;
+                        }
+                    }
+                    if !pong_seen && !bytes.is_empty() {
+                        pong_tail.extend_from_slice(bytes);
+                        if pong_tail.len() > 3 {
+                            let drop_n = pong_tail.len() - 3;
+                            pong_tail.drain(..drop_n);
+                        }
+                    }
+                }
                 turn.text_bytes = turn.text_bytes.saturating_add(text.len() as u64);
+                if preview_buf.len() < MAX_RAW_PREVIEW_CAPTURE_BYTES {
+                    let remaining = MAX_RAW_PREVIEW_CAPTURE_BYTES - preview_buf.len();
+                    if text.len() > remaining {
+                        preview_buf.extend_from_slice(&text.as_bytes()[..remaining]);
+                        preview_truncated = true;
+                    } else {
+                        preview_buf.extend_from_slice(text.as_bytes());
+                    }
+                } else if !text.is_empty() {
+                    preview_truncated = true;
+                }
                 if captured.len().saturating_add(text.len()) <= MAX_CAPTURED_TEXT_BYTES {
                     captured.extend_from_slice(text.as_bytes());
                 } else {
@@ -1701,6 +1778,15 @@ async fn drain_stream(
         turn.terminal_state = "eof_without_terminal";
     }
     turn.exact_pong = !capture_overflow && captured.as_slice() == b"PONG";
+    if !turn.exact_pong && (turn.text_bytes > 0 || turn.terminal_state == "completed") {
+        turn.text_chunk_count = Some(text_chunks);
+        turn.final_answer_chunk_count = Some(final_answer_chunks);
+        turn.contains_pong = Some(pong_seen);
+        if !preview_buf.is_empty() {
+            turn.raw_output_preview = Some(String::from_utf8_lossy(&preview_buf).into_owned());
+            turn.raw_output_preview_truncated = preview_truncated;
+        }
+    }
 
     let successful = turn.terminal_state == "completed"
         && turn.exact_pong
@@ -1713,6 +1799,32 @@ async fn drain_stream(
         error,
         static_failure: None,
         deadline_timeout: None,
+    }
+}
+
+fn attach_redacted_output_preview(
+    turn: &mut TurnRecord,
+    include_preview: bool,
+    redactor: &DiagnosticRedactor,
+) {
+    let raw = turn.raw_output_preview.take();
+    let truncated = std::mem::take(&mut turn.raw_output_preview_truncated);
+    if !include_preview || turn.exact_pong {
+        return;
+    }
+    if let Some(raw) = raw {
+        // Every known secret starting inside the 512-byte output preview must fit completely
+        // inside the raw capture window before redaction; otherwise a secret could straddle the
+        // raw cutoff and evade exact-value matching. Fail closed when indeterminate.
+        let lookahead = MAX_RAW_PREVIEW_CAPTURE_BYTES.saturating_sub(MAX_OUTPUT_PREVIEW_BYTES);
+        if truncated && redactor.max_known_value_bytes() > lookahead {
+            return;
+        }
+        let redacted = redactor.sanitize_stderr_line(&raw, MAX_OUTPUT_PREVIEW_BYTES);
+        if !redacted.is_empty() {
+            turn.redacted_output_preview = Some(redacted);
+            turn.output_preview_redaction = Some("best_effort");
+        }
     }
 }
 
@@ -2567,6 +2679,11 @@ async fn run_attempt(args: &SmokeArgs) -> SmokeArtifactV2 {
     )
     .await;
     let failed = apply_execute_result(&mut state, result);
+    attach_redacted_output_preview(
+        &mut state.artifact.turn,
+        args.include_redacted_output_preview,
+        &artifact_redactor,
+    );
     if let Some(target) = state.artifact.target.as_mut() {
         target.model_catalog = Some(model_catalog_record(
             backend.session_catalog(&session),
@@ -3160,6 +3277,7 @@ mod tests {
             session_cwd: None,
             timeout_secs: 1,
             include_redacted_stderr: false,
+            include_redacted_output_preview: false,
             out: None,
             fallback_guard: None,
             internal_compat_executable_fd: None,
@@ -4976,5 +5094,116 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o644
         );
+    }
+
+    #[test]
+    fn parse_args_supports_and_deduplicates_redacted_output_preview_flag() {
+        let parsed = parse_args(&cli_args(&["--include-redacted-output-preview"])).unwrap();
+        assert!(parsed.include_redacted_output_preview);
+
+        let err = parse_args(&cli_args(&[
+            "--include-redacted-output-preview",
+            "--include-redacted-output-preview",
+        ]))
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("duplicate --include-redacted-output-preview"));
+    }
+
+    #[tokio::test]
+    async fn drain_stream_omits_mismatch_diagnostics_on_exact_pong_and_populates_on_mismatch() {
+        let rich = Arc::new(SmokeRichSink::default());
+        let ok_stream = Box::pin(futures::stream::iter(vec![
+            Ok(Update::Text("PONG".into())),
+            Ok(Update::Done {
+                stop_reason: "end_turn".into(),
+                prefix_attestation: Default::default(),
+            }),
+        ]));
+        let ok_res = drain_stream(ok_stream, Arc::clone(&rich)).await;
+        assert!(ok_res.turn.exact_pong);
+        assert!(ok_res.turn.text_chunk_count.is_none());
+        assert!(ok_res.turn.final_answer_chunk_count.is_none());
+        assert!(ok_res.turn.contains_pong.is_none());
+        assert!(ok_res.turn.raw_output_preview.is_none());
+        let ok_json = serde_json::to_value(&ok_res.turn).unwrap();
+        assert!(ok_json.get("text_chunk_count").is_none());
+        assert!(ok_json.get("contains_pong").is_none());
+
+        let mismatch_stream = Box::pin(futures::stream::iter(vec![
+            Ok(Update::Text("hook notice sk-secret-token-value ".into())),
+            Ok(Update::FinalAnswer("PONG".into())),
+            Ok(Update::Done {
+                stop_reason: "end_turn".into(),
+                prefix_attestation: Default::default(),
+            }),
+        ]));
+        let mut mismatch_res = drain_stream(mismatch_stream, Arc::clone(&rich)).await;
+        assert!(!mismatch_res.turn.exact_pong);
+        assert_eq!(mismatch_res.turn.text_chunk_count, Some(1));
+        assert_eq!(mismatch_res.turn.final_answer_chunk_count, Some(1));
+        assert_eq!(mismatch_res.turn.contains_pong, Some(true));
+        assert!(mismatch_res.turn.redacted_output_preview.is_none());
+
+        let redactor = DiagnosticRedactor::new(["sk-secret-token-value".to_string()]);
+        attach_redacted_output_preview(&mut mismatch_res.turn, true, &redactor);
+        let preview = mismatch_res
+            .turn
+            .redacted_output_preview
+            .as_deref()
+            .expect("opt-in preview must be populated on mismatch");
+        assert!(!preview.contains("sk-secret-token-value"));
+        assert!(preview.contains("PONG"));
+        assert_eq!(
+            mismatch_res.turn.output_preview_redaction,
+            Some("best_effort")
+        );
+    }
+
+    #[tokio::test]
+    async fn output_preview_redacts_secret_crossing_preview_boundary_and_tracks_split_pong() {
+        let rich = Arc::new(SmokeRichSink::default());
+        let secret = "opaque-boundary-credential-998877665544332211";
+        let prefix = "x".repeat(MAX_OUTPUT_PREVIEW_BYTES - 10);
+        let suffix = "y".repeat(900);
+        let stream = Box::pin(futures::stream::iter(vec![
+            Ok(Update::Text(format!("{prefix}{secret}{suffix}"))),
+            Ok(Update::Text("PO".into())),
+            Ok(Update::FinalAnswer("NG".into())),
+            Ok(Update::Done {
+                stop_reason: "end_turn".into(),
+                prefix_attestation: Default::default(),
+            }),
+        ]));
+        let mut res = drain_stream(stream, Arc::clone(&rich)).await;
+        assert!(!res.turn.exact_pong);
+        assert_eq!(res.turn.contains_pong, Some(true));
+        assert_eq!(res.turn.text_chunk_count, Some(2));
+        assert_eq!(res.turn.final_answer_chunk_count, Some(1));
+
+        let redactor = DiagnosticRedactor::new([secret.to_string()]);
+        attach_redacted_output_preview(&mut res.turn, true, &redactor);
+        let preview = res
+            .turn
+            .redacted_output_preview
+            .as_deref()
+            .expect("preview should be redacted before 512-byte truncation");
+        assert!(
+            !preview.contains("opaque-boundary"),
+            "partial secret leaked across preview boundary: {preview}"
+        );
+        assert!(preview.len() <= MAX_OUTPUT_PREVIEW_BYTES);
+
+        // Completed empty mismatch still emits zero chunk counts and contains_pong=false.
+        let empty_stream = Box::pin(futures::stream::iter(vec![Ok(Update::Done {
+            stop_reason: "end_turn".into(),
+            prefix_attestation: Default::default(),
+        })]));
+        let empty_res = drain_stream(empty_stream, rich).await;
+        assert!(!empty_res.turn.exact_pong);
+        assert_eq!(empty_res.turn.text_chunk_count, Some(0));
+        assert_eq!(empty_res.turn.final_answer_chunk_count, Some(0));
+        assert_eq!(empty_res.turn.contains_pong, Some(false));
     }
 }

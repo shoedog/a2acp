@@ -61,23 +61,17 @@ Then manually update human-authored notes:
 Install candidate npm adapters in a mode-`0700` scratch prefix under `/private/tmp` and run
 provider-free `validate`, `models --json`, and `doctor --json` before touching production trees.
 
-Build dated candidate images without moving `latest`:
+Build collision-resistant candidate images without moving `latest`:
 
 ```bash
-date_tag="refresh-$(date +%Y%m%d)"
-docker build -t "a2a-agent-reader:${date_tag}" -f deploy/containers/reader.Containerfile deploy/containers
-reader_before="$(docker image inspect "a2a-agent-reader:${date_tag}" --format '{{.Id}}')"
-docker build \
-  --build-arg "READER_IMAGE=a2a-agent-reader:${date_tag}" \
-  -t "a2a-toolchain:${date_tag}" \
-  -f deploy/containers/toolchain.Containerfile .
-reader_after="$(docker image inspect "a2a-agent-reader:${date_tag}" --format '{{.Id}}')"
-test "$reader_before" = "$reader_after"
-docker image inspect "a2a-agent-reader:${date_tag}" "a2a-toolchain:${date_tag}" \
-  --format '{{.RepoTags}} {{.Id}} {{json .Config.Labels}}'
+python3 tools/provider_refresh.py image-build --apply
 ```
 
-Record the resulting image IDs in `docs/compatibility.md`.
+This builds `a2a-agent-reader:refresh-YYYYMMDD-HHMMSSZ` and
+`a2a-toolchain:refresh-YYYYMMDD-HHMMSSZ` (verifying `READER_BEFORE == READER_AFTER`), never touches
+`:latest`, refuses to overwrite an existing tag, and prints `READER_TAG`, `READER_IMAGE_ID`,
+`TOOLCHAIN_TAG`, `TOOLCHAIN_IMAGE_ID`, and image labels. Record the resulting immutable image IDs
+in `docs/compatibility.md`.
 
 ### 4. Run deterministic local gates (clean environment)
 
@@ -124,15 +118,23 @@ tasks are owned (`SERVICE.md`). Never bypass `--confirm-paused`.
    install -m 755 target/release/a2a-bridge "$rel_dir/a2a-bridge"
    ```
 
-2. Archive prior host packages (`prev.tgz`, `kiro-prev`) inside the new swap directory, then
-   upgrade the host mise Node prefix (including nested `@anthropic-ai/claude-agent-sdk` and
-   `@openai/codex` under their respective adapters) and host `kiro-cli` from the SHA-256-verified
-   macOS archive.
-3. Promote the verified Docker images while retaining the previous dated rollback tags:
+2. Archive prior host packages and upgrade host npm + nested ACP packages and `kiro-cli` to the
+   exact repository pins (requires `--confirm-paused` and refuses if live metrics or `task list`
+   show active turns, contexts, or detached tasks):
 
    ```bash
-   docker tag "a2a-agent-reader:${date_tag}" a2a-agent-reader:latest
-   docker tag "a2a-toolchain:${date_tag}" a2a-toolchain:latest
+   python3 tools/provider_refresh.py host-upgrade \
+     --apply \
+     --confirm-paused \
+     --rollback-dir "$HOME/Library/Application Support/a2a-bridge/operator/swap-$(date +%Y%m%d)/host-rollback"
+   ```
+3. Promote the verified Docker images by immutable image ID (`READER_IMAGE_ID` and
+   `TOOLCHAIN_IMAGE_ID` printed by `image-build --apply`) while retaining the previous dated
+   rollback tags:
+
+   ```bash
+   docker tag "$READER_IMAGE_ID" a2a-agent-reader:latest
+   docker tag "$TOOLCHAIN_IMAGE_ID" a2a-toolchain:latest
    ```
 
 4. Prepare the candidate operator config (`a2a-bridge.toml`) with the new immutable image IDs
@@ -155,7 +157,8 @@ tasks are owned (`SERVICE.md`). Never bypass `--confirm-paused`.
 ## Rollback
 
 Never use a floating tag or `latest` for rollback. After a coordinated pause:
-1. Restore the previous host npm archive (`prev.tgz`) and `kiro-prev` binary if host CLIs changed.
+1. Restore the previous host npm archive (`host-rollback/prev-node-modules.tgz`) and
+   `host-rollback/kiro-cli.prev` binary if host CLIs changed.
 2. Retag the previous dated Docker images (`a2a-agent-reader:refresh-<prev>`,
    `a2a-toolchain:refresh-<prev>`) back to `:latest`.
 3. Re-run `tools/operator_swap.zsh` pointing `--release-bin` at the prior
