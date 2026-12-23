@@ -7,6 +7,37 @@ release (see [`docs/adr/`](docs/adr/) for the full architectural record).
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-23
+
+### Added
+
+- Added warm-session enumeration (`GET /admin/sessions`, `SessionList` RPC,
+  `a2a-bridge session list`) and graceful admission drain (`GET/POST /admin/drain`
+  with optional `[server] admin_token_env` bearer auth and `--auto-drain` in
+  `tools/operator_swap.zsh`) (#289).
+- Added non-exact-PONG diagnostic fields (`text_chunk_count`,
+  `final_answer_chunk_count`, `contains_pong`) and opt-in
+  `--include-redacted-output-preview` to `a2a-bridge smoke` (#288).
+- Extended `tools/provider_refresh.py` with OpenRouter free+tools drift checks,
+  collision-resistant `image-build`, and guarded `host-upgrade`, wired
+  `tools/provider_refresh_test.py` into CI, and upgraded GitHub Actions to
+  Node 24-native versions (#288, #289).
+
+### Fixed
+
+- Recorded adapter-resolved raw model IDs in additive
+  `UsageAttributionV1.resolved_raw_model` (preserving frozen billing keys and
+  redacting delivered credentials) and unified registry/billing reload generations
+  atomically across direct, warm, fork, compaction, fallback, and workflow paths
+  (#211, #212, #291).
+- Drained in-flight sibling workflow nodes on `run_node` errors and hardened SSE
+  disconnect handling so fatal terminal results are not lost behind buffered
+  events (#195, #230, #290).
+- Retained mid-stream test failure lines in `bridge-controller::verify::truncate_output`
+  (#223), made containerized Python `uv venv --clear /cache/venv` verification
+  idempotent (#182), and cleared OpenCode / direct-CLI `doctor` provenance
+  false-warn noise (#179, #288).
+
 ## [0.5.1] - 2026-12-22
 
 ### Added
