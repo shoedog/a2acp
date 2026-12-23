@@ -4485,13 +4485,13 @@ fn spawn_local_producer(
             disconnect.mark_disconnected();
             // Failure observation is independent of SSE delivery on both uncapped and
             // governed paths: once prompt ownership exists and the receiver closes, drain
-            // buffered ready events (finishing any in-flight local usage write) so a
+            // buffered ready provider updates (bounded at the raw provider-update layer by
+            // `DisconnectDrainSignal` while letting local SQLite usage writes finish) so a
             // queued fatal error still marks the turn failed and expires the exact warm
-            // session, while a pending provider stops immediately and a huge ready burst
-            // stays bounded.
-            const MAX_POST_DISCONNECT_READY_EVENTS: usize = 64;
+            // session, while a pending provider stops immediately and runaway ready bursts
+            // stay bounded.
             if !switching && !abort.is_cancelled() && !errored && disconnect.is_prompt_opened() {
-                for _ in 0..MAX_POST_DISCONNECT_READY_EVENTS {
+                loop {
                     let next = tokio::select! {
                         biased;
                         _ = abort.cancelled() => break,
@@ -4513,12 +4513,6 @@ fn spawn_local_producer(
                                     if let Some(w) = warm.as_ref() {
                                         w.record_usage(snap.clone()).await;
                                     }
-                                }
-                            } else if e.kind() == &EventKind::Terminal
-                                && e.outcome() == Some(TaskOutcome::Canceled)
-                            {
-                                if let Some(warm) = warm.as_mut() {
-                                    warm.observe_exit(WarmCompletionExit::Canceled);
                                 }
                             }
                         }
@@ -16710,9 +16704,10 @@ mod tests {
         .await;
 
         let consumed = updates.load(Ordering::SeqCst);
+        let max_allowed = 1 + bridge_core::translator::MAX_POST_DISCONNECT_READY_UPDATES;
         assert!(
-            consumed < 128,
-            "bounded post-disconnect ready drain must stop before exhausting the 128-item burst (consumed {consumed})"
+            consumed <= max_allowed,
+            "bounded post-disconnect ready drain must stop at or before {max_allowed} raw updates (consumed {consumed})"
         );
     }
 
@@ -23286,20 +23281,24 @@ mod tests {
 
     #[tokio::test]
     async fn sse_disconnect_observes_fatal_error_behind_more_than_two_buffered_events() {
-        // Issue #230 part 1 (uncapped path): queue >2 usage events OR >2 text chunks
-        // followed by a fatal ACP error, close the receiver, and assert both a Failed
-        // turn outcome and expiry of that exact warm session; plus a pending-provider
-        // control that still cancels cleanly.
+        // Issue #230 part 1 (uncapped path): queue >2 usage events, >2 text chunks, or
+        // a single large text update expanding to >64 translated chunks followed by a
+        // fatal ACP error; close the receiver while the stream is already opened, and
+        // assert both a Failed turn outcome and expiry of that exact warm session —
+        // plus pending-provider and empty-text-burst controls that cancel cleanly.
         #[derive(Clone, Copy)]
         enum Mode {
             UsageBurstFatal,
             ChunkBurstFatal,
+            LargeTextExpansionFatal,
             PendingControl,
+            EmptyTextBurstControl,
         }
         struct BufferedBackend {
             mode: Mode,
-            prompt_entered: Arc<tokio::sync::Notify>,
+            stream_ready: Arc<tokio::sync::Notify>,
             gate: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+            empty_polls: Arc<AtomicUsize>,
             released: Arc<std::sync::Mutex<Vec<SessionId>>>,
         }
         #[async_trait::async_trait]
@@ -23309,11 +23308,10 @@ mod tests {
                 _session: &SessionId,
                 _parts: Vec<Part>,
             ) -> Result<BackendStream, BridgeError> {
-                self.prompt_entered.notify_waiters();
                 let gate = self.gate.lock().unwrap().take();
-                if let Some(gate) = gate {
-                    let _ = gate.await;
-                }
+                let stream_ready = self.stream_ready.clone();
+                let mode = self.mode;
+                let empty_polls = self.empty_polls.clone();
                 let fatal = BridgeError::agent_failure(
                     serde_json::from_value(json!({
                         "schema_version": 1,
@@ -23337,26 +23335,48 @@ mod tests {
                         at_ms: used as i64,
                     }))
                 };
-                match self.mode {
-                    Mode::UsageBurstFatal => Ok(Box::pin(futures::stream::iter(vec![
-                        usage(1),
+                // Gate the returned stream (after `prompt()` opens and marks prompt ownership)
+                // so the test is scheduler-independent even on multi-threaded runtimes.
+                let head = futures::stream::once(async move {
+                    stream_ready.notify_waiters();
+                    if let Some(gate) = gate {
+                        let _ = gate.await;
+                    }
+                    usage(1)
+                });
+                let tail: BackendStream = match mode {
+                    Mode::UsageBurstFatal => Box::pin(futures::stream::iter(vec![
                         usage(2),
                         usage(3),
                         usage(4),
                         Err(fatal),
-                    ]))),
-                    Mode::ChunkBurstFatal => Ok(Box::pin(futures::stream::iter(vec![
+                    ])),
+                    Mode::ChunkBurstFatal => Box::pin(futures::stream::iter(vec![
                         Ok(Update::Text("a".repeat(1200))),
                         Ok(Update::Text("b".repeat(1200))),
                         Ok(Update::Text("c".repeat(1200))),
                         Ok(Update::Text("d".repeat(100))),
                         Err(fatal),
-                    ]))),
-                    Mode::PendingControl => Ok(Box::pin(futures::StreamExt::chain(
-                        futures::stream::iter(vec![usage(1), usage(2), usage(3)]),
+                    ])),
+                    Mode::LargeTextExpansionFatal => Box::pin(futures::stream::iter(vec![
+                        Ok(Update::Text("x".repeat(
+                            1200 * (bridge_core::translator::MAX_POST_DISCONNECT_READY_UPDATES + 6),
+                        ))),
+                        Err(fatal),
+                    ])),
+                    Mode::PendingControl => Box::pin(futures::StreamExt::chain(
+                        futures::stream::iter(vec![usage(2), usage(3)]),
                         futures::stream::pending(),
-                    ))),
-                }
+                    )),
+                    Mode::EmptyTextBurstControl => Box::pin(futures::StreamExt::chain(
+                        futures::stream::iter((0..256).map(move |_| {
+                            empty_polls.fetch_add(1, Ordering::SeqCst);
+                            Ok(Update::Text(String::new()))
+                        })),
+                        futures::stream::pending(),
+                    )),
+                };
+                Ok(Box::pin(futures::StreamExt::chain(head, tail)))
             }
             async fn cancel(&self, _session: &SessionId) -> Result<(), BridgeError> {
                 Ok(())
@@ -23374,16 +23394,20 @@ mod tests {
         for mode in [
             Mode::UsageBurstFatal,
             Mode::ChunkBurstFatal,
+            Mode::LargeTextExpansionFatal,
             Mode::PendingControl,
+            Mode::EmptyTextBurstControl,
         ] {
             let observer = Arc::new(RecordingObserver::default());
-            let (release_prompt, gate) = tokio::sync::oneshot::channel();
-            let prompt_entered = Arc::new(tokio::sync::Notify::new());
+            let (release_stream, gate) = tokio::sync::oneshot::channel();
+            let stream_ready = Arc::new(tokio::sync::Notify::new());
+            let empty_polls = Arc::new(AtomicUsize::new(0));
             let released = Arc::new(std::sync::Mutex::new(Vec::new()));
             let backend = Arc::new(BufferedBackend {
                 mode,
-                prompt_entered: prompt_entered.clone(),
+                stream_ready: stream_ready.clone(),
                 gate: std::sync::Mutex::new(Some(gate)),
+                empty_polls: empty_polls.clone(),
                 released: released.clone(),
             });
             let srv = build_with_observer(
@@ -23404,7 +23428,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::OK);
-            prompt_entered.notified().await;
+            stream_ready.notified().await;
             let expected_session = srv
                 .store
                 .session_for(&TaskId::parse("task-230").unwrap())
@@ -23412,9 +23436,10 @@ mod tests {
                 .unwrap()
                 .expect("dispatched warm turn records session mapping");
 
-            // Close SSE receiver, then release the queued backend stream.
+            // Release the queued stream items first so the initial item + tail are ready,
+            // then close the SSE receiver immediately.
+            let _ = release_stream.send(());
             drop(resp);
-            let _ = release_prompt.send(());
 
             wait_until(|| {
                 observer
@@ -23433,7 +23458,7 @@ mod tests {
                 })
                 .expect("TurnFinished recorded");
             match mode {
-                Mode::UsageBurstFatal | Mode::ChunkBurstFatal => {
+                Mode::UsageBurstFatal | Mode::ChunkBurstFatal | Mode::LargeTextExpansionFatal => {
                     assert!(
                         matches!(finish, bridge_core::ports::TurnOutcome::Failed(_)),
                         "buffered fatal error must yield Failed outcome, got {finish:?}"
@@ -23448,11 +23473,18 @@ mod tests {
                         "exact warm session {expected_session:?} must expire on fatal error"
                     );
                 }
-                Mode::PendingControl => {
+                Mode::PendingControl | Mode::EmptyTextBurstControl => {
                     assert!(
                         matches!(finish, bridge_core::ports::TurnOutcome::Canceled),
-                        "pending provider control must yield Canceled outcome, got {finish:?}"
+                        "pending/runaway control must yield Canceled outcome, got {finish:?}"
                     );
+                    if matches!(mode, Mode::EmptyTextBurstControl) {
+                        let polled = empty_polls.load(Ordering::SeqCst);
+                        assert!(
+                            polled <= bridge_core::translator::MAX_POST_DISCONNECT_READY_UPDATES,
+                            "empty-text burst must stay within raw post-disconnect budget (polled {polled})"
+                        );
+                    }
                     let mut idle = false;
                     for _ in 0..200 {
                         if srv
@@ -23469,11 +23501,11 @@ mod tests {
                     }
                     assert!(
                         idle,
-                        "pending provider disconnect must leave warm session idle"
+                        "pending/runaway control disconnect must leave warm session idle"
                     );
                     assert!(
                         released.lock().unwrap().is_empty(),
-                        "pending provider disconnect must not expire the session"
+                        "pending/runaway control disconnect must not expire the session"
                     );
                 }
             }
@@ -23482,9 +23514,9 @@ mod tests {
 
     #[tokio::test]
     async fn stream_message_preparation_failure_persists_no_task_session_mapping() {
-        // Issue #230 part 2: when dispatch preparation fails in `stream_message`,
-        // `srv.store.session_for(&task)` must remain None (no orphan mapping for a
-        // session that never ran).
+        // Issue #230 part 2: when dispatch preparation fails in `stream_message`
+        // (either in `accounted_local_dispatch` or in `preparation`, e.g. governed
+        // fan-out refusal), `srv.store.session_for(&task)` must remain None.
         let store: Arc<dyn SessionStore> = Arc::new(FakeStore::default());
         let registry = CountingRegistry::new(
             "a",
@@ -23492,7 +23524,7 @@ mod tests {
         );
         let srv = build_registry_store(registry, store.clone(), "a");
 
-        // Warm-context SSE request targeting an unknown agent fails in preparation.
+        // Warm-context SSE request targeting an unknown agent fails in `accounted_local_dispatch`.
         let resp = router(srv.clone())
             .oneshot(post_request(
                 methods::SEND_STREAMING_MESSAGE,
@@ -23518,7 +23550,7 @@ mod tests {
         assert_eq!(
             store.session_for(&task).await.unwrap(),
             None,
-            "failed stream_message preparation must not persist a task->session mapping"
+            "failed stream_message dispatch must not persist a task->session mapping"
         );
     }
 }

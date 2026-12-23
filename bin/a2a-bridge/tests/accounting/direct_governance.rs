@@ -2280,11 +2280,9 @@ async fn sse_disconnect_observes_fatal_behind_more_than_two_governed_events() {
             _parts: Vec<Part>,
         ) -> Result<BackendStream, BridgeError> {
             self.inner.prompts.lock().unwrap().push(session.clone());
-            self.prompt_entered.notify_waiters();
             let gate = self.gate.lock().unwrap().take();
-            if let Some(gate) = gate {
-                let _ = gate.await;
-            }
+            let prompt_entered = self.prompt_entered.clone();
+            let mode = self.mode;
             let fatal = BridgeError::agent_failure(
                 serde_json::from_value(json!({
                     "schema_version": 1,
@@ -2308,26 +2306,35 @@ async fn sse_disconnect_observes_fatal_behind_more_than_two_governed_events() {
                     at_ms: used as i64,
                 }))
             };
-            match self.mode {
-                Mode::UsageBurstFatal => Ok(Box::pin(futures::stream::iter(vec![
-                    usage(1),
+            // Gate the returned stream (after `prompt()` opens and marks prompt ownership)
+            // so the test does not depend on single-threaded select scheduling.
+            let head = futures::stream::once(async move {
+                prompt_entered.notify_waiters();
+                if let Some(gate) = gate {
+                    let _ = gate.await;
+                }
+                usage(1)
+            });
+            let tail: BackendStream = match mode {
+                Mode::UsageBurstFatal => Box::pin(futures::stream::iter(vec![
                     usage(2),
                     usage(3),
                     usage(4),
                     Err(fatal),
-                ]))),
-                Mode::ChunkBurstFatal => Ok(Box::pin(futures::stream::iter(vec![
+                ])),
+                Mode::ChunkBurstFatal => Box::pin(futures::stream::iter(vec![
                     Ok(Update::Text("a".repeat(1200))),
                     Ok(Update::Text("b".repeat(1200))),
                     Ok(Update::Text("c".repeat(1200))),
                     Ok(Update::Text("d".repeat(100))),
                     Err(fatal),
-                ]))),
-                Mode::PendingControl => Ok(Box::pin(futures::StreamExt::chain(
-                    futures::stream::iter(vec![usage(1), usage(2), usage(3)]),
+                ])),
+                Mode::PendingControl => Box::pin(futures::StreamExt::chain(
+                    futures::stream::iter(vec![usage(2), usage(3)]),
                     futures::stream::pending(),
-                ))),
-            }
+                )),
+            };
+            Ok(Box::pin(futures::StreamExt::chain(head, tail)))
         }
         async fn cancel(&self, session: &SessionId) -> Result<(), BridgeError> {
             self.inner.cancel(session).await
@@ -2399,8 +2406,8 @@ async fn sse_disconnect_observes_fatal_behind_more_than_two_governed_events() {
             prompt_entered.notified().await;
             let expected_session = f.backend.prompts.lock().unwrap()[0].clone();
 
-            drop(response);
             let _ = release_prompt.send(());
+            drop(response);
 
             wait_for(|| {
                 count(
@@ -2421,6 +2428,17 @@ async fn sse_disconnect_observes_fatal_behind_more_than_two_governed_events() {
                         ),
                         1,
                         "buffered fatal error behind >2 events must settle as failed"
+                    );
+                    let rows = f.rows();
+                    assert_eq!(rows.len(), 1);
+                    let expected_used = match mode {
+                        Mode::UsageBurstFatal => Some(4),
+                        Mode::ChunkBurstFatal => Some(1),
+                        Mode::PendingControl => unreachable!(),
+                    };
+                    assert_eq!(
+                        rows[0].usage.used, expected_used,
+                        "final queued usage snapshot must be persisted in SQLite"
                     );
                     wait_for(|| {
                         f.backend
@@ -2444,6 +2462,13 @@ async fn sse_disconnect_observes_fatal_behind_more_than_two_governed_events() {
                         ),
                         1,
                         "pending provider control must settle as canceled"
+                    );
+                    let rows = f.rows();
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(
+                        rows[0].usage.used,
+                        Some(3),
+                        "pending-provider control must persist all ready queued usage updates"
                     );
                     assert!(
                         f.backend.releases.lock().unwrap().is_empty(),

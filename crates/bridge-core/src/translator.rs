@@ -14,7 +14,7 @@
 
 use std::pin::Pin;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
 };
 
@@ -361,24 +361,39 @@ struct TurnCaptureV1 {
     envelope: std::sync::Mutex<Option<PreparedAccountingTurnV1>>,
 }
 
+/// Maximum number of already-ready raw provider updates drained after an SSE
+/// receiver disconnects. Enforced at the raw provider-update boundary so a single
+/// large text update expanding to >64 translated status chunks cannot hide a
+/// queued fatal error, and a runaway burst of empty-text or auto-approved
+/// permission updates cannot spin synchronously past disconnect or starve abort.
+pub const MAX_POST_DISCONNECT_READY_UPDATES: usize = 64;
+
 /// Cooperative disconnect signal shared between an SSE producer, `Translator`,
 /// and `AccountingBackendV1::capture`.
 ///
 /// Before disconnect, `next_item` awaits the provider stream normally while
 /// waking immediately if disconnect fires. After disconnect, `next_item` drains
-/// every already-ready item from the provider stream (allowing local async
-/// bookkeeping such as SQLite usage writes to finish) and stops cleanly as soon
-/// as the provider stream itself is `Poll::Pending` — avoiding both lost fatal
-/// errors behind buffered events and hangs on an idle/pending provider.
-#[derive(Clone, Default)]
+/// up to `MAX_POST_DISCONNECT_READY_UPDATES` already-ready raw provider updates
+/// (allowing local async bookkeeping such as SQLite usage writes to finish) and
+/// stops cleanly as soon as the provider stream itself is `Poll::Pending` or the
+/// ready-update budget is exhausted — avoiding both lost fatal errors behind
+/// buffered events and hangs/starvation on an idle or runaway provider.
+#[derive(Clone)]
 pub struct DisconnectDrainSignal {
     disconnected: Arc<AtomicBool>,
     prompt_opened: Arc<AtomicBool>,
     stopped_on_pending: Arc<AtomicBool>,
+    remaining_ready_budget: Arc<AtomicUsize>,
     notify: Arc<tokio::sync::Notify>,
 }
 
-pub enum NextOnDisconnect<T> {
+impl Default for DisconnectDrainSignal {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub(crate) enum NextOnDisconnect<T> {
     Item(T),
     Eof,
     StoppedPending,
@@ -386,7 +401,13 @@ pub enum NextOnDisconnect<T> {
 
 impl DisconnectDrainSignal {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            disconnected: Arc::new(AtomicBool::new(false)),
+            prompt_opened: Arc::new(AtomicBool::new(false)),
+            stopped_on_pending: Arc::new(AtomicBool::new(false)),
+            remaining_ready_budget: Arc::new(AtomicUsize::new(MAX_POST_DISCONNECT_READY_UPDATES)),
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
     }
 
     pub fn mark_disconnected(&self) {
@@ -394,7 +415,7 @@ impl DisconnectDrainSignal {
         self.notify.notify_waiters();
     }
 
-    pub fn mark_prompt_opened(&self) {
+    pub(crate) fn mark_prompt_opened(&self) {
         self.prompt_opened.store(true, Ordering::Release);
     }
 
@@ -402,29 +423,38 @@ impl DisconnectDrainSignal {
         self.prompt_opened.load(Ordering::Acquire)
     }
 
-    pub fn mark_stopped_on_pending(&self) {
+    pub(crate) fn mark_stopped_on_pending(&self) {
         self.stopped_on_pending.store(true, Ordering::Release);
     }
 
-    pub fn stopped_on_pending(&self) -> bool {
+    pub(crate) fn stopped_on_pending(&self) -> bool {
         self.stopped_on_pending.load(Ordering::Acquire)
     }
 
-    pub async fn next_item<S>(&self, stream: &mut S) -> NextOnDisconnect<S::Item>
+    pub(crate) async fn next_item<S>(&self, stream: &mut S) -> NextOnDisconnect<S::Item>
     where
         S: futures::Stream + Unpin,
     {
         use futures::FutureExt;
 
-        let poll_ready =
-            |stream: &mut S| match tokio::task::unconstrained(stream.next()).now_or_never() {
+        let poll_ready = |stream: &mut S| {
+            if self
+                .remaining_ready_budget
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                .is_err()
+            {
+                self.mark_stopped_on_pending();
+                return NextOnDisconnect::StoppedPending;
+            }
+            match tokio::task::unconstrained(stream.next()).now_or_never() {
                 Some(Some(item)) => NextOnDisconnect::Item(item),
                 Some(None) => NextOnDisconnect::Eof,
                 None => {
                     self.mark_stopped_on_pending();
                     NextOnDisconnect::StoppedPending
                 }
-            };
+            }
+        };
         if self.disconnected.load(Ordering::Acquire) {
             return poll_ready(stream);
         }
