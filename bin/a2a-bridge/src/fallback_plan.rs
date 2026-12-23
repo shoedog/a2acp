@@ -311,6 +311,16 @@ struct SmokeTurn {
     stop_reason: Option<String>,
     exact_pong: bool,
     text_bytes: u64,
+    #[serde(default)]
+    text_chunk_count: Option<u64>,
+    #[serde(default)]
+    final_answer_chunk_count: Option<u64>,
+    #[serde(default)]
+    contains_pong: Option<bool>,
+    #[serde(default)]
+    redacted_output_preview: Option<String>,
+    #[serde(default)]
+    output_preview_redaction: Option<String>,
     tool_event_count: u64,
     permission_update_count: u64,
     #[serde(default)]
@@ -612,6 +622,12 @@ fn known_container_agent_cli(cmd: Option<&str>) -> bool {
         .is_some_and(|name| matches!(name, "codex-acp" | "claude-agent-acp"))
 }
 
+fn direct_cli_container_cmd(cmd: Option<&str>) -> bool {
+    cmd.and_then(|cmd| Path::new(cmd).file_name())
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| matches!(name, "opencode" | "kiro-cli"))
+}
+
 fn validate_current_source_evidence(
     target: &SmokeTarget,
     source_agent: &str,
@@ -629,24 +645,42 @@ fn validate_current_source_evidence(
                 .map(|name| (name, row.status))
         })
         .collect();
+    let known_cli = known_container_agent_cli(entry.cmd.as_deref());
+    let direct_cli = direct_cli_container_cmd(entry.cmd.as_deref());
+    let adapter_status = rows.get("adapter").copied();
+    let cli_status = rows.get("agent-cli").copied();
+    let direct_cli_labeled = direct_cli && adapter_status == Some(SmokeCheckStatus::Ok);
     let mut expected = vec!["execution", "adapter", "image", "auth", "model"];
-    if known_container_agent_cli(entry.cmd.as_deref()) {
+    if known_cli || direct_cli_labeled {
         expected.push("agent-cli");
     }
     expected.sort_unstable();
     let mut actual: Vec<&str> = rows.keys().copied().collect();
     actual.sort_unstable();
+    let package_statuses_match = if known_cli {
+        matches!(
+            (adapter_status, cli_status),
+            (Some(SmokeCheckStatus::Ok), Some(SmokeCheckStatus::Ok))
+                | (Some(SmokeCheckStatus::Warn), Some(SmokeCheckStatus::Warn))
+        )
+    } else if direct_cli {
+        matches!(
+            (adapter_status, cli_status),
+            (Some(SmokeCheckStatus::Ok), Some(SmokeCheckStatus::Ok))
+                | (Some(SmokeCheckStatus::Warn), None)
+        )
+    } else {
+        adapter_status == Some(SmokeCheckStatus::Warn) && cli_status.is_none()
+    };
     let statuses_match = rows
         .get("execution")
         .is_some_and(|status| matches!(status, SmokeCheckStatus::Ok | SmokeCheckStatus::Warn))
-        && rows.get("adapter") == Some(&SmokeCheckStatus::Warn)
+        && package_statuses_match
         && rows
             .get("image")
             .is_some_and(|status| matches!(status, SmokeCheckStatus::Ok | SmokeCheckStatus::Warn))
         && rows.get("auth") == Some(&SmokeCheckStatus::Ok)
-        && rows.get("model") == Some(&SmokeCheckStatus::Ok)
-        && (!known_container_agent_cli(entry.cmd.as_deref())
-            || rows.get("agent-cli") == Some(&SmokeCheckStatus::Warn));
+        && rows.get("model") == Some(&SmokeCheckStatus::Ok);
     if actual != expected || !statuses_match {
         push_reason(reasons, IneligibilityReason::SourceDiagnosticsIncomplete);
     }
@@ -787,6 +821,11 @@ fn parse_smoke_source(bytes: &[u8]) -> Result<NormalizedSource, BoxError> {
             || source.turn.exact_pong
             || source.turn.stop_reason.is_some()
             || source.turn.text_bytes != 0
+            || source.turn.text_chunk_count.is_some()
+            || source.turn.final_answer_chunk_count.is_some()
+            || source.turn.contains_pong.is_some()
+            || source.turn.redacted_output_preview.is_some()
+            || source.turn.output_preview_redaction.is_some()
             || source.turn.tool_event_count != 0
             || source.turn.permission_update_count != 0
             || source.turn.usage.is_some())

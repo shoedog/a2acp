@@ -5263,12 +5263,39 @@ addr="127.0.0.1:8080"
                     ("lint", "ruff check .", true),
                     (
                         "test",
-                        "uv venv /cache/venv && { UV_PROJECT_ENVIRONMENT=/cache/venv uv sync --frozen || VIRTUAL_ENV=/cache/venv uv pip install -r requirements.txt; } && /cache/venv/bin/python -m pytest -q",
+                        "uv venv --clear /cache/venv && { UV_PROJECT_ENVIRONMENT=/cache/venv uv sync --frozen || VIRTUAL_ENV=/cache/venv uv pip install -r requirements.txt; } && /cache/venv/bin/python -m pytest -q",
                         true
                     ),
                 ]
             );
+            // #182: persistent /cache/venv must be recreated idempotently across verify runs.
+            let test_cmd = py
+                .verify_commands
+                .iter()
+                .find(|c| c.name == "test")
+                .expect("python test verify step");
+            assert!(
+                test_cmd.cmd.contains("uv venv --clear /cache/venv"),
+                "python verify test must pass --clear so repeated runs reuse /cache cleanly: {}",
+                test_cmd.cmd
+            );
         }
+        // Also enforce #182 on the r2f1b-impl example config.
+        let r2f1b_cfg =
+            RegistryConfig::parse(include_str!("../../../examples/a2a-bridge.r2f1b-impl.toml"))
+                .unwrap();
+        let r2f1b_py = r2f1b_cfg
+            .language_profiles()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == "python")
+            .expect("python profile in r2f1b-impl");
+        let r2f1b_test = r2f1b_py
+            .verify_commands
+            .iter()
+            .find(|c| c.name == "test")
+            .expect("python test step in r2f1b-impl");
+        assert!(r2f1b_test.cmd.contains("uv venv --clear /cache/venv"));
     }
 
     #[test]

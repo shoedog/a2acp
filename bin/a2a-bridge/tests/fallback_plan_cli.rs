@@ -1368,3 +1368,163 @@ fn control_character_injection_is_rejected_without_a_plan() {
     assert!(bad_cwd.stdout.is_empty());
     assert!(!marker.exists());
 }
+
+#[test]
+fn non_exact_pong_mismatch_artifact_with_preview_is_structured_ineligible() {
+    let (_dir, marker, config, source) = fixture();
+    let repo = source.parent().unwrap().join("owned repo");
+
+    for include_preview in [false, true] {
+        let mut artifact = smoke_artifact(&repo, &config, "protocol", true);
+        let mismatch_failure = serde_json::json!({
+            "schema_version": 1,
+            "failed_phase": "prompt_finish",
+            "class": "protocol",
+            "disposition": "fatal",
+            "code": "smoke.not_exact_pong",
+            "summary": "smoke response was not exact PONG",
+            "causes": [],
+            "stderr_observed": false,
+            "stderr_line_count": 0,
+            "prompt_may_have_been_accepted": true
+        });
+        artifact["turn"] = serde_json::json!({
+            "prompt": "Reply exactly PONG. Do not use tools.",
+            "prompt_calls": 1,
+            "terminal_state": "completed",
+            "exact_pong": false,
+            "text_bytes": 204,
+            "text_chunk_count": 2,
+            "final_answer_chunk_count": 0,
+            "contains_pong": true,
+            "tool_event_count": 0,
+            "permission_update_count": 0
+        });
+        if include_preview {
+            artifact["turn"]["redacted_output_preview"] =
+                serde_json::json!("Warning: banner\n\nPONG");
+            artifact["turn"]["output_preview_redaction"] = serde_json::json!("best_effort");
+        }
+        artifact["diagnostics"]["failure"] = mismatch_failure.clone();
+        artifact["diagnostics"]["lifecycle"] = serde_json::json!([
+            {"transition": {"phase": "resolve", "status": "started", "at_ms": 11}},
+            {"transition": {"phase": "resolve", "status": "completed", "at_ms": 12}},
+            {"transition": {"phase": "prompt_start", "status": "started", "at_ms": 13}},
+            {"transition": {"phase": "prompt_start", "status": "completed", "at_ms": 14}},
+            {"transition": {"phase": "prompt_finish", "status": "started", "at_ms": 15}},
+            {"transition": {"phase": "prompt_finish", "status": "failed", "at_ms": 16}, "failure": mismatch_failure}
+        ]);
+        write_json(&source, &artifact);
+
+        let output = fallback_command(&config, &source)
+            .arg("--confirm-trusted-own-repo-read-only")
+            .output()
+            .unwrap();
+        let plan = read_plan(&output);
+        assert_ineligible_without_command(&plan, "source_prompt_may_have_been_accepted");
+        assert!(!marker.exists());
+    }
+}
+
+#[test]
+fn direct_cli_container_provenance_is_eligible_when_labeled_or_unlabeled() {
+    let (dir, marker, _fixture_config, _fixture_source) = fixture();
+    let repo = dir.path().join("owned repo");
+    let opencode = dir.path().join("opencode");
+    fs::write(&opencode, "#!/bin/sh\nexit 99\n").unwrap();
+    let mut permissions = fs::metadata(&opencode).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&opencode, permissions).unwrap();
+    let adapter = marker.with_file_name("codex-acp");
+
+    let config = dir.path().join("direct-cli-fallback.toml");
+    fs::write(
+        &config,
+        format!(
+            "default = \"trusted-host\"\nallowed_cwd_root = {repo:?}\n\n\
+             [registry]\nallowed_cmds = [{adapter:?}, {opencode:?}, \"docker\"]\n\n\
+             [[agents]]\nid = \"trusted-host\"\ncmd = {adapter:?}\nhost_fallback_eligible = true\n\n\
+             [[agents]]\nid = \"reader-container\"\ncmd = {opencode:?}\n\n\
+             [agents.sandbox]\nimage = \"reader:latest\"\nmount = {repo:?}\naccess = \"ro\"\negress = \"open\"\n\n\
+             [server]\n"
+        ),
+    )
+    .unwrap();
+    let source = dir.path().join("direct-cli-smoke.json");
+
+    // 1. Labeled immutable image emits both adapter: ok and agent-cli: ok.
+    let mut labeled = smoke_artifact(&repo, &config, "container_runtime", false);
+    labeled["target"]["provenance"] = serde_json::json!([
+        {"check": "provenance:reader-container:execution", "status": "ok", "detail": "fixture execution", "remedy": ""},
+        {"check": "provenance:reader-container:adapter", "status": "ok", "detail": "source=immutable-image-label kind=direct-cli package=opencode-ai version=1.19.6", "remedy": ""},
+        {"check": "provenance:reader-container:agent-cli", "status": "ok", "detail": "source=immutable-image-label package=opencode-ai version=1.19.6", "remedy": ""},
+        {"check": "provenance:reader-container:image", "status": "ok", "detail": "runtime=docker image=reader:latest immutable_id=sha256:0000000000000000000000000000000000000000000000000000000000000000", "remedy": ""},
+        {"check": "provenance:reader-container:auth", "status": "ok", "detail": "fixture", "remedy": ""},
+        {"check": "provenance:reader-container:model", "status": "ok", "detail": "fixture", "remedy": ""}
+    ]);
+    write_json(&source, &labeled);
+    let labeled_plan = read_plan(
+        &fallback_command(&config, &source)
+            .arg("--confirm-trusted-own-repo-read-only")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(labeled_plan["eligible"], true, "plan: {labeled_plan:#}");
+
+    // 2. Unlabeled image emits adapter: warn and omits agent-cli.
+    let mut unlabeled = smoke_artifact(&repo, &config, "container_runtime", false);
+    unlabeled["target"]["provenance"] = serde_json::json!([
+        {"check": "provenance:reader-container:execution", "status": "ok", "detail": "fixture execution", "remedy": ""},
+        {"check": "provenance:reader-container:adapter", "status": "warn", "detail": "container adapter package provenance is unknown", "remedy": "record exact package identities in the immutable image labels"},
+        {"check": "provenance:reader-container:image", "status": "warn", "detail": "fixture image unknown", "remedy": "inspect image metadata"},
+        {"check": "provenance:reader-container:auth", "status": "ok", "detail": "fixture", "remedy": ""},
+        {"check": "provenance:reader-container:model", "status": "ok", "detail": "fixture", "remedy": ""}
+    ]);
+    write_json(&source, &unlabeled);
+    let unlabeled_plan = read_plan(
+        &fallback_command(&config, &source)
+            .arg("--confirm-trusted-own-repo-read-only")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(unlabeled_plan["eligible"], true, "plan: {unlabeled_plan:#}");
+
+    // 3. Contradictory pre-prompt artifact with populated mismatch fields is rejected fail-closed.
+    let mut contradictory = smoke_artifact(&repo, &config, "container_runtime", false);
+    contradictory["target"]["provenance"] = labeled["target"]["provenance"].clone();
+    contradictory["turn"]["text_chunk_count"] = serde_json::json!(2);
+    contradictory["turn"]["contains_pong"] = serde_json::json!(true);
+    write_json(&source, &contradictory);
+    let rejected = fallback_command(&config, &source)
+        .arg("--confirm-trusted-own-repo-read-only")
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(rejected.stdout.is_empty());
+
+    // 4. Labeled (Ok, Ok) Codex container provenance is eligible alongside unlabeled (Warn, Warn).
+    let (_dir2, marker2, codex_config, codex_source) = fixture();
+    let codex_repo = codex_source.parent().unwrap().join("owned repo");
+    let mut labeled_codex = smoke_artifact(&codex_repo, &codex_config, "container_runtime", false);
+    labeled_codex["target"]["provenance"] = serde_json::json!([
+        {"check": "provenance:reader-container:execution", "status": "ok", "detail": "fixture execution", "remedy": ""},
+        {"check": "provenance:reader-container:adapter", "status": "ok", "detail": "source=immutable-image-label package=@agentclientprotocol/codex-acp version=2.17.0", "remedy": ""},
+        {"check": "provenance:reader-container:agent-cli", "status": "ok", "detail": "source=immutable-image-label package=@openai/codex version=0.179.0", "remedy": ""},
+        {"check": "provenance:reader-container:image", "status": "ok", "detail": "runtime=docker image=reader:latest immutable_id=sha256:0000000000000000000000000000000000000000000000000000000000000000", "remedy": ""},
+        {"check": "provenance:reader-container:auth", "status": "ok", "detail": "fixture", "remedy": ""},
+        {"check": "provenance:reader-container:model", "status": "ok", "detail": "fixture", "remedy": ""}
+    ]);
+    write_json(&codex_source, &labeled_codex);
+    let labeled_codex_plan = read_plan(
+        &fallback_command(&codex_config, &codex_source)
+            .arg("--confirm-trusted-own-repo-read-only")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(
+        labeled_codex_plan["eligible"], true,
+        "plan: {labeled_codex_plan:#}"
+    );
+    assert!(!marker.exists());
+    assert!(!marker2.exists());
+}

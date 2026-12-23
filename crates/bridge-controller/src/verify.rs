@@ -53,24 +53,191 @@ pub fn aggregate(results: Vec<VerifyResult>) -> VerifyVerdict {
     }
 }
 
-/// PURE. Clamp captured output to ~`max` bytes, keeping the HEAD (early context: which command, the
-/// first errors) AND the TAIL (where a failing command's failure list + summary live — cargo prints those
-/// last). A head-only clamp would hide the very failure the operator needs.
+fn floor_char_boundary(s: &str, mut index: usize) -> usize {
+    index = index.min(s.len());
+    while index > 0 && !s.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_char_boundary(s: &str, mut index: usize) -> usize {
+    index = index.min(s.len());
+    while index < s.len() && !s.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
+/// PURE. Clamp captured output to `<= max` bytes (for tiny `max < 256`, preserves the legacy
+/// `head + tail = max` content split plus the short truncation marker). Keeps the HEAD (early
+/// context: which command, the first errors) AND the TAIL (where a failing command's failure list
+/// and summary live). When the dropped middle contains multi-binary test runner failure lines
+/// (e.g. `cargo test --workspace`, `cargo nextest`, `pytest`, `go test`, `jest`/`vitest`),
+/// extracts a bounded failure summary so failing test names in early binaries are never lost
+/// (#223).
 pub fn truncate_output(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }
-    let head = max / 4;
-    let tail = max - head;
-    let mut h = head;
-    while h > 0 && !s.is_char_boundary(h) {
-        h -= 1;
+    let max_digits = s.len().to_string().len();
+    let plain_overhead = "\n…[truncated  bytes]…\n".len() + max_digits;
+    let extract_overhead = "\n…[truncated  bytes; extracted middle failures]…\n".len()
+        + max_digits
+        + "\n…[end extracted failures]…\n".len();
+    if max >= 256 && max > extract_overhead + 64 {
+        let avail = max - extract_overhead;
+        let extract_budget = (avail / 3).min(4096);
+        let kept_budget = avail - extract_budget;
+        let ah = floor_char_boundary(s, kept_budget / 4);
+        let at =
+            ceil_char_boundary(s, s.len().saturating_sub(kept_budget - kept_budget / 4)).max(ah);
+        // Expand scan window to complete lines intersecting the cut boundaries so a failure
+        // headline split across `ah` or `at` is never missed, and every dropped byte in
+        // `[ah..at]` is scanned.
+        let scan_start = if ah > 0 && s.as_bytes()[ah - 1] != b'\n' {
+            s[..ah].rfind('\n').map_or(0, |pos| pos + 1)
+        } else {
+            ah
+        };
+        let scan_end = if at < s.len() && s.as_bytes()[at] != b'\n' {
+            s[at..].find('\n').map_or(s.len(), |off| at + off)
+        } else {
+            at
+        };
+        let extracted = extract_middle_failure_lines(&s[scan_start..scan_end], extract_budget);
+        if !extracted.is_empty() {
+            return format!(
+                "{}\n…[truncated {} bytes; extracted middle failures]…\n{}\n…[end extracted failures]…\n{}",
+                &s[..ah],
+                at.saturating_sub(ah),
+                extracted,
+                &s[at..]
+            );
+        }
     }
-    let mut t = s.len() - tail;
-    while t < s.len() && !s.is_char_boundary(t) {
-        t += 1;
-    }
+
+    let plain_content = if max >= 256 && max > plain_overhead {
+        max - plain_overhead
+    } else {
+        max
+    };
+    let h = floor_char_boundary(s, plain_content / 4);
+    let t = ceil_char_boundary(s, s.len().saturating_sub(plain_content - plain_content / 4)).max(h);
     format!("{}\n…[truncated {} bytes]…\n{}", &s[..h], t - h, &s[t..])
+}
+
+fn is_primary_failure_headline(trimmed: &str) -> bool {
+    (trimmed.starts_with("test ") && trimmed.ends_with(" ... FAILED"))
+        || trimmed.starts_with("FAIL [")
+        || trimmed.starts_with("TIMEOUT [")
+        || trimmed.starts_with("SIGSEGV [")
+        || trimmed.starts_with("ABORT [")
+        || trimmed.starts_with("FAILED ")
+        || trimmed.starts_with("--- FAIL: ")
+        || trimmed.starts_with("FAIL\t")
+        || trimmed.starts_with("FAIL ")
+}
+
+fn is_secondary_failure_header(trimmed: &str) -> bool {
+    (trimmed.starts_with("---- ") && trimmed.ends_with(" stdout ----"))
+        || trimmed == "failures:"
+        || trimmed.starts_with("ERROR ")
+}
+
+fn is_panic_detail(trimmed: &str) -> bool {
+    trimmed.contains("panicked at")
+        || trimmed.starts_with("assertion ")
+        || trimmed.starts_with("left:")
+        || trimmed.starts_with("right:")
+}
+
+fn clip_failure_line(line: &str, max_line_bytes: usize) -> String {
+    if line.len() <= max_line_bytes {
+        return line.to_string();
+    }
+    let mut cut = max_line_bytes.saturating_sub(3);
+    while cut > 0 && !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}...", &line[..cut])
+}
+
+fn extract_middle_failure_lines(middle: &str, max_bytes: usize) -> String {
+    const MAX_LINE_BYTES: usize = 200;
+    if max_bytes == 0 {
+        return String::new();
+    }
+    // Keep individual clipped lines well within `max_bytes` so tight budgets can still fit
+    // multiple primary headlines rather than dropping every line over `max_bytes`.
+    let line_cap = MAX_LINE_BYTES.min(max_bytes).min((max_bytes / 2).max(80));
+    let primary_cap = max_bytes.saturating_mul(2);
+    let mut primary = Vec::new();
+    let mut primary_bytes: usize = 0;
+    let mut secondary = Vec::new();
+    let mut secondary_bytes: usize = 0;
+    let mut in_failures_list = false;
+    let mut panic_context_remaining: usize = 0;
+
+    for line in middle.lines() {
+        let trimmed = line.trim();
+
+        if is_primary_failure_headline(trimmed) {
+            if primary_bytes < primary_cap {
+                let clipped = clip_failure_line(line, line_cap);
+                primary_bytes = primary_bytes.saturating_add(clipped.len() + 1);
+                primary.push(clipped);
+            }
+            in_failures_list = false;
+            panic_context_remaining = 0;
+        } else if is_secondary_failure_header(trimmed) {
+            if secondary_bytes < max_bytes {
+                let clipped = clip_failure_line(line, line_cap);
+                secondary_bytes = secondary_bytes.saturating_add(clipped.len() + 1);
+                secondary.push(clipped);
+            }
+            if trimmed == "failures:" {
+                in_failures_list = true;
+                panic_context_remaining = 0;
+            } else if trimmed.starts_with("---- ") && trimmed.ends_with(" stdout ----") {
+                in_failures_list = false;
+                panic_context_remaining = 6;
+            } else {
+                in_failures_list = false;
+                panic_context_remaining = 0;
+            }
+        } else if in_failures_list {
+            if trimmed.is_empty() || trimmed.starts_with("test result:") {
+                in_failures_list = false;
+            } else if primary_bytes < primary_cap {
+                let clipped = clip_failure_line(line, line_cap);
+                primary_bytes = primary_bytes.saturating_add(clipped.len() + 1);
+                primary.push(clipped);
+            }
+        } else if panic_context_remaining > 0 {
+            panic_context_remaining -= 1;
+            if is_panic_detail(trimmed) && secondary_bytes < max_bytes {
+                let clipped = clip_failure_line(line, line_cap);
+                secondary_bytes = secondary_bytes.saturating_add(clipped.len() + 1);
+                secondary.push(clipped);
+            }
+        }
+    }
+
+    let mut out = String::new();
+    // Prioritize test-name headlines first, then append panic/detail lines within leftover budget.
+    // Never abort the scan on one oversized line: clip each line and skip if it still cannot fit.
+    for line in primary.into_iter().chain(secondary) {
+        let needed = line.len() + usize::from(!out.is_empty());
+        if out.len() + needed > max_bytes {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&line);
+    }
+    out
 }
 
 /// PURE. The fix-turn digest: reached GATE failures that fail the verdict + drive `actionable`, each
@@ -1253,6 +1420,127 @@ mod tests {
         assert!(out.ends_with(&"T".repeat(15))); // tail kept (the failure lives here)
         assert!(out.contains("truncated 80 bytes"));
         assert_eq!(truncate_output("short", 20), "short");
+    }
+
+    #[test]
+    fn truncate_preserves_midstream_workspace_test_failures() {
+        let mut log = String::new();
+        for i in 0..30 {
+            log.push_str(&format!("   Compiling crate-{i} v0.1.0\n"));
+        }
+        log.push_str(
+            "running 2 tests\n\
+             test alpha::passing ... ok\n\
+             test alpha::early_binary_regression ... FAILED\n\
+             \n\
+             failures:\n\
+             \n\
+             ---- alpha::early_binary_regression stdout ----\n\
+             thread 'alpha::early_binary_regression' panicked at crates/alpha/src/lib.rs:42:5:\n\
+             assertion `left == right` failed\n\
+               left: 1\n\
+              right: 2\n\
+             \n\
+             failures:\n\
+                 alpha::early_binary_regression\n\
+             \n\
+             test result: FAILED. 1 passed; 1 failed; 0 ignored\n",
+        );
+        for i in 0..80 {
+            log.push_str(&format!("test later_crate::passing_case_{i:03} ... ok\n"));
+        }
+        log.push_str("error: 1 target failed:\n    `-p alpha --lib`\n");
+
+        let out = truncate_output(&log, 1024);
+        assert!(out.contains("extracted middle failures"), "{out}");
+        assert!(
+            out.contains("test alpha::early_binary_regression ... FAILED"),
+            "{out}"
+        );
+        assert!(
+            out.contains("panicked at crates/alpha/src/lib.rs:42:5"),
+            "{out}"
+        );
+        assert!(out.contains("error: 1 target failed:"), "{out}");
+    }
+
+    #[test]
+    fn truncate_preserves_midstream_pytest_and_go_failures() {
+        let mut log = "HEADER\n".repeat(40);
+        log.push_str("FAILED tests/test_orders.py::test_reconcile - AssertionError\n");
+        log.push_str("--- FAIL: TestSettlementReplay (0.04s)\n");
+        log.push_str(&"passing output line padding\n".repeat(120));
+        let out = truncate_output(&log, 1024);
+        assert!(
+            out.contains("FAILED tests/test_orders.py::test_reconcile"),
+            "{out}"
+        );
+        assert!(out.contains("--- FAIL: TestSettlementReplay"), "{out}");
+    }
+
+    #[test]
+    fn truncate_oversized_detail_line_does_not_drop_later_failure_and_respects_budget() {
+        let mut log = "HEADER\n".repeat(40);
+        log.push_str("test first::big_struct_diff ... FAILED\n");
+        log.push_str("---- first::big_struct_diff stdout ----\n");
+        log.push_str("thread 'first::big_struct_diff' panicked at crates/first/src/lib.rs:10:5:\n");
+        log.push_str(&format!("  left: {}\n", "A".repeat(2000)));
+        log.push_str("test second::later_binary_failure ... FAILED\n");
+        log.push_str(&"trailing passing line\n".repeat(120));
+
+        let out = truncate_output(&log, 1024);
+        assert!(
+            out.contains("test first::big_struct_diff ... FAILED"),
+            "{out}"
+        );
+        assert!(
+            out.contains("test second::later_binary_failure ... FAILED"),
+            "{out}"
+        );
+        assert!(out.len() <= 1024, "len={} out={out}", out.len());
+
+        // ERROR noise in the middle must never cause a real failure inside the former tail band
+        // `[t..at]` to be dropped unscanned, and small budgets still preserve failure headlines.
+        let mut noisy = "HEADER\n".repeat(40);
+        for i in 0..40 {
+            noisy.push_str(&format!(
+                "ERROR noisy log entry {i:03} from background worker\n"
+            ));
+        }
+        noisy.push_str(&"ok padding line\n".repeat(30));
+        noisy.push_str("test late_band::must_not_disappear ... FAILED\n");
+        noisy.push_str(&"tail passing line\n".repeat(32));
+        let noisy_out = truncate_output(&noisy, 1024);
+        assert!(
+            noisy_out.len() <= 1024,
+            "len={} out={noisy_out}",
+            noisy_out.len()
+        );
+        assert!(
+            noisy_out.contains("test late_band::must_not_disappear ... FAILED"),
+            "{noisy_out}"
+        );
+
+        let mut tiny_budget_log = "H\n".repeat(50);
+        tiny_budget_log.push_str(&format!(
+            "FAILED tests/test_tiny.py::test_case - {}\n",
+            "x".repeat(160)
+        ));
+        tiny_budget_log.push_str(&"T\n".repeat(150));
+        let tiny_out = truncate_output(&tiny_budget_log, 300);
+        assert!(
+            tiny_out.len() <= 300,
+            "len={} out={tiny_out}",
+            tiny_out.len()
+        );
+        assert!(
+            tiny_out.contains("FAILED tests/test_tiny.py::test_case"),
+            "{tiny_out}"
+        );
+
+        // Plain truncation at realistic budgets (>= 256) also obeys strict `<= max`.
+        let plain_log = "passing line\n".repeat(100);
+        assert!(truncate_output(&plain_log, 300).len() <= 300);
     }
 
     #[test]
