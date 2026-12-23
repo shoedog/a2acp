@@ -2,10 +2,10 @@
 # Reusable, fail-closed coordinated swap helper for the local operator a2a-bridge service.
 #
 # Authority boundary:
-# - Requires explicit --confirm-paused (SERVICE.md requires operator pause confirmation because
-#   the bridge cannot enumerate warm contexts).
+# - Requires either --auto-drain (calls POST /admin/drain to reject new turns with 503 and exit
+#   cleanly once drained) or explicit --confirm-paused (for older servers without /admin/drain).
 # - Runs zero billable provider prompts.
-# - Verifies drain before backup and again before SIGTERM, verifies immutable SQLite backups,
+# - Verifies drain before backup and again before shutdown, verifies immutable SQLite backups,
 #   swaps the binary and config atomically in the existing tmux pane, verifies Agent Card,
 #   live SQLite integrity, and MCP initialize/tools/list, then updates ~/.local/bin symlinks.
 
@@ -20,11 +20,12 @@ Usage:
     --release-bin <absolute-path-to-release-binary> \
     --candidate-config <absolute-path-to-validated-candidate-toml> \
     --expected-version <semver> \
-    --confirm-paused \
+    (--auto-drain | --confirm-paused) \
     [--operator-dir "$HOME/Library/Application Support/a2a-bridge/operator"] \
     [--url http://127.0.0.1:18080] \
     [--tmux-session a2a-bridge-operator] \
     [--sonnet-settings <candidate-sonnet-settings.json>] \
+    [--drain-timeout-secs 120] \
     [--dry-run]
 EOF
 }
@@ -38,6 +39,8 @@ candidate_cfg=""
 expected_version=""
 sonnet_settings=""
 confirm_paused=0
+auto_drain=0
+drain_timeout_secs=120
 dry_run=0
 
 while (( $# > 0 )); do
@@ -50,7 +53,9 @@ while (( $# > 0 )); do
     --url) url="$2"; shift 2 ;;
     --tmux-session) tmux_session="$2"; shift 2 ;;
     --sonnet-settings) sonnet_settings="$2"; shift 2 ;;
+    --drain-timeout-secs) drain_timeout_secs="$2"; shift 2 ;;
     --confirm-paused) confirm_paused=1; shift ;;
+    --auto-drain) auto_drain=1; shift ;;
     --dry-run) dry_run=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -62,8 +67,8 @@ if [[ -z "$swap_dir" || -z "$release_bin" || -z "$candidate_cfg" || -z "$expecte
   usage >&2
   exit 2
 fi
-if (( confirm_paused != 1 )); then
-  echo "Refusing swap: --confirm-paused is required after operator confirms submissions are paused and no warm contexts/tasks are owned." >&2
+if (( confirm_paused != 1 && auto_drain != 1 )); then
+  echo "Refusing swap: pass --auto-drain (uses POST /admin/drain) or --confirm-paused (after manual pause)." >&2
   exit 1
 fi
 [[ -x "$release_bin" ]] || { echo "Release binary not executable: $release_bin" >&2; exit 1; }
@@ -96,16 +101,36 @@ check_drain() {
   curl -fsS -H 'Authorization: Bearer local-readiness' "$url/metrics" > "$swap_dir/$label.metrics"
   grep -qx 'bridge_queue_depth 0' "$swap_dir/$label.metrics" || { echo "Queue not empty at $label" >&2; exit 1; }
   grep -qx 'bridge_turns_in_flight 0' "$swap_dir/$label.metrics" || { echo "Turns in flight at $label" >&2; exit 1; }
-  "$release_bin" task list --url "$url" > "$swap_dir/$label.tasks"
-  [[ ! -s "$swap_dir/$label.tasks" ]] || { echo "Active tasks found at $label" >&2; exit 1; }
+  curl -fsS -H 'Content-Type: application/json' -H 'A2A-Version: 1.0' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"ListTasks","params":{"limit":50}}' \
+    "$url/" > "$swap_dir/$label.tasks.json"
+  jq -e '(.error == null) and (.result.tasks | type == "array") and ([.result.tasks[] | select((.state // "" | ascii_downcase) | IN("completed","failed","canceled","interrupted") | not)] | length == 0)' \
+    "$swap_dir/$label.tasks.json" >/dev/null || { echo "Active tasks found or ListTasks failed at $label" >&2; exit 1; }
+  local sess_status
+  sess_status="$(curl -sS -o "$swap_dir/$label.sessions.json" -w '%{http_code}' -H 'Authorization: Bearer local-readiness' "$url/admin/sessions")"
+  if [[ "$sess_status" == "200" ]]; then
+    jq -e '(.inFlightCount | type == "number") and .inFlightCount == 0' "$swap_dir/$label.sessions.json" >/dev/null || {
+      echo "In-flight warm sessions found at $label" >&2
+      exit 1
+    }
+  elif [[ "$sess_status" != "404" ]]; then
+    echo "Unexpected /admin/sessions HTTP $sess_status at $label" >&2
+    exit 1
+  fi
 }
 
 if [[ -n "$live_pid" ]]; then
-  check_drain pre
+  if (( auto_drain != 1 )); then
+    check_drain pre
+  fi
   curl -fsS "$url/.well-known/agent-card.json" > "$swap_dir/before-card.json"
 fi
 
 if (( dry_run == 1 )); then
+  if [[ -n "$live_pid" && $auto_drain -eq 1 ]]; then
+    curl -fsS -H 'Authorization: Bearer local-readiness' "$url/admin/drain" > "$swap_dir/dry-run.drain.json"
+    echo "[dry-run] Verified GET /admin/drain is available: $(cat "$swap_dir/dry-run.drain.json")"
+  fi
   echo "[dry-run] Pre-checks passed; skipping backups, stop, config swap, and restart."
   exit 0
 fi
@@ -115,6 +140,37 @@ cp -p "$live_cfg" "$swap_dir/a2a-bridge.pre-swap.toml"
 [[ -f "$operator_dir/SERVICE.md" ]] && cp -p "$operator_dir/SERVICE.md" "$swap_dir/SERVICE.pre-swap.md"
 if [[ -n "$sonnet_settings" && -f "$operator_dir/sonnet-impl/settings.json" ]]; then
   cp -p "$operator_dir/sonnet-impl/settings.json" "$swap_dir/sonnet-settings.pre-swap.json"
+fi
+
+if [[ -n "$live_pid" ]]; then
+  if (( auto_drain == 1 )); then
+    echo "Requesting graceful admission drain via POST $url/admin/drain ..."
+    curl -fsS -X POST -H 'Authorization: Bearer local-readiness' -H 'Content-Type: application/json' \
+      -d '{"exitWhenDrained":true}' "$url/admin/drain" > "$swap_dir/drain-request.json"
+    for (( i = 1; i <= drain_timeout_secs; i++ )); do
+      if ! kill -0 "$live_pid" 2>/dev/null && [[ "$(tmux list-panes -t "$tmux_session" -F '#{pane_current_command}')" == "zsh" ]]; then
+        break
+      fi
+      sleep 1
+    done
+    if kill -0 "$live_pid" 2>/dev/null; then
+      echo "Timed out after ${drain_timeout_secs}s waiting for graceful drain of PID $live_pid" >&2
+      exit 2
+    fi
+  else
+    check_drain drained
+    kill -TERM "$live_pid"
+    for _ in {1..60}; do
+      if ! kill -0 "$live_pid" 2>/dev/null && [[ "$(tmux list-panes -t "$tmux_session" -F '#{pane_current_command}')" == "zsh" ]]; then
+        break
+      fi
+      sleep 1
+    done
+    if kill -0 "$live_pid" 2>/dev/null; then
+      echo "Timed out waiting for PID $live_pid to exit" >&2
+      exit 2
+    fi
+  fi
 fi
 
 for db in tasks.sqlite tasks.sqlite.usage-v1.sqlite; do
@@ -128,21 +184,6 @@ for db in tasks.sqlite tasks.sqlite.usage-v1.sqlite; do
     echo "Verified backup: $db"
   fi
 done
-
-if [[ -n "$live_pid" ]]; then
-  check_drain drained
-  kill -TERM "$live_pid"
-  for _ in {1..60}; do
-    if ! kill -0 "$live_pid" 2>/dev/null && [[ "$(tmux list-panes -t "$tmux_session" -F '#{pane_current_command}')" == "zsh" ]]; then
-      break
-    fi
-    sleep 1
-  done
-  if kill -0 "$live_pid" 2>/dev/null; then
-    echo "Timed out waiting for PID $live_pid to exit" >&2
-    exit 2
-  fi
-fi
 
 # Atomically place config and optional sonnet settings.
 cp "$candidate_cfg" "$live_cfg.tmp"

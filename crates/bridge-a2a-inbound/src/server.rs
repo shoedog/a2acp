@@ -169,6 +169,8 @@ pub struct InboundServer {
     /// The process's heartbeat board, shared with every agent's backend (`AcpConfig`), which
     /// registers its in-flight turns on it. Read by the bridge-private `TaskLiveness` RPC.
     liveness_board: Arc<TurnLivenessBoard>,
+    /// Graceful admission drain gate shared with `POST /admin/drain` and `serve`'s shutdown loop.
+    drain: Arc<crate::drain::DrainController>,
 }
 
 impl InboundServer {
@@ -209,6 +211,61 @@ impl InboundServer {
             trace_config: TraceHttpConfig::default(),
             coordinator,
             liveness_board: Arc::new(TurnLivenessBoard::default()),
+            drain: Arc::new(crate::drain::DrainController::new()),
+        }
+    }
+
+    /// Graceful admission drain controller shared with `serve` shutdown.
+    pub fn drain_controller(&self) -> &Arc<crate::drain::DrainController> {
+        &self.drain
+    }
+
+    /// Cancellation token fired once `POST /admin/drain` (`exitWhenDrained: true`) observes
+    /// zero active admissions, in-flight sessions, active workflows, and working tasks.
+    pub fn drain_shutdown_token(&self) -> tokio_util::sync::CancellationToken {
+        self.drain.shutdown_token()
+    }
+
+    /// Compute a point-in-time snapshot of admission drain state. Fails closed (`drained = false`)
+    /// if the durable task store cannot be queried.
+    pub async fn drain_status(&self) -> DrainStatus {
+        let draining = self.drain.is_draining();
+        let exit_when_drained = self.drain.exit_when_drained();
+        let active_admissions = self.drain.active_admissions();
+        let sessions = self.coordinator.list_sessions().await;
+        let warm_sessions = sessions.len();
+        let in_flight_sessions = sessions.iter().filter(|s| s.in_flight).count();
+        let idle_sessions = warm_sessions.saturating_sub(in_flight_sessions);
+        let active_workflows = self
+            .workflow_cancels()
+            .lock()
+            .await
+            .len()
+            .max(self.workflow_runs().lock().await.len());
+        let (working_tasks, task_store_error) = match self.task_store().working_tasks().await {
+            Ok(rows) => (rows.len(), false),
+            Err(error) => {
+                tracing::warn!(error = %error, "drain status failed to read working tasks");
+                (0, true)
+            }
+        };
+        let drained = draining
+            && active_admissions == 0
+            && in_flight_sessions == 0
+            && active_workflows == 0
+            && working_tasks == 0
+            && !task_store_error;
+        DrainStatus {
+            draining,
+            drained,
+            exit_when_drained,
+            active_admissions,
+            in_flight_sessions,
+            idle_sessions,
+            warm_sessions,
+            active_workflows,
+            working_tasks,
+            task_store_error,
         }
     }
 
@@ -342,6 +399,11 @@ impl InboundServer {
             .route("/turns/:turn_id", get(turn_row))
             .route("/tasks/:id/journal.jsonl", get(task_journal_jsonl))
             .route("/tasks/:id/artifacts/:node", get(task_artifact))
+            .route("/admin/sessions", get(admin_sessions))
+            .route(
+                "/admin/drain",
+                get(admin_drain_status).post(admin_drain_start),
+            )
             .route("/", post(jsonrpc));
         let router = if self.metrics_endpoint.is_some() {
             router.route("/metrics", get(metrics))
@@ -2555,6 +2617,133 @@ async fn task_artifact(
     }
 }
 
+/// Point-in-time operational snapshot returned by `GET /admin/drain` and `POST /admin/drain`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DrainStatus {
+    pub draining: bool,
+    pub drained: bool,
+    pub exit_when_drained: bool,
+    pub active_admissions: usize,
+    pub in_flight_sessions: usize,
+    pub idle_sessions: usize,
+    pub warm_sessions: usize,
+    pub active_workflows: usize,
+    pub working_tasks: usize,
+    pub task_store_error: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct AdminDrainRequest {
+    #[serde(default = "default_true")]
+    exit_when_drained: bool,
+}
+
+fn authorize_admin_http(srv: &InboundServer, headers: &HeaderMap) -> Result<(), StatusCode> {
+    let Some(token) = bearer_token(headers) else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    srv.auth
+        .authorize(&InboundRequest::with_token(&token))
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    Ok(())
+}
+
+async fn session_list_payload(srv: &InboundServer) -> Value {
+    let sessions = srv.coordinator().list_sessions().await;
+    let in_flight_count = sessions.iter().filter(|s| s.in_flight).count();
+    json!({
+        "draining": srv.drain.is_draining(),
+        "count": sessions.len(),
+        "inFlightCount": in_flight_count,
+        "sessions": sessions,
+    })
+}
+
+async fn admin_sessions(State(srv): State<Arc<InboundServer>>, headers: HeaderMap) -> Response {
+    if let Err(status) = authorize_admin_http(&srv, &headers) {
+        return status.into_response();
+    }
+    (StatusCode::OK, Json(session_list_payload(&srv).await)).into_response()
+}
+
+async fn admin_drain_status(State(srv): State<Arc<InboundServer>>, headers: HeaderMap) -> Response {
+    if let Err(status) = authorize_admin_http(&srv, &headers) {
+        return status.into_response();
+    }
+    (StatusCode::OK, Json(srv.drain_status().await)).into_response()
+}
+
+async fn admin_drain_start(
+    State(srv): State<Arc<InboundServer>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(status) = authorize_admin_http(&srv, &headers) {
+        return status.into_response();
+    }
+    let req = if body.is_empty() {
+        AdminDrainRequest {
+            exit_when_drained: true,
+        }
+    } else {
+        match serde_json::from_slice::<AdminDrainRequest>(&body) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "invalid drain request body" })),
+                )
+                    .into_response();
+            }
+        }
+    };
+    srv.drain.begin_drain(req.exit_when_drained);
+    if req.exit_when_drained && srv.drain.try_claim_watcher() {
+        let watch_srv = Arc::clone(&srv);
+        tokio::spawn(async move {
+            loop {
+                let notified = watch_srv.drain.idle_notify().notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let status = watch_srv.drain_status().await;
+                if status.drained {
+                    tokio::task::yield_now().await;
+                    watch_srv.drain.trigger_shutdown();
+                    break;
+                }
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                }
+            }
+        });
+    }
+    (StatusCode::OK, Json(srv.drain_status().await)).into_response()
+}
+
+fn draining_response(id: Value) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(axum::http::header::RETRY_AFTER, "5")],
+        Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32003,
+                "message": "server is draining; not accepting new work",
+                "data": { "reason": "server_draining" },
+            }
+        })),
+    )
+        .into_response()
+}
+
 async fn metrics(State(srv): State<Arc<InboundServer>>, headers: HeaderMap) -> Response {
     let Some(endpoint) = srv.metrics_endpoint.as_ref() else {
         return StatusCode::NOT_FOUND.into_response();
@@ -2623,6 +2812,7 @@ async fn jsonrpc(
                 Err(e) => bridge_err_to_jsonrpc(id, &e),
             }
         }
+        "SessionList" => session_list(srv, headers, id).await,
         "SessionStatus" => session_status(srv, headers, id, params).await,
         "SessionInject" => session_inject(srv, headers, id, params).await,
         "SessionPermit" => session_permit(srv, headers, id, params).await,
@@ -2650,6 +2840,9 @@ async fn stream_message(
     let routed = match srv.gate(&headers, &params) {
         Ok(r) => r,
         Err(e) => return bridge_err_to_jsonrpc(id, &e),
+    };
+    let Some(admission) = srv.drain.try_admit() else {
+        return draining_response(id);
     };
     if matches!(routed.target, RouteTarget::Delegate)
         || (srv.coordinator().has_budget_policy()
@@ -2771,7 +2964,9 @@ async fn stream_message(
             };
             let task = routed.task.as_str().to_owned();
             let (tx, rx) = tokio::sync::mpsc::channel(64);
+            let producer_admission = admission.child();
             tokio::spawn(async move {
+                let _admission = producer_admission;
                 let output = ServedEventOutput {
                     tx: Some(tx.clone()),
                     routing: Some(routing),
@@ -2788,9 +2983,14 @@ async fn stream_message(
                     _ = route_admitted_message(srv, id, params, routed, stream_owner, Some(history), output) => {},
                 }
             });
-            return Sse::new(sse_event_stream(rx, task.clone(), task))
-                .keep_alive(KeepAlive::default())
-                .into_response();
+            return Sse::new(sse_event_stream_guarded(
+                rx,
+                task.clone(),
+                task,
+                Some(admission),
+            ))
+            .keep_alive(KeepAlive::default())
+            .into_response();
         }
     }
 
@@ -2829,18 +3029,28 @@ async fn stream_message(
             };
             let task = routed.task.as_str().to_owned();
             let (tx, rx) = tokio::sync::mpsc::channel(64);
-            tokio::spawn(fallback_fanout(
-                srv,
-                id,
-                routed,
-                stream_owner,
-                Some(history),
-                routing,
-                Some(tx),
-            ));
-            return Sse::new(sse_event_stream(rx, task.clone(), task))
-                .keep_alive(KeepAlive::default())
-                .into_response();
+            let producer_admission = admission.child();
+            tokio::spawn(async move {
+                let _admission = producer_admission;
+                fallback_fanout(
+                    srv,
+                    id,
+                    routed,
+                    stream_owner,
+                    Some(history),
+                    routing,
+                    Some(tx),
+                )
+                .await;
+            });
+            return Sse::new(sse_event_stream_guarded(
+                rx,
+                task.clone(),
+                task,
+                Some(admission),
+            ))
+            .keep_alive(KeepAlive::default())
+            .into_response();
         }
     }
 
@@ -2891,10 +3101,16 @@ async fn stream_message(
     if let Err(error) = preparation {
         let _ = tx.send(Err(error)).await;
         let _ = tx.send(Ok(Event::terminal(TaskOutcome::Failed))).await;
-        return Sse::new(sse_event_stream(rx, task_id_str, context_id_str))
-            .keep_alive(KeepAlive::default())
-            .into_response();
+        return Sse::new(sse_event_stream_guarded(
+            rx,
+            task_id_str,
+            context_id_str,
+            Some(admission),
+        ))
+        .keep_alive(KeepAlive::default())
+        .into_response();
     }
+    let producer_admission = admission.child();
     match routed.target {
         RouteTarget::Local(_) => {
             // Bind-before-spawn: resolve+configure+bind (or reuse a follow-up binding)
@@ -2922,10 +3138,19 @@ async fn stream_message(
                         if routed.context_id.is_some() {
                             let _ = srv.store.put(&routed.task, &dispatch.session).await;
                         }
-                        spawn_local_producer(&srv, routed, dispatch, diagnostic, tx, history)
+                        spawn_local_producer_with_guard(
+                            &srv,
+                            routed,
+                            dispatch,
+                            diagnostic,
+                            tx,
+                            history,
+                            Some(producer_admission),
+                        )
                     }
                     Err(e) => {
                         tokio::spawn(async move {
+                            let _admission = producer_admission;
                             let e =
                                 bridge_coordinator::Coordinator::finish_direct_preparation_failure(
                                     history.as_mut(),
@@ -2953,12 +3178,16 @@ async fn stream_message(
                 prepare.await;
             }
         }
-        RouteTarget::Delegate => spawn_delegate_producer(&srv, routed, tx),
-        RouteTarget::Fanout => spawn_fanout_producer(&srv, routed, tx, stream_owner),
+        RouteTarget::Delegate => {
+            spawn_delegate_producer(&srv, routed, tx, Some(producer_admission))
+        }
+        RouteTarget::Fanout => {
+            spawn_fanout_producer(&srv, routed, tx, stream_owner, Some(producer_admission))
+        }
         RouteTarget::Workflow(_) => unreachable!("workflow routes use the durable owner above"),
     }
 
-    let sse_stream = sse_event_stream(rx, task_id_str, context_id_str);
+    let sse_stream = sse_event_stream_guarded(rx, task_id_str, context_id_str, Some(admission));
     Sse::new(sse_stream)
         .keep_alive(KeepAlive::default())
         .into_response()
@@ -3863,13 +4092,26 @@ fn rich_snapshot_frames(
 /// spawned task and dropped on EVERY exit — clean terminal flush, translator-emitted
 /// terminal, OR early `return` on receiver-gone — so the binding/lease/stash are
 /// evicted on the non-clean disconnect path too, not just on a clean Done/Failed.
+#[cfg_attr(not(test), allow(dead_code))]
 fn spawn_local_producer(
     srv: &Arc<InboundServer>,
     routed: RoutedCall,
     dispatch: LocalDispatch,
     diagnostic: Arc<dyn DiagnosticObserver>,
     tx: tokio::sync::mpsc::Sender<Result<Event, BridgeError>>,
+    history: Option<bridge_coordinator::DirectAttemptHandle>,
+) {
+    spawn_local_producer_with_guard(srv, routed, dispatch, diagnostic, tx, history, None);
+}
+
+fn spawn_local_producer_with_guard(
+    srv: &Arc<InboundServer>,
+    routed: RoutedCall,
+    dispatch: LocalDispatch,
+    diagnostic: Arc<dyn DiagnosticObserver>,
+    tx: tokio::sync::mpsc::Sender<Result<Event, BridgeError>>,
     mut history: Option<bridge_coordinator::DirectAttemptHandle>,
+    admission: Option<crate::drain::AdmissionGuard>,
 ) {
     let store = srv.store.clone();
     let policy = srv.policy().clone();
@@ -3911,6 +4153,7 @@ fn spawn_local_producer(
     let abort = dispatch.abort;
 
     tokio::spawn(async move {
+        let _admission = admission;
         // Hold the guard for the whole producer; dropped on every return path below.
         let _guard = guard;
         // Keep the bound backend leased for this turn even if another producer evicts the binding.
@@ -4254,6 +4497,7 @@ fn spawn_delegate_producer(
     srv: &Arc<InboundServer>,
     routed: RoutedCall,
     tx: tokio::sync::mpsc::Sender<Result<Event, BridgeError>>,
+    admission: Option<crate::drain::AdmissionGuard>,
 ) {
     let delegation = srv.delegation.clone();
     let store = srv.store.clone();
@@ -4263,6 +4507,7 @@ fn spawn_delegate_producer(
     let auth = routed.auth;
 
     tokio::spawn(async move {
+        let _admission = admission;
         // 1. Open the delegation. On failure, surface a terminal error frame.
         let delegated = match delegation.delegate(&auth, &local, parts).await {
             Ok(d) => d,
@@ -4492,6 +4737,7 @@ fn spawn_fanout_producer(
     routed: RoutedCall,
     tx: tokio::sync::mpsc::Sender<Result<Event, BridgeError>>,
     owner: bridge_core::ids::AttemptIdentity,
+    admission: Option<crate::drain::AdmissionGuard>,
 ) {
     let srv = srv.clone();
     let store = srv.store.clone();
@@ -4510,6 +4756,7 @@ fn spawn_fanout_producer(
     let session_cwd = routed.session_cwd;
 
     tokio::spawn(async move {
+        let _admission = admission;
         // Mark this task as a fan-out task so Task 6 (cancel_task) can distinguish
         // it from a plain delegate (which also has a peer id in the store).
         let _ = store.set_fanout(&task).await;
@@ -4930,12 +5177,14 @@ async fn cancel_fanout_sources(
 /// Adapt the mpsc receiver into a stream of `Result<SseEvent, Infallible>`.
 /// Each translated [`Event`] becomes one SSE frame; backend errors become a
 /// single `error` frame so the client sees a terminal signal.
-fn sse_event_stream(
+fn sse_event_stream_guarded(
     mut rx: tokio::sync::mpsc::Receiver<Result<Event, BridgeError>>,
     task_id: String,
     context_id: String,
+    admission: Option<crate::drain::AdmissionGuard>,
 ) -> impl Stream<Item = Result<SseEvent, std::convert::Infallible>> {
     async_stream::stream! {
+        let _admission = admission;
         while let Some(item) = rx.recv().await {
             match item {
                 Ok(ev) => {
@@ -5218,6 +5467,9 @@ async fn unary_message(
     if let Err(error) = authorize_headers(&srv, &headers) {
         return bridge_err_to_jsonrpc(id, &error);
     }
+    let Some(_admission) = srv.drain.try_admit() else {
+        return draining_response(id);
+    };
     let supplied_identity = match attempt_identity_from_params(&params, true) {
         Ok(identity) => identity,
         Err(error) => return identity_refusal_response(id, &error, &params),
@@ -7169,6 +7421,13 @@ async fn task_liveness_rpc(
     jsonrpc_ok(id, json!({ "turns": turns }))
 }
 
+async fn session_list(srv: Arc<InboundServer>, headers: HeaderMap, id: Value) -> Response {
+    if let Err(e) = authorize_headers(&srv, &headers) {
+        return bridge_err_to_jsonrpc(id, &e);
+    }
+    jsonrpc_ok(id, session_list_payload(&srv).await)
+}
+
 async fn session_status(
     srv: Arc<InboundServer>,
     headers: HeaderMap,
@@ -7340,6 +7599,9 @@ async fn session_compact(
     if let Err(e) = authorize_headers(&srv, &headers) {
         return bridge_err_to_jsonrpc(id, &e);
     }
+    let Some(admission) = srv.drain.try_admit() else {
+        return draining_response(id);
+    };
     if let Err(error) = srv.coordinator().refuse_governed_unsupported_route() {
         return bridge_err_to_jsonrpc(id, &error);
     }
@@ -7357,6 +7619,7 @@ async fn session_compact(
         let sm = sm.clone();
         let ctx = ctx.clone();
         tokio::spawn(async move {
+            let _admission = admission;
             let owner = bridge_core::ids::AttemptIdentity::initial()?;
             let snapshot = sm.compaction_snapshot(&ctx).await;
             let (agent, config) = snapshot
@@ -7566,6 +7829,9 @@ async fn run_batch_rpc(
     if let Err(e) = authorize_headers(&srv, &headers) {
         return bridge_err_to_jsonrpc(id, &e);
     }
+    let Some(_admission) = srv.drain.try_admit() else {
+        return draining_response(id);
+    };
     let Some(bdeps) = batch_deps(&srv) else {
         return jsonrpc_err(id, JSONRPC_INVALID_REQUEST, "batch not configured");
     };

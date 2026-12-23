@@ -1211,6 +1211,25 @@ pub struct SessionStatusInfo {
     pub over_threshold: Option<bool>,
 }
 
+/// Summary snapshot for warm-session enumeration (`GET /admin/sessions`, `SessionList` RPC).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummaryInfo {
+    pub context_id: String,
+    pub state: &'static str,
+    pub in_flight: bool,
+    pub agent: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<bridge_core::domain::Effort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    pub generation: u64,
+    pub idle_age_ms: u128,
+    pub pending_permissions: usize,
+}
+
 impl SessionStatusInfo {
     /// `used/size` when both are known and `size > 0`, else `None` (degrade-safe:
     /// codex/claude always carry used+size; a non-ACP backend may not). [Slice 2]
@@ -3049,6 +3068,74 @@ impl SessionManager {
             usage: h.usage.clone(),
             over_threshold: self.over_threshold(&h.usage),
         })
+    }
+
+    /// Enumerate all live warm sessions and active/failed expiring tombstones in deterministic
+    /// `context_id` order. Drops `by_context` before reading `perm_registry` to keep lock
+    /// acquisition strictly non-nested.
+    pub async fn list_sessions(&self) -> Vec<SessionSummaryInfo> {
+        let now = self.clock.now_instant();
+        let mut raw: Vec<(ContextId, SessionSummaryInfo)> = {
+            let tab = self.by_context.lock().await;
+            let mut entries = Vec::with_capacity(tab.live.len() + tab.tombstones.len());
+            for (ctx, h) in &tab.live {
+                let state = match h.state {
+                    SessionState::Idle => "idle",
+                    SessionState::Running => "running",
+                    SessionState::Reconciling => "reconciling",
+                    SessionState::Expiring => "expiring",
+                    SessionState::Resetting => "resetting",
+                    SessionState::Compacting => "compacting",
+                    SessionState::Cancelling => "cancelling",
+                    SessionState::Configuring => "configuring",
+                };
+                entries.push((
+                    ctx.clone(),
+                    SessionSummaryInfo {
+                        context_id: ctx.as_str().to_owned(),
+                        state,
+                        in_flight: h.state != SessionState::Idle,
+                        agent: h.agent.as_str().to_owned(),
+                        model: h.fingerprint.config.model.clone(),
+                        effort: h.fingerprint.config.effort,
+                        mode: h.fingerprint.config.mode.clone(),
+                        generation: h.generation.get(),
+                        idle_age_ms: now.duration_since(h.last_used).as_millis(),
+                        pending_permissions: 0,
+                    },
+                ));
+            }
+            for (ctx, tombstone) in &tab.tombstones {
+                let (state, in_flight) = match tombstone.state {
+                    ExpiringTombstoneState::Expiring => ("expiring", true),
+                    ExpiringTombstoneState::CleanupFailed { .. } => ("cleanup_failed", false),
+                };
+                entries.push((
+                    ctx.clone(),
+                    SessionSummaryInfo {
+                        context_id: ctx.as_str().to_owned(),
+                        state,
+                        in_flight,
+                        agent: String::new(),
+                        model: None,
+                        effort: None,
+                        mode: None,
+                        generation: tombstone.generation.get(),
+                        idle_age_ms: 0,
+                        pending_permissions: 0,
+                    },
+                ));
+            }
+            entries
+        };
+
+        if let Some(perms) = &self.perm_registry {
+            for (ctx, info) in &mut raw {
+                info.pending_permissions = perms.pending(ctx).len();
+            }
+        }
+        raw.sort_by(|a, b| a.1.context_id.cmp(&b.1.context_id));
+        raw.into_iter().map(|(_, info)| info).collect()
     }
 
     /// Record the latest usage snapshot for a warm handle. Partial snapshots merge with the

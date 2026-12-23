@@ -1361,3 +1361,260 @@ async fn session_status_response_shape_is_flat_dto() {
         "pendingPermissions is always an array: {body}"
     );
 }
+
+#[tokio::test]
+async fn admin_sessions_and_session_list_enumerate_warm_contexts_with_auth_gate() {
+    let srv = build_server(one_backend(
+        "codex",
+        Arc::new(FakeBackend {
+            reply: "PONG".into(),
+        }),
+    ));
+
+    // Unauthenticated GET /admin/sessions fails closed with 401.
+    let unauth = srv
+        .clone()
+        .router()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("GET")
+                .uri("/admin/sessions")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), axum::http::StatusCode::UNAUTHORIZED);
+
+    // Warm two contexts in reverse lexical order to verify deterministic sorting.
+    for ctx in ["ctx-b", "ctx-a"] {
+        let warm = srv
+            .clone()
+            .router()
+            .oneshot(post_request(
+                methods::SEND_MESSAGE,
+                json!({ "message": {
+                    "contextId": ctx,
+                    "text": "ping",
+                    "metadata": { "a2a-bridge.agent": "codex" }
+                }}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(warm.status(), axum::http::StatusCode::OK);
+        let _ = json_response(warm).await;
+    }
+
+    // Authenticated GET /admin/sessions lists both warm contexts sorted by contextId.
+    let http_resp = srv
+        .clone()
+        .router()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("GET")
+                .uri("/admin/sessions")
+                .header("Authorization", "Bearer local-readiness")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(http_resp.status(), axum::http::StatusCode::OK);
+    let http_body = json_response(http_resp).await;
+    assert_eq!(http_body["draining"], false);
+    assert_eq!(http_body["count"], 2);
+    assert_eq!(http_body["inFlightCount"], 0);
+    let ids: Vec<&str> = http_body["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["contextId"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["ctx-a", "ctx-b"]);
+    assert_eq!(http_body["sessions"][0]["agent"], "codex");
+    assert_eq!(http_body["sessions"][0]["state"], "idle");
+    assert_eq!(http_body["sessions"][0]["inFlight"], false);
+
+    // JSON-RPC SessionList returns the identical shape.
+    let rpc_resp = srv
+        .router()
+        .oneshot(post_request("SessionList", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(rpc_resp.status(), axum::http::StatusCode::OK);
+    let rpc_body = json_response(rpc_resp).await;
+    assert_eq!(rpc_body["result"]["count"], 2);
+    assert_eq!(rpc_body["result"]["inFlightCount"], 0);
+    assert_eq!(rpc_body["result"]["sessions"][0]["contextId"], "ctx-a");
+    assert_eq!(rpc_body["result"]["sessions"][1]["contextId"], "ctx-b");
+}
+
+#[tokio::test]
+async fn admin_drain_rejects_new_work_with_503_keeps_control_rpcs_and_fires_shutdown_when_idle() {
+    let srv = build_server(one_backend(
+        "codex",
+        Arc::new(FakeBackend {
+            reply: "PONG".into(),
+        }),
+    ));
+
+    // Warm one context before draining.
+    let warm = srv
+        .clone()
+        .router()
+        .oneshot(post_request(
+            methods::SEND_MESSAGE,
+            json!({ "message": {
+                "contextId": "ctx-pre-drain",
+                "text": "ping",
+                "metadata": { "a2a-bridge.agent": "codex" }
+            }}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(warm.status(), axum::http::StatusCode::OK);
+    let _ = json_response(warm).await;
+
+    // 1. Unauthenticated /admin/drain fails closed with 401.
+    let unauth = srv
+        .clone()
+        .router()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/admin/drain")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), axum::http::StatusCode::UNAUTHORIZED);
+
+    // 2. Malformed body returns 400 and does NOT enter drain mode.
+    let bad = srv
+        .clone()
+        .router()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/admin/drain")
+                .header("Authorization", "Bearer local-readiness")
+                .header("Content-Type", "application/json")
+                .body(axum::body::Body::from(r#"{"unknownField":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), axum::http::StatusCode::BAD_REQUEST);
+    assert!(!srv.drain_controller().is_draining());
+
+    // 3. Hold an active admission guard to simulate an in-flight turn when drain starts.
+    let in_flight = srv
+        .drain_controller()
+        .try_admit()
+        .expect("admission open before drain");
+    let shutdown = srv.drain_shutdown_token();
+
+    let drain_resp = srv
+        .clone()
+        .router()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/admin/drain")
+                .header("Authorization", "Bearer local-readiness")
+                .header("Content-Type", "application/json")
+                .body(axum::body::Body::from(r#"{"exitWhenDrained":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(drain_resp.status(), axum::http::StatusCode::OK);
+    let drain_body = json_response(drain_resp).await;
+    assert_eq!(drain_body["draining"], true);
+    assert_eq!(drain_body["drained"], false);
+    assert_eq!(drain_body["exitWhenDrained"], true);
+    assert_eq!(drain_body["activeAdmissions"], 1);
+    assert_eq!(drain_body["idleSessions"], 1);
+    assert!(!shutdown.is_cancelled());
+
+    // 4. New SendMessage and SendStreamingMessage are rejected with HTTP 503 + server_draining.
+    for method in [methods::SEND_MESSAGE, methods::SEND_STREAMING_MESSAGE] {
+        let rej = srv
+            .clone()
+            .router()
+            .oneshot(post_request(
+                method,
+                json!({ "message": {
+                    "contextId": "ctx-rejected",
+                    "text": "new work",
+                    "metadata": { "a2a-bridge.agent": "codex" }
+                }}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(rej.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            rej.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
+        let body = json_response(rej).await;
+        assert_eq!(body["error"]["data"]["reason"], "server_draining");
+    }
+
+    // 5. Control RPCs (SessionList, SessionStatus, SessionRelease) remain available during drain.
+    let list_during_drain = srv
+        .clone()
+        .router()
+        .oneshot(post_request("SessionList", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(list_during_drain.status(), axum::http::StatusCode::OK);
+    let list_body = json_response(list_during_drain).await;
+    assert_eq!(list_body["result"]["draining"], true);
+    assert_eq!(list_body["result"]["count"], 1);
+
+    let release_during_drain = srv
+        .clone()
+        .router()
+        .oneshot(post_request(
+            "SessionRelease",
+            json!({ "contextId": "ctx-pre-drain" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(release_during_drain.status(), axum::http::StatusCode::OK);
+
+    // 6. Dropping the last in-flight admission allows the drain watcher to fire graceful shutdown.
+    drop(in_flight);
+    if tokio::time::timeout(std::time::Duration::from_secs(2), shutdown.cancelled())
+        .await
+        .is_err()
+    {
+        panic!(
+            "drain watcher did not fire shutdown; status={:?}",
+            srv.drain_status().await
+        );
+    }
+
+    let final_status = srv
+        .router()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("GET")
+                .uri("/admin/drain")
+                .header("Authorization", "Bearer local-readiness")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(final_status.status(), axum::http::StatusCode::OK);
+    let final_body = json_response(final_status).await;
+    assert_eq!(final_body["draining"], true);
+    assert_eq!(final_body["drained"], true);
+    assert_eq!(final_body["activeAdmissions"], 0);
+    assert_eq!(final_body["inFlightSessions"], 0);
+}

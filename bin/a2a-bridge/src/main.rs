@@ -7794,7 +7794,8 @@ async fn task_cmd(args: &[String]) -> Result<(), BoxError> {
 }
 
 const SESSION_USAGE: &str = "\
-usage: a2a-bridge session status <contextId> [--url <url>]
+usage: a2a-bridge session list [--url <url>]
+       a2a-bridge session status <contextId> [--url <url>]
        a2a-bridge session handoff-preview <contextId> [--url <url>]
        a2a-bridge session release <contextId> [--url <url>]
        a2a-bridge session cancel <contextId> [--url <url>]
@@ -7817,7 +7818,7 @@ async fn session_cmd(args: &[String]) -> Result<(), BoxError> {
     let sub = args
         .first()
         .map(|s| s.as_str())
-        .ok_or("session: missing subcommand (status|handoff-preview|release|cancel|clear|compact|inject|permit)")?;
+        .ok_or("session: missing subcommand (list|status|handoff-preview|release|cancel|clear|compact|inject|permit)")?;
     let url = flag(args, "--url").unwrap_or("http://127.0.0.1:8080");
     let (method, params) = build_session_rpc(args)?;
     let v = rpc_call(url, method, params).await?;
@@ -7832,8 +7833,9 @@ fn build_session_rpc(args: &[String]) -> Result<(&'static str, serde_json::Value
     let sub = args
         .first()
         .map(|s| s.as_str())
-        .ok_or("session: missing subcommand (status|handoff-preview|release|cancel|clear|compact|inject|permit)")?;
+        .ok_or("session: missing subcommand (list|status|handoff-preview|release|cancel|clear|compact|inject|permit)")?;
     match sub {
+        "list" => Ok(("SessionList", serde_json::json!({}))),
         "status" | "handoff-preview" | "release" | "cancel" | "clear" | "compact" => {
             let ctx = args.get(1).cloned().ok_or("session: missing <contextId>")?;
             let method = match sub {
@@ -11895,15 +11897,60 @@ async fn main() -> Result<(), BoxError> {
         }
     }
 
-    // 8c. Build the axum router (consumes one Arc ref; hold a clone above for resume).
+    // 8c. Build the axum router (capture drain shutdown token before moving `server`).
+    let drain_shutdown = server.drain_shutdown_token();
     let router = server.router();
 
-    // 9. Bind and serve.
+    // 9. Bind and serve with graceful shutdown on POST /admin/drain, SIGINT, or SIGTERM.
     let listener = tokio::net::TcpListener::bind(&cfg.server.addr).await?;
     tracing::info!(addr = %cfg.server.addr, agent = %default_label, "a2a-bridge listening");
-    axum::serve(listener, router).await?;
+    axum::serve(listener, router)
+        .with_graceful_shutdown(serve_shutdown_signal(drain_shutdown))
+        .await?;
+
+    // Release any remaining idle warm sessions cleanly before process exit (bounded so a wedged
+    // child adapter cannot hang shutdown indefinitely).
+    if tokio::time::timeout(
+        Duration::from_secs(15),
+        coordinator.session_manager.release_all(),
+    )
+    .await
+    .is_err()
+    {
+        tracing::warn!("timed out releasing warm sessions during serve shutdown");
+    }
+    tracing::info!("a2a-bridge shut down cleanly");
 
     Ok(())
+}
+
+async fn serve_shutdown_signal(drain_shutdown: tokio_util::sync::CancellationToken) {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                let _ = sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = drain_shutdown.cancelled() => {
+            tracing::info!("graceful drain complete; stopping HTTP listener");
+        }
+        _ = ctrl_c => {
+            tracing::info!("received SIGINT; stopping HTTP listener");
+        }
+        _ = terminate => {
+            tracing::info!("received SIGTERM; stopping HTTP listener");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -19696,6 +19743,10 @@ The command prints schemas, templates, and validates input.
                 "SessionHandoffPreview",
                 serde_json::json!({"contextId":"old"})
             )
+        );
+        assert_eq!(
+            super::build_session_rpc(&["list".into()]).unwrap(),
+            ("SessionList", serde_json::json!({}))
         );
     }
 

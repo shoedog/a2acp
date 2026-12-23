@@ -33,6 +33,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
@@ -758,6 +759,25 @@ def check_operator_drained(operator_url: str) -> None:
         raise RuntimeError(
             "operator reports active/pending tasks; drain before upgrading host CLIs:\n"
             + "\n".join(active_tasks)
+        )
+
+    # Probe GET /admin/sessions when supported (degrade cleanly on 404 for older servers).
+    sess_req = urllib.request.Request(
+        f"{base_url}/admin/sessions",
+        headers={"Authorization": "Bearer local-readiness"},
+    )
+    try:
+        with urllib.request.urlopen(sess_req, timeout=10) as resp:
+            sess_payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return
+        raise
+    if not isinstance(sess_payload, dict) or not isinstance(sess_payload.get("inFlightCount"), int):
+        raise RuntimeError("operator /admin/sessions returned malformed payload")
+    if sess_payload["inFlightCount"] != 0:
+        raise RuntimeError(
+            f"operator reports {sess_payload['inFlightCount']} in-flight warm session(s); drain before upgrading host CLIs"
         )
 
 

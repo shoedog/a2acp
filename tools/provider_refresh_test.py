@@ -203,7 +203,8 @@ fallback_models = [
             with self.assertRaisesRegex(RuntimeError, "missing result.tasks array"):
                 pr.check_operator_drained("http://127.0.0.1:18080")
 
-        # 4. Terminal historical tasks (completed/failed/canceled/interrupted) pass cleanly.
+        # 4. Terminal historical tasks (completed/failed/canceled/interrupted) pass cleanly when
+        # /admin/sessions reports zero in-flight sessions.
         terminal_rpc = json.dumps(
             {
                 "jsonrpc": "2.0",
@@ -217,9 +218,34 @@ fallback_models = [
                 },
             }
         ).encode("utf-8")
+        empty_sessions = json.dumps(
+            {"draining": False, "count": 0, "inFlightCount": 0, "sessions": []}
+        ).encode("utf-8")
         with mock.patch.object(
-            pr.urllib.request, "urlopen", side_effect=_mock_urlopen_responses([zero_metrics, terminal_rpc])
+            pr.urllib.request,
+            "urlopen",
+            side_effect=_mock_urlopen_responses([zero_metrics, terminal_rpc, empty_sessions]),
         ):
+            pr.check_operator_drained("http://127.0.0.1:18080")
+
+        # 5. In-flight warm session reported by /admin/sessions must block even with zero gauges.
+        busy_sessions = json.dumps(
+            {"draining": False, "count": 1, "inFlightCount": 1, "sessions": [{"contextId": "c1", "inFlight": True}]}
+        ).encode("utf-8")
+        with mock.patch.object(
+            pr.urllib.request,
+            "urlopen",
+            side_effect=_mock_urlopen_responses([zero_metrics, terminal_rpc, busy_sessions]),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "in-flight warm session"):
+                pr.check_operator_drained("http://127.0.0.1:18080")
+
+        # 6. 404 on /admin/sessions (older pre-drain server) degrades cleanly.
+        not_found = pr.urllib.error.HTTPError(
+            "http://127.0.0.1:18080/admin/sessions", 404, "Not Found", hdrs=None, fp=None  # type: ignore[arg-type]
+        )
+        responses = _mock_urlopen_responses([zero_metrics, terminal_rpc]) + [not_found]
+        with mock.patch.object(pr.urllib.request, "urlopen", side_effect=responses):
             pr.check_operator_drained("http://127.0.0.1:18080")
 
     def test_host_upgrade_passes_explicit_prefix_scrubs_env_and_isolates_home(self) -> None:
