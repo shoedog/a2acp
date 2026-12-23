@@ -3271,7 +3271,7 @@ async fn stream_message(
                         if routed.context_id.is_some() {
                             let _ = srv.store.put(&routed.task, &dispatch.session).await;
                         }
-                        spawn_local_producer_with_guard(
+                        spawn_local_producer(
                             &srv,
                             routed,
                             dispatch,
@@ -4225,19 +4225,7 @@ fn rich_snapshot_frames(
 /// spawned task and dropped on EVERY exit — clean terminal flush, translator-emitted
 /// terminal, OR early `return` on receiver-gone — so the binding/lease/stash are
 /// evicted on the non-clean disconnect path too, not just on a clean Done/Failed.
-#[cfg_attr(not(test), allow(dead_code))]
 fn spawn_local_producer(
-    srv: &Arc<InboundServer>,
-    routed: RoutedCall,
-    dispatch: LocalDispatch,
-    diagnostic: Arc<dyn DiagnosticObserver>,
-    tx: tokio::sync::mpsc::Sender<Result<Event, BridgeError>>,
-    history: Option<bridge_coordinator::DirectAttemptHandle>,
-) {
-    spawn_local_producer_with_guard(srv, routed, dispatch, diagnostic, tx, history, None);
-}
-
-fn spawn_local_producer_with_guard(
     srv: &Arc<InboundServer>,
     routed: RoutedCall,
     dispatch: LocalDispatch,
@@ -16431,7 +16419,7 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         drop(rx);
 
-        spawn_local_producer(&srv, routed, dispatch, diagnostic, tx, None);
+        spawn_local_producer(&srv, routed, dispatch, diagnostic, tx, None, None);
         for _ in 0..100 {
             if backend.releases.load(Ordering::SeqCst) == 1 {
                 break;
@@ -16675,6 +16663,7 @@ mod tests {
             direct_diagnostic_observer(),
             tx,
             None,
+            None,
         );
         wait_until(|| {
             observer.snapshot().iter().any(|event| {
@@ -16829,6 +16818,7 @@ mod tests {
             direct_diagnostic_observer(),
             tx,
             None,
+            None,
         );
 
         let ev = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
@@ -16904,6 +16894,7 @@ mod tests {
             dispatch,
             direct_diagnostic_observer(),
             tx,
+            None,
             None,
         );
 
@@ -17009,6 +17000,7 @@ mod tests {
             dispatch,
             direct_diagnostic_observer(),
             tx,
+            None,
             None,
         );
 
@@ -17143,6 +17135,7 @@ mod tests {
             dispatch,
             direct_diagnostic_observer(),
             tx,
+            None,
             None,
         );
 
