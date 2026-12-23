@@ -12,7 +12,118 @@ pub struct BillingIdentityV1 {
 /// Config owns exact mapping; accounting never interprets policy.
 pub trait BillingIdentityProviderV1: Send + Sync {
     fn identity(&self, agent: &str, model: Option<&str>) -> Option<BillingIdentityV1>;
+    /// True when this provider's live authority is the same `Registry` that mints
+    /// per-attempt [`BillingSnapshotV1`] values, so `AccountingV1::start_with_billing`
+    /// should honor a snapshot captured atomically with the bound registry entry/lease.
+    /// Defaults to `false` so standalone/mock providers remain authoritative when injected.
+    fn accepts_registry_snapshot(&self) -> bool {
+        false
+    }
 }
+
+/// Immutable billing identity table captured atomically alongside one registry generation
+/// (Issue #212). Prevents a concurrent config reload from skewing an attempt's billing
+/// attribution away from the bound registry entry/backend generation.
+#[derive(Clone, Debug)]
+pub struct BillingSnapshotV1(Arc<[crate::routing::BillingIdentityV1]>);
+
+impl BillingSnapshotV1 {
+    #[must_use]
+    pub fn new(identities: Arc<[crate::routing::BillingIdentityV1]>) -> Self {
+        Self(identities)
+    }
+}
+
+impl BillingIdentityProviderV1 for BillingSnapshotV1 {
+    fn identity(&self, agent: &str, model: Option<&str>) -> Option<BillingIdentityV1> {
+        let identity = self.0.iter().find(|identity| {
+            identity.agent.as_str() == agent && Some(identity.effective_model.as_str()) == model
+        })?;
+        Some(BillingIdentityV1 {
+            account_group: identity.account_group.clone(),
+            billing_mode: match identity.billing_mode {
+                crate::routing::BillingModeV1::Metered => "metered",
+                crate::routing::BillingModeV1::Subscription => "subscription",
+            }
+            .into(),
+        })
+    }
+}
+/// Maximum byte length accepted for adapter-reported `resolved_raw_model` values
+/// persisted in usage attribution (matches `MAX_CATALOG_VALUE_BYTES` in compatibility/smoke).
+pub const MAX_RESOLVED_RAW_MODEL_BYTES: usize = 256;
+
+/// Validate an adapter-reported raw model ID before persisting it into durable usage
+/// attribution (Issue #211). Rejects empty/whitespace-padded, oversized, control-character,
+/// absolute-path/URL, secret-shaped, or redactor-modified strings so accidental adapter
+/// leakage can never land in the usage ledger.
+#[must_use]
+pub fn sanitize_resolved_raw_model(value: &str) -> Option<&str> {
+    sanitize_resolved_raw_model_with_redactor(
+        value,
+        &crate::diagnostics::DiagnosticRedactor::default(),
+    )
+}
+
+/// Validate an adapter-reported raw model ID using a caller-supplied credential-aware
+/// [`DiagnosticRedactor`](crate::diagnostics::DiagnosticRedactor) (Issue #211).
+#[must_use]
+pub fn sanitize_resolved_raw_model_with_redactor<'a>(
+    value: &'a str,
+    redactor: &crate::diagnostics::DiagnosticRedactor,
+) -> Option<&'a str> {
+    if value.is_empty()
+        || value.trim() != value
+        || value.len() > MAX_RESOLVED_RAW_MODEL_BYTES
+        || value.chars().any(char::is_control)
+        || value.starts_with('/')
+        || value.starts_with("~/")
+        || value.contains('\\')
+        || value.contains("://")
+        || value.contains("-----BEGIN")
+    {
+        return None;
+    }
+    let lower = value.to_ascii_lowercase();
+    const FORBIDDEN_SUBSTRINGS: [&str; 12] = [
+        "bearer ",
+        "basic ",
+        "api_key=",
+        "api-key=",
+        "apikey=",
+        "token=",
+        "password=",
+        "passwd=",
+        "secret=",
+        "authorization=",
+        "credential=",
+        "client_secret=",
+    ];
+    if FORBIDDEN_SUBSTRINGS
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return None;
+    }
+    // Reject obvious secret-shaped token prefixes matching smoke/compatibility checks.
+    const SECRET_PREFIXES: [&str; 8] =
+        ["sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "akia", "xox"];
+    if value
+        .split(|c: char| c.is_whitespace() || c == ':' || c == '=' || c == '"' || c == '\'')
+        .any(|tok| {
+            let t = tok.to_ascii_lowercase();
+            SECRET_PREFIXES.iter().any(|prefix| t.starts_with(prefix))
+                || t.starts_with("eyj") && t.matches('.').count() >= 2
+        })
+    {
+        return None;
+    }
+    if redactor.sanitize_stderr_line(value, MAX_RESOLVED_RAW_MODEL_BYTES) != value {
+        return None;
+    }
+    Some(value)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageAttributionV1 {
     pub execution: Option<String>,
@@ -20,6 +131,11 @@ pub struct UsageAttributionV1 {
     pub node: Option<String>,
     pub agent: String,
     pub effective_model: Option<String>,
+    /// Adapter-confirmed raw model ID reported after session configuration (Issue #211).
+    /// Additive attribution metadata only: `effective_model` remains the frozen billing
+    /// and governance selector key (G-C2a).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_raw_model: Option<String>,
     #[serde(default)]
     pub effective_effort: Option<String>,
     #[serde(default)]
@@ -236,17 +352,39 @@ impl AccountingV1 {
         &self,
         owner: &crate::ids::AttemptIdentity,
         concrete_turn: crate::ids::AttemptId,
+        attribution: UsageAttributionV1,
+    ) -> Result<PreparedUsageAttemptV1, BridgeError> {
+        self.start_with_billing(owner, concrete_turn, attribution, None)
+            .await
+    }
+
+    pub async fn start_with_billing(
+        &self,
+        owner: &crate::ids::AttemptIdentity,
+        concrete_turn: crate::ids::AttemptId,
         mut attribution: UsageAttributionV1,
+        billing_snapshot: Option<&BillingSnapshotV1>,
     ) -> Result<PreparedUsageAttemptV1, BridgeError> {
         if concrete_turn == owner.attempt_id {
             return Err(BridgeError::StoreFailure);
         }
         attribution.execution = Some(owner.execution_id.as_str().to_owned());
         attribution.run_attempt = Some(owner.attempt_id.as_str().to_owned());
+        // Always populated post-configure from adapter catalog, never caller input.
+        attribution.resolved_raw_model = None;
         // Operator configuration is the sole authority, including when no provider exists.
-        attribution.billing = self.billing.as_ref().and_then(|provider| {
-            provider.identity(&attribution.agent, attribution.effective_model.as_deref())
-        });
+        // When the configured billing provider is registry-backed and the caller captured an
+        // atomic registry snapshot for this attempt, honor that exact generation so a reload
+        // between admission and backend resolution cannot skew billing vs execution.
+        attribution.billing = match (&self.billing, billing_snapshot) {
+            (Some(provider), Some(snapshot)) if provider.accepts_registry_snapshot() => {
+                snapshot.identity(&attribution.agent, attribution.effective_model.as_deref())
+            }
+            (Some(provider), _) => {
+                provider.identity(&attribution.agent, attribution.effective_model.as_deref())
+            }
+            (None, _) => None,
+        };
         let started_ms = (self.clock)();
         let row = UsageAttemptV1 {
             id: concrete_turn.as_str().to_owned(),
@@ -421,6 +559,24 @@ impl PreparedUsageAttemptV1 {
         self.accounting
             .store
             .update_usage_attempt_v1(&self.id, dispatched, usage, finalized)
+            .await
+    }
+    pub(crate) async fn update_with_resolved_model(
+        &self,
+        dispatched: bool,
+        usage: Option<UsageSnapshot>,
+        finalized: bool,
+        resolved_raw_model: Option<&str>,
+    ) -> Result<(), BridgeError> {
+        self.accounting
+            .store
+            .update_usage_attempt_with_resolved_model_v1(
+                &self.id,
+                dispatched,
+                usage,
+                finalized,
+                resolved_raw_model,
+            )
             .await
     }
 }

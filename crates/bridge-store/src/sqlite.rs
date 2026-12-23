@@ -4925,6 +4925,17 @@ impl bridge_core::task_store::TaskStore for SqliteStore {
         usage: Option<bridge_core::orch::UsageSnapshot>,
         finalized: bool,
     ) -> Result<(), BridgeError> {
+        self.update_usage_attempt_with_resolved_model_v1(id, dispatched, usage, finalized, None)
+            .await
+    }
+    async fn update_usage_attempt_with_resolved_model_v1(
+        &self,
+        id: &str,
+        dispatched: bool,
+        usage: Option<bridge_core::orch::UsageSnapshot>,
+        finalized: bool,
+        resolved_raw_model: Option<&str>,
+    ) -> Result<(), BridgeError> {
         self.with_usage_conn(|conn| {
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -4941,6 +4952,13 @@ impl bridge_core::task_store::TaskStore for SqliteStore {
             let mut overrun = false;
             if !row.finalized {
                 row.dispatched |= dispatched;
+                if let Some(raw) = resolved_raw_model
+                    .and_then(bridge_core::accounting::sanitize_resolved_raw_model)
+                {
+                    if row.attribution.resolved_raw_model.is_none() {
+                        row.attribution.resolved_raw_model = Some(raw.to_owned());
+                    }
+                }
                 if let Some(usage) = usage {
                     row.observe(usage);
                 }

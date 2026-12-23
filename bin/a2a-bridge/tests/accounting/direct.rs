@@ -1083,3 +1083,2023 @@ async fn billing_change_after_start_does_not_relabel_reopened_rows() {
     assert_billing(old);
     assert!(rows.iter().all(|r| r.finalized && !r.dispatched));
 }
+
+#[tokio::test]
+async fn direct_cold_and_warm_accounting_and_backend_never_skew_across_replacing_reload() {
+    use axum::{body::Body, http::Request};
+    use bridge_core::accounting::{AccountingV1, BillingIdentityProviderV1, UsageAttemptV1};
+    use bridge_core::domain::{AgentEntry, AgentKind, Part, RegistrySnapshot};
+    use bridge_core::harvest::*;
+    use bridge_core::ports::{
+        AgentBackend, AgentRegistry, BackendResourceFlightV1, BackendStream, Update,
+    };
+    use bridge_core::routing::{BillingIdentityV1, BillingModeV1};
+    use bridge_core::task_store::{
+        ResumeClaim, TaskProgressSnapshot, TaskRecord, TaskRecordStatus, TaskStore,
+    };
+    use bridge_registry::registry::Registry;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    struct GenerationBackend {
+        tag: &'static str,
+        executed: Arc<Mutex<Vec<&'static str>>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentBackend for GenerationBackend {
+        async fn prompt(&self, _: &SessionId, _: Vec<Part>) -> Result<BackendStream, BridgeError> {
+            self.executed.lock().unwrap().push(self.tag);
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(Update::Text(format!("from-{}", self.tag))),
+                Ok(Update::done("end_turn")),
+            ])))
+        }
+        async fn cancel(&self, _: &SessionId) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        fn resource_flight_v1(&self) -> Result<BackendResourceFlightV1, BridgeError> {
+            Ok(BackendResourceFlightV1::LegacyV2)
+        }
+        async fn retire(&self) -> Result<(), BridgeError> {
+            Ok(())
+        }
+    }
+
+    struct RegistryBackedBilling(Arc<Registry>);
+    impl BillingIdentityProviderV1 for RegistryBackedBilling {
+        fn identity(
+            &self,
+            agent: &str,
+            model: Option<&str>,
+        ) -> Option<bridge_core::accounting::BillingIdentityV1> {
+            self.0
+                .billing_snapshot()
+                .and_then(|snap| snap.identity(agent, model))
+        }
+        fn accepts_registry_snapshot(&self) -> bool {
+            true
+        }
+    }
+
+    /// Triggers a replacing reload inside `start_usage_attempt_v1` (between accounting
+    /// start and backend resolution) once armed — the exact Issue #212 interleaving window.
+    struct ReloadOnStartStore {
+        inner: Arc<bridge_store::sqlite::SqliteStore>,
+        registry: Arc<Registry>,
+        next_snapshot: Mutex<Option<RegistrySnapshot>>,
+        armed: AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl HarvestAuditStore for ReloadOnStartStore {
+        async fn commit_bundle(
+            &self,
+            _raw: HarvestRawRecordV1,
+            _decision: HarvestSanitizationDecisionV1,
+        ) -> Result<HarvestAuditCommit, HarvestAuditStoreError> {
+            unreachable!()
+        }
+        async fn get_by_audit_id(
+            &self,
+            _audit_id: &str,
+        ) -> Result<Option<HarvestAuditBundleV1>, HarvestAuditStoreError> {
+            unreachable!()
+        }
+        async fn get_by_attempt_key(
+            &self,
+            _run_id: &str,
+            _node_id: &str,
+            _attempt_id: u32,
+            _turn_id: &str,
+        ) -> Result<Option<HarvestAuditBundleV1>, HarvestAuditStoreError> {
+            unreachable!()
+        }
+        async fn list_by_task_id(
+            &self,
+            _task_id: &str,
+            _after_audit_id: Option<&str>,
+            _limit: u32,
+        ) -> Result<Vec<HarvestAuditBundleV1>, HarvestAuditStoreError> {
+            unreachable!()
+        }
+    }
+    #[async_trait::async_trait]
+    impl TaskStore for ReloadOnStartStore {
+        async fn start_usage_attempt_v1(&self, row: &UsageAttemptV1) -> Result<(), BridgeError> {
+            self.inner.start_usage_attempt_v1(row).await?;
+            if self.armed.swap(false, Ordering::SeqCst) {
+                let snap = self.next_snapshot.lock().unwrap().take();
+                if let Some(snap) = snap {
+                    self.registry.apply(snap).await.unwrap();
+                }
+            }
+            Ok(())
+        }
+        async fn update_usage_attempt_v1(
+            &self,
+            id: &str,
+            dispatched: bool,
+            usage: Option<bridge_core::orch::UsageSnapshot>,
+            finalized: bool,
+        ) -> Result<(), BridgeError> {
+            self.inner
+                .update_usage_attempt_v1(id, dispatched, usage, finalized)
+                .await
+        }
+        async fn update_usage_attempt_with_resolved_model_v1(
+            &self,
+            id: &str,
+            dispatched: bool,
+            usage: Option<bridge_core::orch::UsageSnapshot>,
+            finalized: bool,
+            resolved_raw_model: Option<&str>,
+        ) -> Result<(), BridgeError> {
+            self.inner
+                .update_usage_attempt_with_resolved_model_v1(
+                    id,
+                    dispatched,
+                    usage,
+                    finalized,
+                    resolved_raw_model,
+                )
+                .await
+        }
+        async fn usage_summary_v1(
+            &self,
+            query: &bridge_core::accounting::UsageQueryV1,
+        ) -> Result<bridge_core::accounting::UsageSummaryV1, BridgeError> {
+            self.inner.usage_summary_v1(query).await
+        }
+        async fn create(&self, _rec: &TaskRecord) -> Result<(), BridgeError> {
+            unreachable!()
+        }
+        async fn set_terminal(
+            &self,
+            _id: &TaskId,
+            _status: TaskRecordStatus,
+            _result: Option<&str>,
+            _error: Option<&str>,
+            _updated_ms: i64,
+        ) -> Result<(), BridgeError> {
+            unreachable!()
+        }
+        async fn get(&self, _id: &TaskId) -> Result<Option<TaskRecord>, BridgeError> {
+            unreachable!()
+        }
+        async fn list(&self, _limit: usize) -> Result<Vec<TaskRecord>, BridgeError> {
+            unreachable!()
+        }
+        async fn sweep_interrupted(&self, _updated_ms: i64) -> Result<u64, BridgeError> {
+            unreachable!()
+        }
+        async fn cancel_if_working(
+            &self,
+            _id: &TaskId,
+            _updated_ms: i64,
+        ) -> Result<bool, BridgeError> {
+            unreachable!()
+        }
+        async fn put_node_checkpoint(
+            &self,
+            _task: &TaskId,
+            _node: &NodeId,
+            _output: &str,
+            _ok: bool,
+            _ts: i64,
+        ) -> Result<(), BridgeError> {
+            unreachable!()
+        }
+        async fn node_checkpoints(
+            &self,
+            _task: &TaskId,
+        ) -> Result<
+            Vec<(
+                NodeId,
+                String,
+                bool,
+                Option<bridge_core::orch::UsageSnapshot>,
+            )>,
+            BridgeError,
+        > {
+            unreachable!()
+        }
+        async fn claim_resume_attempt(
+            &self,
+            _task: &TaskId,
+            _cap: u32,
+            _now_ms: i64,
+        ) -> Result<ResumeClaim, BridgeError> {
+            unreachable!()
+        }
+        async fn working_tasks(&self) -> Result<Vec<TaskRecord>, BridgeError> {
+            unreachable!()
+        }
+        async fn record_node_started(
+            &self,
+            _task: &TaskId,
+            _node: &NodeId,
+            _operation_id: &OperationId,
+            _ts: i64,
+        ) -> Result<i64, BridgeError> {
+            unreachable!()
+        }
+        async fn put_node_checkpoint_sequenced(
+            &self,
+            _task: &TaskId,
+            _node: &NodeId,
+            _operation_id: &OperationId,
+            _output: &str,
+            _ok: bool,
+            _ts: i64,
+            _usage: Option<&bridge_core::orch::UsageSnapshot>,
+        ) -> Result<i64, BridgeError> {
+            unreachable!()
+        }
+        async fn set_terminal_sequenced(
+            &self,
+            _task: &TaskId,
+            _operation_id: &OperationId,
+            _status: TaskRecordStatus,
+            _result: Option<&str>,
+            _error: Option<&str>,
+            _ts: i64,
+        ) -> Result<i64, BridgeError> {
+            unreachable!()
+        }
+        async fn journal_from(
+            &self,
+            _task: &TaskId,
+            _after_seq: i64,
+        ) -> Result<Vec<bridge_core::orch::OrchEvent>, BridgeError> {
+            unreachable!()
+        }
+        async fn progress_snapshot(
+            &self,
+            _task: &TaskId,
+        ) -> Result<TaskProgressSnapshot, BridgeError> {
+            unreachable!()
+        }
+    }
+
+    struct LocalRoute;
+    impl RouteDecision for LocalRoute {
+        fn route_before_default(
+            &self,
+            meta: &TaskMeta,
+        ) -> Result<Option<RouteTarget>, BridgeError> {
+            self.route(meta).map(Some)
+        }
+        fn route(&self, _: &TaskMeta) -> Result<RouteTarget, BridgeError> {
+            Ok(RouteTarget::Local(AgentId::parse("agent")?))
+        }
+    }
+
+    let make_snap = |auth: &str, group: &str| {
+        let agent_id = AgentId::parse("agent").unwrap();
+        let e = AgentEntry {
+            id: agent_id.clone(),
+            cmd: Some("bin".into()),
+            base_url: None,
+            api_key_env: None,
+            args: vec![],
+            kind: AgentKind::Acp,
+            model_provider: None,
+            model: Some("m".into()),
+            effort: None,
+            mode: None,
+            preflight: false,
+            fallback_models: vec![],
+            cwd: None,
+            session_cwd: None,
+            sandbox: None,
+            watchdog: None,
+            liveness: None,
+            auth_method: Some(auth.into()),
+            pre_authenticated: false,
+            host_fallback_eligible: false,
+            rename_new_sessions: false,
+            name: Some("agent".into()),
+            description: None,
+            tags: vec![],
+            version: None,
+            mcp: vec![],
+            mcp_delivery: Default::default(),
+            extensions: Default::default(),
+        };
+        RegistrySnapshot {
+            default: agent_id.clone(),
+            entries: vec![e],
+            allowed_cmds: vec!["bin".into()],
+            billing_identities: vec![BillingIdentityV1 {
+                agent: agent_id,
+                effective_model: "m".into(),
+                billing_mode: BillingModeV1::Metered,
+                account_group: group.into(),
+            }],
+        }
+    };
+
+    for warm in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("tasks.sqlite");
+        let sqlite =
+            Arc::new(bridge_store::sqlite::SqliteStore::open_shared_history(&db_path).unwrap());
+        let executed = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let spawn: bridge_registry::registry::ObservedSpawnFn = {
+            let executed = Arc::clone(&executed);
+            Arc::new(move |entry, _| {
+                let tag: &'static str = match entry.auth_method.as_deref() {
+                    Some("auth-a") => "gen-a",
+                    Some("auth-b") => "gen-b",
+                    _ => "other",
+                };
+                let executed = Arc::clone(&executed);
+                Box::pin(async move {
+                    Ok(Arc::new(GenerationBackend { tag, executed }) as Arc<dyn AgentBackend>)
+                })
+            })
+        };
+        let registry =
+            Arc::new(Registry::new_observed(make_snap("auth-a", "acct-a"), spawn).unwrap());
+        let accounting_store = Arc::new(ReloadOnStartStore {
+            inner: Arc::clone(&sqlite),
+            registry: Arc::clone(&registry),
+            next_snapshot: Mutex::new(Some(make_snap("auth-b", "acct-b"))),
+            armed: AtomicBool::new(true),
+        });
+        let mut accounting = AccountingV1::new(accounting_store);
+        accounting.billing = Some(Arc::new(RegistryBackedBilling(Arc::clone(&registry))));
+
+        let reg_trait: Arc<dyn AgentRegistry> = registry.clone();
+        let manager = Arc::new(bridge_coordinator::session_manager::SessionManager::new(
+            Arc::clone(&reg_trait),
+            Duration::from_secs(3600),
+        ));
+        let coordinator = Arc::new(
+            bridge_coordinator::Coordinator::new(
+                manager,
+                None,
+                Arc::new(std::collections::HashMap::new()),
+                sqlite.clone(),
+                sqlite.clone(),
+                Arc::new(bridge_policy::permission::AutoPolicy),
+                reg_trait,
+                Arc::new(bridge_coordinator::clock::SystemClock),
+                None,
+                Some(bridge_coordinator::batch::BatchRuntime::new_noop(1, 1)),
+                Arc::new(bridge_observ::NoopObserver),
+                3,
+            )
+            .with_workflow_history(Ok(sqlite.clone()))
+            .with_accounting(accounting),
+        );
+        let app = Arc::new(bridge_a2a_inbound::server::InboundServer::from_coordinator(
+            coordinator,
+            Arc::new(LocalRoute),
+            Arc::new(bridge_policy::auth::AlwaysGrant),
+            "http://localhost",
+            Arc::new(bridge_a2a_outbound::StubDelegation),
+            "agent",
+        ))
+        .router();
+
+        let send = |body: serde_json::Value| {
+            let app = app.clone();
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+            }
+        };
+
+        // Turn 1: starts under gen A; reload to gen B fires INSIDE `start_usage_attempt_v1`
+        // before backend resolution runs. Must execute gen-a AND record acct-a.
+        let owner1 = AttemptIdentity::initial().unwrap();
+        let mut msg1 = serde_json::json!({
+            "text": "first",
+            "taskId": owner1.execution_id.as_str(),
+            "metadata": {
+                "a2a-bridge.execution_id": owner1.execution_id.as_str(),
+                "a2a-bridge.attempt_id": owner1.attempt_id.as_str()
+            }
+        });
+        if warm {
+            msg1["contextId"] = serde_json::json!("ctx-reload-skew");
+        }
+        let resp1 = send(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "SendMessage",
+            "params": { "message": msg1 }
+        }))
+        .await;
+        assert_eq!(resp1["result"]["artifact"]["text"], "from-gen-a", "{resp1}");
+        assert_eq!(executed.lock().unwrap().as_slice(), &["gen-a"]);
+
+        let read_rows = || -> Vec<UsageAttemptV1> {
+            let conn = rusqlite::Connection::open(db_path.with_extension("sqlite.usage-v1.sqlite"))
+                .unwrap();
+            let mut stmt = conn
+                .prepare("SELECT record_json FROM usage_attempts_v1 ORDER BY rowid")
+                .unwrap();
+            stmt.query_map([], |r| {
+                let s: String = r.get(0)?;
+                Ok(serde_json::from_str(&s).unwrap())
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+        };
+        let rows = read_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0]
+                .attribution
+                .billing
+                .as_ref()
+                .map(|b| b.account_group.as_str()),
+            Some("acct-a"),
+            "gen-a execution must be billed to acct-a (warm={warm})"
+        );
+
+        if warm {
+            // Follow-up on the gen-a warm context after replacing reload must refuse SessionExpired
+            // rather than running gen-a backend under gen-b billing.
+            let owner_stale = AttemptIdentity::initial().unwrap();
+            let resp_stale = send(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "SendMessage",
+                "params": {
+                    "message": {
+                        "text": "stale",
+                        "taskId": owner_stale.execution_id.as_str(),
+                        "contextId": "ctx-reload-skew",
+                        "metadata": {
+                            "a2a-bridge.execution_id": owner_stale.execution_id.as_str(),
+                            "a2a-bridge.attempt_id": owner_stale.attempt_id.as_str()
+                        }
+                    }
+                }
+            }))
+            .await;
+            assert!(
+                resp_stale.get("error").is_some(),
+                "retired warm context must refuse after replacing reload: {resp_stale}"
+            );
+            assert_eq!(executed.lock().unwrap().as_slice(), &["gen-a"]);
+        }
+
+        // Subsequent cold turn executes gen-b and bills acct-b.
+        let owner2 = AttemptIdentity::initial().unwrap();
+        let resp2 = send(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "SendMessage",
+            "params": {
+                "message": {
+                    "text": "second",
+                    "taskId": owner2.execution_id.as_str(),
+                    "metadata": {
+                        "a2a-bridge.execution_id": owner2.execution_id.as_str(),
+                        "a2a-bridge.attempt_id": owner2.attempt_id.as_str()
+                    }
+                }
+            }
+        }))
+        .await;
+        assert_eq!(resp2["result"]["artifact"]["text"], "from-gen-b", "{resp2}");
+        assert_eq!(executed.lock().unwrap().as_slice(), &["gen-a", "gen-b"]);
+        let rows = read_rows();
+        let last = rows.last().unwrap();
+        assert_eq!(
+            last.attribution
+                .billing
+                .as_ref()
+                .map(|b| b.account_group.as_str()),
+            Some("acct-b"),
+            "gen-b execution must be billed to acct-b (warm={warm})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn compaction_bound_warm_fork_and_handoff_refuse_reload_skew_and_admission_drift() {
+    use bridge_core::accounting::{AccountingV1, BillingIdentityProviderV1};
+    use bridge_core::domain::{AgentEntry, AgentKind, Part, RegistrySnapshot};
+    use bridge_core::error::ForkRefusal;
+    use bridge_core::ports::{
+        AgentBackend, AgentRegistry, BackendResourceFlightV1, BackendStream, Update,
+    };
+    use bridge_core::routing::{BillingIdentityV1, BillingModeV1};
+    use bridge_registry::registry::Registry;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    type ConfigureGate = Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>;
+
+    struct ForkableGenBackend {
+        tag: &'static str,
+        prompts: Arc<Mutex<Vec<&'static str>>>,
+        forks: Arc<std::sync::atomic::AtomicUsize>,
+        configure_gate: ConfigureGate,
+    }
+    #[async_trait::async_trait]
+    impl AgentBackend for ForkableGenBackend {
+        async fn configure_session(
+            &self,
+            _: &SessionId,
+            _: &bridge_core::domain::SessionSpec,
+        ) -> Result<(), BridgeError> {
+            let gate = self.configure_gate.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                entered.notify_one();
+                release.notified().await;
+            }
+            Ok(())
+        }
+        async fn prompt(&self, _: &SessionId, _: Vec<Part>) -> Result<BackendStream, BridgeError> {
+            self.prompts.lock().unwrap().push(self.tag);
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(Update::Text(format!("from-{}", self.tag))),
+                Ok(Update::done("end_turn")),
+            ])))
+        }
+        async fn cancel(&self, _: &SessionId) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        async fn reconcile_config(
+            &self,
+            _: &SessionId,
+            _: &bridge_core::domain::SessionSpec,
+        ) -> Result<bridge_core::orch::ReconcileOutcome, BridgeError> {
+            Ok(bridge_core::orch::ReconcileOutcome::Applied)
+        }
+        fn resource_flight_v1(&self) -> Result<BackendResourceFlightV1, BridgeError> {
+            Ok(BackendResourceFlightV1::LegacyV2)
+        }
+        fn fork_support(&self) -> Result<(), ForkRefusal> {
+            Ok(())
+        }
+        async fn fork_session(&self, _: &SessionId, _: &SessionId) -> Result<(), BridgeError> {
+            self.forks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn retire(&self) -> Result<(), BridgeError> {
+            Ok(())
+        }
+    }
+
+    let make_entry = |id: &str, auth: &str, mode: Option<&str>| AgentEntry {
+        id: AgentId::parse(id).unwrap(),
+        cmd: Some("bin".into()),
+        base_url: None,
+        api_key_env: None,
+        args: vec![],
+        kind: AgentKind::Acp,
+        model_provider: None,
+        model: Some("m".into()),
+        effort: None,
+        mode: mode.map(str::to_owned),
+        preflight: false,
+        fallback_models: vec![],
+        cwd: None,
+        session_cwd: None,
+        sandbox: None,
+        watchdog: None,
+        liveness: None,
+        auth_method: Some(auth.into()),
+        pre_authenticated: false,
+        host_fallback_eligible: false,
+        rename_new_sessions: false,
+        name: Some(id.to_owned()),
+        description: None,
+        tags: vec![],
+        version: None,
+        mcp: vec![],
+        mcp_delivery: Default::default(),
+        extensions: Default::default(),
+    };
+    let make_snap = |auth: &str, group: &str, mode: Option<&str>| RegistrySnapshot {
+        default: AgentId::parse("agent").unwrap(),
+        entries: vec![
+            make_entry("agent", auth, mode),
+            make_entry("target", auth, mode),
+        ],
+        allowed_cmds: vec!["bin".into()],
+        billing_identities: vec![
+            BillingIdentityV1 {
+                agent: AgentId::parse("agent").unwrap(),
+                effective_model: "m".into(),
+                billing_mode: BillingModeV1::Metered,
+                account_group: group.into(),
+            },
+            BillingIdentityV1 {
+                agent: AgentId::parse("target").unwrap(),
+                effective_model: "m".into(),
+                billing_mode: BillingModeV1::Metered,
+                account_group: group.into(),
+            },
+        ],
+    };
+
+    let prompts = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let forks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let configure_gate: ConfigureGate = Arc::new(Mutex::new(None));
+    let spawn: bridge_registry::registry::ObservedSpawnFn = {
+        let prompts = Arc::clone(&prompts);
+        let forks = Arc::clone(&forks);
+        let configure_gate = Arc::clone(&configure_gate);
+        Arc::new(move |entry, _| {
+            let tag: &'static str = match entry.auth_method.as_deref() {
+                Some("auth-a") => "gen-a",
+                Some("auth-b") => "gen-b",
+                _ => "other",
+            };
+            let prompts = Arc::clone(&prompts);
+            let forks = Arc::clone(&forks);
+            let configure_gate = Arc::clone(&configure_gate);
+            Box::pin(async move {
+                Ok(Arc::new(ForkableGenBackend {
+                    tag,
+                    prompts,
+                    forks,
+                    configure_gate,
+                }) as Arc<dyn AgentBackend>)
+            })
+        })
+    };
+
+    let registry = Arc::new(
+        Registry::new_observed(make_snap("auth-a", "acct-a", Some("plan")), spawn).unwrap(),
+    );
+    let reg_trait: Arc<dyn AgentRegistry> = registry.clone();
+    let sm = Arc::new(bridge_coordinator::session_manager::SessionManager::new(
+        Arc::clone(&reg_trait),
+        Duration::from_secs(3600),
+    ));
+    let agent = AgentId::parse("agent").unwrap();
+    let target = AgentId::parse("target").unwrap();
+    let new_obs = || {
+        Arc::new(bridge_core::diagnostics::NoopDiagnosticObserver::default())
+            as Arc<dyn bridge_core::ports::DiagnosticObserver>
+    };
+
+    // 1. Handoff mode-only reload after planning must refuse BEFORE checkout sends any transcript.
+    let src_ctx = ContextId::parse("ctx-handoff-src").unwrap();
+    let dst_ctx = ContextId::parse("ctx-handoff-dst").unwrap();
+    let caller = bridge_core::ids::CallerId::parse("caller-1").unwrap();
+    let t = sm
+        .checkout_turn(&src_ctx, agent.clone(), None, None)
+        .await
+        .unwrap();
+    let history_log = sm
+        .transcript(
+            &caller,
+            Some(&bridge_core::permission::TurnMeta {
+                context_id: src_ctx.clone(),
+                op: t.op.clone(),
+                generation: t.generation.get(),
+                turn_id: TurnId::parse("handoff-turn-1").unwrap(),
+                requested_mode: bridge_core::attestation::HarvestSanitizationMode::Off,
+                prefix_attestation_request: Default::default(),
+                liveness: Default::default(),
+            }),
+        )
+        .await;
+    assert!(history_log.is_some());
+    let mem_store = bridge_store::sqlite::SqliteStore::open_in_memory().unwrap();
+    let seed_task = TaskId::parse("handoff-seed-task").unwrap();
+    let mut seed_stream = bridge_core::translator::Translator::new()
+        .with_transcript(history_log)
+        .run(
+            t.backend.as_ref(),
+            &mem_store,
+            &bridge_policy::permission::AutoPolicy,
+            &seed_task,
+            &t.session,
+            vec![bridge_core::domain::Part { text: "hi".into() }],
+        );
+    while futures::StreamExt::next(&mut seed_stream).await.is_some() {}
+    sm.finish_turn(&src_ctx, t.generation, &t.op).await;
+    prompts.lock().unwrap().clear();
+    let plan = sm
+        .plan_handoff(&caller, &src_ctx, &dst_ctx, &target, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        plan.billing_snapshot()
+            .and_then(|s| s.identity("target", Some("m")))
+            .map(|b| b.account_group),
+        Some("acct-a".into())
+    );
+    // Config-only mode change on target (same slot, new Arc<AgentEntry>).
+    registry
+        .apply(make_snap("auth-a", "acct-a", Some("write")))
+        .await
+        .unwrap();
+    assert!(
+        sm.checkout_handoff(plan, new_obs()).await.is_err(),
+        "mode-only reload after plan_handoff must refuse handoff"
+    );
+    assert!(prompts.lock().unwrap().is_empty());
+
+    // 2. Compaction after replacing reload must refuse SessionExpired with zero summarize calls.
+    let compact_ctx = ContextId::parse("ctx-compact").unwrap();
+    let t = sm
+        .checkout_turn(&compact_ctx, agent.clone(), None, None)
+        .await
+        .unwrap();
+    sm.finish_turn(&compact_ctx, t.generation, &t.op).await;
+    let snap_before = sm.compaction_snapshot(&compact_ctx).await;
+
+    // Also capture a fresh gen-A bound entry and a pinned gen-A fork selection before reload.
+    let fresh_ctx = ContextId::parse("ctx-fresh-race").unwrap();
+    let bound_a = registry.bind_entry_use(&agent).unwrap();
+    let fork_src_ctx = ContextId::parse("ctx-fork-src").unwrap();
+    let t = sm
+        .checkout_turn(&fork_src_ctx, agent.clone(), None, None)
+        .await
+        .unwrap();
+    sm.finish_turn(&fork_src_ctx, t.generation, &t.op).await;
+    let pinned_fork = sm
+        .fork_selection(&fork_src_ctx, None)
+        .await
+        .unwrap()
+        .expect("gen-a fork selection");
+
+    // Replacing reload: auth-a/acct-a -> auth-b/acct-b (same model/mode).
+    registry
+        .apply(make_snap("auth-b", "acct-b", Some("write")))
+        .await
+        .unwrap();
+
+    // Compaction snapshot and compact_session_prepared BOTH refuse SessionExpired with 0 calls.
+    assert!(matches!(
+        sm.compaction_snapshot_with_billing(&compact_ctx).await,
+        Err(BridgeError::SessionExpired)
+    ));
+    let mut summarize_called = false;
+    let compact_res = sm
+        .compact_session_prepared(&compact_ctx, &snap_before, |_, _| {
+            summarize_called = true;
+            async { Ok("summary".into()) }
+        })
+        .await;
+    assert!(
+        matches!(compact_res, Err(BridgeError::SessionExpired)),
+        "compaction on retired handle must refuse SessionExpired, got {compact_res:?}"
+    );
+    assert!(!summarize_called, "retired handle must never be summarized");
+
+    // 3. Fresh warm bound checkout must refuse if a concurrent gen-B request created the handle.
+    let t_b = sm
+        .checkout_turn(&fresh_ctx, agent.clone(), None, None)
+        .await
+        .unwrap();
+    sm.finish_turn(&fresh_ctx, t_b.generation, &t_b.op).await;
+    let bound_res = sm
+        .checkout_bound_turn_observed(&fresh_ctx, &bound_a, None, None, new_obs())
+        .await;
+    assert!(
+        matches!(bound_res, Err(BridgeError::SessionExpired)),
+        "gen-a bound checkout must refuse concurrently-created gen-b handle, got {:?}",
+        bound_res.err()
+    );
+
+    // 4. Pinned fork selection must refuse if source was released and recreated on gen B.
+    sm.release(&fork_src_ctx).await;
+    let t_b_src = sm
+        .checkout_turn(&fork_src_ctx, agent.clone(), None, None)
+        .await
+        .unwrap();
+    sm.finish_turn(&fork_src_ctx, t_b_src.generation, &t_b_src.op)
+        .await;
+    let fork_dst = ContextId::parse("ctx-fork-dst").unwrap();
+    let fork_res = sm
+        .checkout_fork_turn_pinned_observed(
+            &fork_src_ctx,
+            &fork_dst,
+            agent.clone(),
+            None,
+            None,
+            new_obs(),
+            Some(&pinned_fork),
+        )
+        .await;
+    assert!(
+        matches!(
+            fork_res,
+            Err(BridgeError::ForkRefused {
+                reason: ForkRefusal::SourceExpired
+            })
+        ),
+        "pinned fork must refuse recreated gen-b source, got {:?}",
+        fork_res.err()
+    );
+    // 5. Pinned fork selection must refuse if the same source is reconciled in-place to a new model
+    //    between `fork_selection` and checkout, with zero `fork_session` calls.
+    let reconcile_src_ctx = ContextId::parse("ctx-fork-reconcile-src").unwrap();
+    let t_src = sm
+        .checkout_turn(&reconcile_src_ctx, agent.clone(), None, None)
+        .await
+        .unwrap();
+    sm.finish_turn(&reconcile_src_ctx, t_src.generation, &t_src.op)
+        .await;
+    let pinned_before_reconcile = sm
+        .fork_selection(&reconcile_src_ctx, None)
+        .await
+        .unwrap()
+        .expect("fork selection before reconcile");
+    // Reconcile source in place from model "m" to "m-reconciled" (same handle, generation, slot).
+    let t_reconciled = sm
+        .checkout_turn(
+            &reconcile_src_ctx,
+            agent.clone(),
+            Some(bridge_core::domain::AgentOverride {
+                model: Some("m-reconciled".into()),
+                effort: None,
+                mode: None,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    sm.finish_turn(
+        &reconcile_src_ctx,
+        t_reconciled.generation,
+        &t_reconciled.op,
+    )
+    .await;
+    let fork_reconcile_dst = ContextId::parse("ctx-fork-reconcile-dst").unwrap();
+    let fork_reconcile_res = sm
+        .checkout_fork_turn_pinned_observed(
+            &reconcile_src_ctx,
+            &fork_reconcile_dst,
+            agent.clone(),
+            None,
+            None,
+            new_obs(),
+            Some(&pinned_before_reconcile),
+        )
+        .await;
+    assert!(
+        matches!(
+            fork_reconcile_res,
+            Err(BridgeError::ForkRefused {
+                reason: ForkRefusal::SourceExpired
+            })
+        ),
+        "pinned fork must refuse in-place reconciled source before fork_session, got {:?}",
+        fork_reconcile_res.err()
+    );
+    assert_eq!(
+        forks.load(Ordering::SeqCst),
+        0,
+        "refused fork must never call fork_session"
+    );
+
+    // 6. Reconciling the source in-place WHILE target `configure_session` is paused must ALSO
+    //    refuse `SourceExpired` before `fork_session` is called.
+    let setup_pin = sm
+        .fork_selection(&reconcile_src_ctx, None)
+        .await
+        .unwrap()
+        .expect("fork selection before target configure_session");
+    let cfg_entered = Arc::new(tokio::sync::Notify::new());
+    let cfg_release = Arc::new(tokio::sync::Notify::new());
+    *configure_gate.lock().unwrap() = Some((Arc::clone(&cfg_entered), Arc::clone(&cfg_release)));
+    let fork_setup_dst = ContextId::parse("ctx-fork-setup-race-dst").unwrap();
+    let fork_task = {
+        let sm = Arc::clone(&sm);
+        let src = reconcile_src_ctx.clone();
+        let dst = fork_setup_dst.clone();
+        let agent = agent.clone();
+        let obs = new_obs();
+        tokio::spawn(async move {
+            sm.checkout_fork_turn_pinned_observed(
+                &src,
+                &dst,
+                agent,
+                None,
+                None,
+                obs,
+                Some(&setup_pin),
+            )
+            .await
+        })
+    };
+    cfg_entered.notified().await;
+    // Reconcile the source in-place from "m-reconciled" to "m-during-setup" and finish its turn.
+    let t_mid = sm
+        .checkout_turn(
+            &reconcile_src_ctx,
+            agent.clone(),
+            Some(bridge_core::domain::AgentOverride {
+                model: Some("m-during-setup".into()),
+                effort: None,
+                mode: None,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    sm.finish_turn(&reconcile_src_ctx, t_mid.generation, &t_mid.op)
+        .await;
+    cfg_release.notify_one();
+    let mid_res = fork_task.await.unwrap();
+    assert!(
+        matches!(
+            mid_res,
+            Err(BridgeError::ForkRefused {
+                reason: ForkRefusal::SourceExpired
+            })
+        ),
+        "in-place source reconcile during target configure_session must refuse SourceExpired, got {:?}",
+        mid_res.err()
+    );
+    assert_eq!(
+        forks.load(Ordering::SeqCst),
+        0,
+        "reconcile during target configure_session must prevent fork_session"
+    );
+
+    // 7. A replacing reload retiring the source lease WHILE target `configure_session` is paused
+    //    must ALSO refuse `SourceExpired` before `fork_session` is called.
+    let reload_pin = sm
+        .fork_selection(&reconcile_src_ctx, None)
+        .await
+        .unwrap()
+        .expect("fork selection before replacing reload during setup");
+    let reload_entered = Arc::new(tokio::sync::Notify::new());
+    let reload_release = Arc::new(tokio::sync::Notify::new());
+    *configure_gate.lock().unwrap() =
+        Some((Arc::clone(&reload_entered), Arc::clone(&reload_release)));
+    let fork_reload_dst = ContextId::parse("ctx-fork-reload-setup-dst").unwrap();
+    let fork_reload_task = {
+        let sm = Arc::clone(&sm);
+        let src = reconcile_src_ctx.clone();
+        let dst = fork_reload_dst.clone();
+        let obs = new_obs();
+        tokio::spawn(async move {
+            sm.checkout_fork_turn_pinned_observed(
+                &src,
+                &dst,
+                agent,
+                None,
+                None,
+                obs,
+                Some(&reload_pin),
+            )
+            .await
+        })
+    };
+    reload_entered.notified().await;
+    // Replacing reload: auth-b -> auth-c retires the source lease while handle/gen/fingerprint stay identical.
+    registry
+        .apply(make_snap("auth-c", "acct-c", Some("write")))
+        .await
+        .unwrap();
+    reload_release.notify_one();
+    let reload_res = fork_reload_task.await.unwrap();
+    assert!(
+        matches!(
+            reload_res,
+            Err(BridgeError::ForkRefused {
+                reason: ForkRefusal::SourceExpired
+            })
+        ),
+        "replacing reload during target configure_session must refuse SourceExpired, got {:?}",
+        reload_res.err()
+    );
+    assert_eq!(
+        forks.load(Ordering::SeqCst),
+        0,
+        "replacing reload during target configure_session must prevent fork_session"
+    );
+    assert!(prompts.lock().unwrap().is_empty());
+    let _ = AccountingV1::new(Arc::new(
+        bridge_store::sqlite::SqliteStore::open_in_memory().unwrap(),
+    ));
+}
+
+#[tokio::test]
+async fn missing_agent_added_and_replaced_during_accounting_never_skews_cold_or_fanout() {
+    use bridge_core::accounting::{AccountingV1, BillingIdentityProviderV1};
+    use bridge_core::domain::{AgentEntry, AgentKind, Part, RegistrySnapshot};
+    use bridge_core::ports::{
+        AgentBackend, AgentRegistry, BackendResourceFlightV1, BackendStream, Update,
+    };
+    use bridge_core::routing::{BillingIdentityV1, BillingModeV1};
+    use bridge_core::task_store::{
+        ResumeClaim, TaskProgressSnapshot, TaskRecord, TaskRecordStatus,
+    };
+    use bridge_registry::registry::Registry;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    struct GenBackend {
+        tag: &'static str,
+        prompts: Arc<Mutex<Vec<&'static str>>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentBackend for GenBackend {
+        async fn prompt(&self, _: &SessionId, _: Vec<Part>) -> Result<BackendStream, BridgeError> {
+            self.prompts.lock().unwrap().push(self.tag);
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(Update::Text(format!("from-{}", self.tag))),
+                Ok(Update::done("end_turn")),
+            ])))
+        }
+        async fn cancel(&self, _: &SessionId) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        fn resource_flight_v1(&self) -> Result<BackendResourceFlightV1, BridgeError> {
+            Ok(BackendResourceFlightV1::LegacyV2)
+        }
+        async fn retire(&self) -> Result<(), BridgeError> {
+            Ok(())
+        }
+    }
+
+    struct RegistryBilling(Arc<Registry>);
+    impl BillingIdentityProviderV1 for RegistryBilling {
+        fn identity(
+            &self,
+            agent: &str,
+            model: Option<&str>,
+        ) -> Option<bridge_core::accounting::BillingIdentityV1> {
+            self.0
+                .billing_snapshot()
+                .and_then(|s| s.identity(agent, model))
+        }
+        fn accepts_registry_snapshot(&self) -> bool {
+            true
+        }
+    }
+
+    struct AddAndReplaceDuringAccountingStore {
+        inner: Arc<bridge_store::sqlite::SqliteStore>,
+        registry: Arc<Registry>,
+        gen_a: RegistrySnapshot,
+        gen_b: RegistrySnapshot,
+        armed: AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl bridge_core::harvest::HarvestAuditStore for AddAndReplaceDuringAccountingStore {
+        async fn commit_bundle(
+            &self,
+            _: bridge_core::harvest::HarvestRawRecordV1,
+            _: bridge_core::harvest::HarvestSanitizationDecisionV1,
+        ) -> Result<
+            bridge_core::harvest::HarvestAuditCommit,
+            bridge_core::harvest::HarvestAuditStoreError,
+        > {
+            unreachable!()
+        }
+        async fn get_by_audit_id(
+            &self,
+            _: &str,
+        ) -> Result<
+            Option<bridge_core::harvest::HarvestAuditBundleV1>,
+            bridge_core::harvest::HarvestAuditStoreError,
+        > {
+            unreachable!()
+        }
+        async fn get_by_attempt_key(
+            &self,
+            _: &str,
+            _: &str,
+            _: u32,
+            _: &str,
+        ) -> Result<
+            Option<bridge_core::harvest::HarvestAuditBundleV1>,
+            bridge_core::harvest::HarvestAuditStoreError,
+        > {
+            unreachable!()
+        }
+        async fn list_by_task_id(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: u32,
+        ) -> Result<
+            Vec<bridge_core::harvest::HarvestAuditBundleV1>,
+            bridge_core::harvest::HarvestAuditStoreError,
+        > {
+            unreachable!()
+        }
+    }
+    #[async_trait::async_trait]
+    impl TaskStore for AddAndReplaceDuringAccountingStore {
+        async fn start_usage_attempt_v1(&self, row: &UsageAttemptV1) -> Result<(), BridgeError> {
+            self.inner.start_usage_attempt_v1(row).await?;
+            if self.armed.swap(false, Ordering::SeqCst) {
+                // Simulate reload inserting agent as gen-A then replacing with gen-B while the
+                // accounting row is written.
+                self.registry.apply(self.gen_a.clone()).await.unwrap();
+                self.registry.apply(self.gen_b.clone()).await.unwrap();
+            }
+            Ok(())
+        }
+        async fn update_usage_attempt_v1(
+            &self,
+            id: &str,
+            d: bool,
+            u: Option<bridge_core::orch::UsageSnapshot>,
+            f: bool,
+        ) -> Result<(), BridgeError> {
+            self.inner.update_usage_attempt_v1(id, d, u, f).await
+        }
+        async fn update_usage_attempt_with_resolved_model_v1(
+            &self,
+            id: &str,
+            d: bool,
+            u: Option<bridge_core::orch::UsageSnapshot>,
+            f: bool,
+            m: Option<&str>,
+        ) -> Result<(), BridgeError> {
+            self.inner
+                .update_usage_attempt_with_resolved_model_v1(id, d, u, f, m)
+                .await
+        }
+        async fn usage_summary_v1(&self, q: &UsageQueryV1) -> Result<UsageSummaryV1, BridgeError> {
+            self.inner.usage_summary_v1(q).await
+        }
+        async fn create(&self, _: &TaskRecord) -> Result<(), BridgeError> {
+            unreachable!()
+        }
+        async fn set_terminal(
+            &self,
+            _: &TaskId,
+            _: TaskRecordStatus,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: i64,
+        ) -> Result<(), BridgeError> {
+            unreachable!()
+        }
+        async fn get(&self, _: &TaskId) -> Result<Option<TaskRecord>, BridgeError> {
+            unreachable!()
+        }
+        async fn list(&self, _: usize) -> Result<Vec<TaskRecord>, BridgeError> {
+            unreachable!()
+        }
+        async fn sweep_interrupted(&self, _: i64) -> Result<u64, BridgeError> {
+            unreachable!()
+        }
+        async fn cancel_if_working(&self, _: &TaskId, _: i64) -> Result<bool, BridgeError> {
+            unreachable!()
+        }
+        async fn put_node_checkpoint(
+            &self,
+            _: &TaskId,
+            _: &NodeId,
+            _: &str,
+            _: bool,
+            _: i64,
+        ) -> Result<(), BridgeError> {
+            unreachable!()
+        }
+        async fn node_checkpoints(
+            &self,
+            _: &TaskId,
+        ) -> Result<
+            Vec<(
+                NodeId,
+                String,
+                bool,
+                Option<bridge_core::orch::UsageSnapshot>,
+            )>,
+            BridgeError,
+        > {
+            unreachable!()
+        }
+        async fn claim_resume_attempt(
+            &self,
+            _: &TaskId,
+            _: u32,
+            _: i64,
+        ) -> Result<ResumeClaim, BridgeError> {
+            unreachable!()
+        }
+        async fn working_tasks(&self) -> Result<Vec<TaskRecord>, BridgeError> {
+            unreachable!()
+        }
+        async fn record_node_started(
+            &self,
+            _: &TaskId,
+            _: &NodeId,
+            _: &OperationId,
+            _: i64,
+        ) -> Result<i64, BridgeError> {
+            unreachable!()
+        }
+        async fn put_node_checkpoint_sequenced(
+            &self,
+            _: &TaskId,
+            _: &NodeId,
+            _: &OperationId,
+            _: &str,
+            _: bool,
+            _: i64,
+            _: Option<&bridge_core::orch::UsageSnapshot>,
+        ) -> Result<i64, BridgeError> {
+            unreachable!()
+        }
+        async fn set_terminal_sequenced(
+            &self,
+            _: &TaskId,
+            _: &OperationId,
+            _: TaskRecordStatus,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: i64,
+        ) -> Result<i64, BridgeError> {
+            unreachable!()
+        }
+        async fn journal_from(
+            &self,
+            _: &TaskId,
+            _: i64,
+        ) -> Result<Vec<bridge_core::orch::OrchEvent>, BridgeError> {
+            unreachable!()
+        }
+        async fn progress_snapshot(&self, _: &TaskId) -> Result<TaskProgressSnapshot, BridgeError> {
+            unreachable!()
+        }
+    }
+
+    let make_entry = |id: &str, auth: &str| AgentEntry {
+        id: AgentId::parse(id).unwrap(),
+        cmd: Some("bin".into()),
+        base_url: None,
+        api_key_env: None,
+        args: vec![],
+        kind: AgentKind::Acp,
+        model_provider: None,
+        model: Some("model".into()),
+        effort: None,
+        mode: None,
+        preflight: false,
+        fallback_models: vec![],
+        cwd: None,
+        session_cwd: None,
+        sandbox: None,
+        watchdog: None,
+        liveness: None,
+        auth_method: Some(auth.into()),
+        pre_authenticated: false,
+        host_fallback_eligible: false,
+        rename_new_sessions: false,
+        name: Some(id.to_owned()),
+        description: None,
+        tags: vec![],
+        version: None,
+        mcp: vec![],
+        mcp_delivery: Default::default(),
+        extensions: Default::default(),
+    };
+    let snap_without_late = RegistrySnapshot {
+        default: AgentId::parse("default-agent").unwrap(),
+        entries: vec![make_entry("default-agent", "auth-0")],
+        allowed_cmds: vec!["bin".into()],
+        billing_identities: vec![],
+    };
+    let snap_with_late = |auth: &str, group: &str| RegistrySnapshot {
+        default: AgentId::parse("default-agent").unwrap(),
+        entries: vec![
+            make_entry("default-agent", "auth-0"),
+            make_entry("late", auth),
+        ],
+        allowed_cmds: vec!["bin".into()],
+        billing_identities: vec![BillingIdentityV1 {
+            agent: AgentId::parse("late").unwrap(),
+            effective_model: "model".into(),
+            billing_mode: BillingModeV1::Metered,
+            account_group: group.into(),
+        }],
+    };
+
+    struct StaleDefaultRegistry {
+        inner: Arc<Registry>,
+        stale_default: AgentId,
+    }
+    #[async_trait::async_trait]
+    impl AgentRegistry for StaleDefaultRegistry {
+        async fn resolve(&self, id: &AgentId) -> Result<bridge_core::ports::Resolved, BridgeError> {
+            self.inner.resolve(id).await
+        }
+        async fn resolve_observed(
+            &self,
+            id: &AgentId,
+            observer: Arc<dyn bridge_core::ports::DiagnosticObserver>,
+        ) -> Result<bridge_core::ports::Resolved, BridgeError> {
+            self.inner.resolve_observed(id, observer).await
+        }
+        fn supports_admitted_resolution(&self) -> bool {
+            self.inner.supports_admitted_resolution()
+        }
+        async fn resolve_admitted_observed(
+            &self,
+            entry: &Arc<AgentEntry>,
+            observer: Arc<dyn bridge_core::ports::DiagnosticObserver>,
+        ) -> Result<bridge_core::ports::Resolved, BridgeError> {
+            self.inner.resolve_admitted_observed(entry, observer).await
+        }
+        fn bind_entry_use(&self, id: &AgentId) -> Option<bridge_core::ports::BoundEntryUseV1> {
+            self.inner.bind_entry_use(id)
+        }
+        async fn resolve_bound_entry(
+            &self,
+            bound: &bridge_core::ports::BoundEntryUseV1,
+            observer: Arc<dyn bridge_core::ports::DiagnosticObserver>,
+        ) -> Result<bridge_core::ports::Resolved, BridgeError> {
+            self.inner.resolve_bound_entry(bound, observer).await
+        }
+        fn billing_snapshot_for_lease(
+            &self,
+            agent: &AgentId,
+            lease: &dyn bridge_core::ports::Lease,
+        ) -> Result<Option<BillingSnapshotV1>, BridgeError> {
+            self.inner.billing_snapshot_for_lease(agent, lease)
+        }
+        fn entry_and_billing_for_lease(
+            &self,
+            agent: &AgentId,
+            lease: &dyn bridge_core::ports::Lease,
+        ) -> Result<(Option<Arc<AgentEntry>>, Option<BillingSnapshotV1>), BridgeError> {
+            self.inner.entry_and_billing_for_lease(agent, lease)
+        }
+        fn billing_snapshot(&self) -> Option<BillingSnapshotV1> {
+            self.inner.billing_snapshot()
+        }
+        fn default_id(&self) -> AgentId {
+            self.stale_default.clone()
+        }
+        fn configured_effective(
+            &self,
+            id: &AgentId,
+        ) -> Option<bridge_core::domain::EffectiveConfig> {
+            self.inner.configured_effective(id)
+        }
+        fn entry_snapshot(&self, id: &AgentId) -> Option<Arc<AgentEntry>> {
+            self.inner.entry_snapshot(id)
+        }
+        async fn invalidate(&self, id: &AgentId) {
+            self.inner.invalidate(id).await;
+        }
+        async fn invalidate_bound_entry(&self, bound: &bridge_core::ports::BoundEntryUseV1) {
+            self.inner.invalidate_bound_entry(bound).await;
+        }
+        async fn apply(&self, snap: RegistrySnapshot) -> Result<(), BridgeError> {
+            self.inner.apply(snap).await
+        }
+        fn list(&self) -> Vec<AgentId> {
+            self.inner.list()
+        }
+    }
+
+    for fanout in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("tasks.sqlite");
+        let sqlite =
+            Arc::new(bridge_store::sqlite::SqliteStore::open_shared_history(&db_path).unwrap());
+        let prompts = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let spawn: bridge_registry::registry::ObservedSpawnFn = {
+            let prompts = Arc::clone(&prompts);
+            Arc::new(move |entry, _| {
+                let tag: &'static str = match entry.auth_method.as_deref() {
+                    Some("auth-a") => "gen-a",
+                    Some("auth-b") => "gen-b",
+                    _ => "other",
+                };
+                let prompts = Arc::clone(&prompts);
+                Box::pin(async move {
+                    Ok(Arc::new(GenBackend { tag, prompts }) as Arc<dyn AgentBackend>)
+                })
+            })
+        };
+        let registry = Arc::new(Registry::new_observed(snap_without_late.clone(), spawn).unwrap());
+        let store = Arc::new(AddAndReplaceDuringAccountingStore {
+            inner: Arc::clone(&sqlite),
+            registry: Arc::clone(&registry),
+            gen_a: snap_with_late("auth-a", "acct-a"),
+            gen_b: snap_with_late("auth-b", "acct-b"),
+            armed: AtomicBool::new(true),
+        });
+        let mut accounting = AccountingV1::new(store);
+        accounting.billing = Some(Arc::new(RegistryBilling(Arc::clone(&registry))));
+        let reg_trait: Arc<dyn AgentRegistry> = if fanout {
+            Arc::new(StaleDefaultRegistry {
+                inner: Arc::clone(&registry),
+                stale_default: AgentId::parse("late").unwrap(),
+            })
+        } else {
+            registry.clone()
+        };
+        let sm = Arc::new(bridge_coordinator::session_manager::SessionManager::new(
+            Arc::clone(&reg_trait),
+            Duration::from_secs(3600),
+        ));
+        let coord = Arc::new(
+            bridge_coordinator::Coordinator::new(
+                sm,
+                None,
+                Arc::new(std::collections::HashMap::new()),
+                sqlite.clone(),
+                sqlite.clone(),
+                Arc::new(bridge_policy::permission::AutoPolicy),
+                reg_trait,
+                Arc::new(bridge_coordinator::clock::SystemClock),
+                None,
+                Some(bridge_coordinator::batch::BatchRuntime::new_noop(1, 1)),
+                Arc::new(bridge_observ::NoopObserver),
+                3,
+            )
+            .with_workflow_history(Ok(sqlite))
+            .with_accounting(accounting),
+        );
+        struct RouteLate(bool);
+        impl RouteDecision for RouteLate {
+            fn route_before_default(
+                &self,
+                meta: &TaskMeta,
+            ) -> Result<Option<RouteTarget>, BridgeError> {
+                self.route(meta).map(Some)
+            }
+            fn route(&self, _: &TaskMeta) -> Result<RouteTarget, BridgeError> {
+                Ok(if self.0 {
+                    RouteTarget::Fanout
+                } else {
+                    RouteTarget::Local(AgentId::parse("late")?)
+                })
+            }
+        }
+        let server = Arc::new(bridge_a2a_inbound::server::InboundServer::from_coordinator(
+            coord,
+            Arc::new(RouteLate(fanout)),
+            Arc::new(bridge_policy::auth::AlwaysGrant),
+            "http://localhost",
+            Arc::new(bridge_a2a_outbound::StubDelegation),
+            "late",
+        ));
+        let owner = AttemptIdentity::initial().unwrap();
+        let body = request(server.router(), "SendMessage", &owner, None).await;
+        if !fanout {
+            assert!(
+                body.contains("\"error\""),
+                "missing-agent cold dispatch must refuse instead of skewing: {body}"
+            );
+        } else {
+            assert!(
+                !body.contains("from-gen-a") && !body.contains("from-gen-b"),
+                "missing-agent fanout must not execute gen-a or gen-b: {body}"
+            );
+        }
+        assert!(
+            prompts.lock().unwrap().is_empty(),
+            "missing-agent dispatch must execute zero prompts (fanout={fanout})"
+        );
+        let conn =
+            rusqlite::Connection::open(db_path.with_extension("sqlite.usage-v1.sqlite")).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT record_json FROM usage_attempts_v1")
+            .unwrap();
+        let rows: Vec<UsageAttemptV1> = stmt
+            .query_map([], |r| {
+                let s: String = r.get(0)?;
+                Ok(serde_json::from_str(&s).unwrap())
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            rows.len(),
+            1,
+            "expected 1 undispatched row (fanout={fanout})"
+        );
+        assert!(
+            !rows[0].dispatched,
+            "row must remain undispatched (fanout={fanout})"
+        );
+        assert!(
+            rows[0].attribution.billing.is_none(),
+            "missing-agent row must not capture post-reload gen-a billing (fanout={fanout})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn absent_fork_source_created_during_accounting_refuses_with_zero_forks() {
+    use bridge_core::accounting::AccountingV1;
+    use bridge_core::domain::{AgentEntry, AgentKind, Part, RegistrySnapshot};
+    use bridge_core::error::ForkRefusal;
+    use bridge_core::ports::{
+        AgentBackend, AgentRegistry, BackendResourceFlightV1, BackendStream, Update,
+    };
+    use bridge_core::task_store::{
+        ResumeClaim, TaskProgressSnapshot, TaskRecord, TaskRecordStatus,
+    };
+    use bridge_registry::registry::Registry;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::Mutex;
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    struct CountingForkBackend {
+        forks: Arc<AtomicUsize>,
+        prompts: Arc<AtomicUsize>,
+        stream_entered: Arc<tokio::sync::Notify>,
+        stream_release: Arc<tokio::sync::Notify>,
+        pause_stream: Arc<AtomicBool>,
+    }
+    #[async_trait::async_trait]
+    impl AgentBackend for CountingForkBackend {
+        async fn prompt(&self, _: &SessionId, _: Vec<Part>) -> Result<BackendStream, BridgeError> {
+            self.prompts.fetch_add(1, Ordering::SeqCst);
+            if self.pause_stream.swap(false, Ordering::SeqCst) {
+                let entered = Arc::clone(&self.stream_entered);
+                let release = Arc::clone(&self.stream_release);
+                return Ok(Box::pin(futures::stream::unfold(
+                    Some((entered, release)),
+                    |state| async move {
+                        let (entered, release) = state?;
+                        entered.notify_one();
+                        release.notified().await;
+                        Some((Ok(Update::done("end_turn")), None))
+                    },
+                )));
+            }
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(Update::Text("ok".into())),
+                Ok(Update::done("end_turn")),
+            ])))
+        }
+        async fn cancel(&self, _: &SessionId) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        fn resource_flight_v1(&self) -> Result<BackendResourceFlightV1, BridgeError> {
+            Ok(BackendResourceFlightV1::LegacyV2)
+        }
+        fn fork_support(&self) -> Result<(), ForkRefusal> {
+            Ok(())
+        }
+        async fn fork_session(&self, _: &SessionId, _: &SessionId) -> Result<(), BridgeError> {
+            self.forks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn retire(&self) -> Result<(), BridgeError> {
+            Ok(())
+        }
+    }
+
+    struct MintSourceDuringAccountingStore {
+        inner: Arc<bridge_store::sqlite::SqliteStore>,
+        sm: Mutex<Option<Arc<bridge_coordinator::session_manager::SessionManager>>>,
+        mint_ctx: Mutex<Option<String>>,
+    }
+    #[async_trait::async_trait]
+    impl bridge_core::harvest::HarvestAuditStore for MintSourceDuringAccountingStore {
+        async fn commit_bundle(
+            &self,
+            _: bridge_core::harvest::HarvestRawRecordV1,
+            _: bridge_core::harvest::HarvestSanitizationDecisionV1,
+        ) -> Result<
+            bridge_core::harvest::HarvestAuditCommit,
+            bridge_core::harvest::HarvestAuditStoreError,
+        > {
+            unreachable!()
+        }
+        async fn get_by_audit_id(
+            &self,
+            _: &str,
+        ) -> Result<
+            Option<bridge_core::harvest::HarvestAuditBundleV1>,
+            bridge_core::harvest::HarvestAuditStoreError,
+        > {
+            unreachable!()
+        }
+        async fn get_by_attempt_key(
+            &self,
+            _: &str,
+            _: &str,
+            _: u32,
+            _: &str,
+        ) -> Result<
+            Option<bridge_core::harvest::HarvestAuditBundleV1>,
+            bridge_core::harvest::HarvestAuditStoreError,
+        > {
+            unreachable!()
+        }
+        async fn list_by_task_id(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: u32,
+        ) -> Result<
+            Vec<bridge_core::harvest::HarvestAuditBundleV1>,
+            bridge_core::harvest::HarvestAuditStoreError,
+        > {
+            unreachable!()
+        }
+    }
+    #[async_trait::async_trait]
+    impl TaskStore for MintSourceDuringAccountingStore {
+        async fn start_usage_attempt_v1(&self, row: &UsageAttemptV1) -> Result<(), BridgeError> {
+            self.inner.start_usage_attempt_v1(row).await?;
+            let ctx_name = self.mint_ctx.lock().unwrap().take();
+            if let Some(ctx_name) = ctx_name {
+                let sm = self.sm.lock().unwrap().clone();
+                if let Some(sm) = sm {
+                    let src = ContextId::parse(ctx_name).unwrap();
+                    let t = sm
+                        .checkout_turn(&src, AgentId::parse("agent").unwrap(), None, None)
+                        .await
+                        .unwrap();
+                    sm.finish_turn(&src, t.generation, &t.op).await;
+                }
+            }
+            Ok(())
+        }
+        async fn update_usage_attempt_v1(
+            &self,
+            id: &str,
+            d: bool,
+            u: Option<bridge_core::orch::UsageSnapshot>,
+            f: bool,
+        ) -> Result<(), BridgeError> {
+            self.inner.update_usage_attempt_v1(id, d, u, f).await
+        }
+        async fn update_usage_attempt_with_resolved_model_v1(
+            &self,
+            id: &str,
+            d: bool,
+            u: Option<bridge_core::orch::UsageSnapshot>,
+            f: bool,
+            m: Option<&str>,
+        ) -> Result<(), BridgeError> {
+            self.inner
+                .update_usage_attempt_with_resolved_model_v1(id, d, u, f, m)
+                .await
+        }
+        async fn usage_summary_v1(&self, q: &UsageQueryV1) -> Result<UsageSummaryV1, BridgeError> {
+            self.inner.usage_summary_v1(q).await
+        }
+        async fn create(&self, _: &TaskRecord) -> Result<(), BridgeError> {
+            unreachable!()
+        }
+        async fn set_terminal(
+            &self,
+            _: &TaskId,
+            _: TaskRecordStatus,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: i64,
+        ) -> Result<(), BridgeError> {
+            unreachable!()
+        }
+        async fn get(&self, _: &TaskId) -> Result<Option<TaskRecord>, BridgeError> {
+            unreachable!()
+        }
+        async fn list(&self, _: usize) -> Result<Vec<TaskRecord>, BridgeError> {
+            unreachable!()
+        }
+        async fn sweep_interrupted(&self, _: i64) -> Result<u64, BridgeError> {
+            unreachable!()
+        }
+        async fn cancel_if_working(&self, _: &TaskId, _: i64) -> Result<bool, BridgeError> {
+            unreachable!()
+        }
+        async fn put_node_checkpoint(
+            &self,
+            _: &TaskId,
+            _: &NodeId,
+            _: &str,
+            _: bool,
+            _: i64,
+        ) -> Result<(), BridgeError> {
+            unreachable!()
+        }
+        async fn node_checkpoints(
+            &self,
+            _: &TaskId,
+        ) -> Result<
+            Vec<(
+                NodeId,
+                String,
+                bool,
+                Option<bridge_core::orch::UsageSnapshot>,
+            )>,
+            BridgeError,
+        > {
+            unreachable!()
+        }
+        async fn claim_resume_attempt(
+            &self,
+            _: &TaskId,
+            _: u32,
+            _: i64,
+        ) -> Result<ResumeClaim, BridgeError> {
+            unreachable!()
+        }
+        async fn working_tasks(&self) -> Result<Vec<TaskRecord>, BridgeError> {
+            unreachable!()
+        }
+        async fn record_node_started(
+            &self,
+            _: &TaskId,
+            _: &NodeId,
+            _: &OperationId,
+            _: i64,
+        ) -> Result<i64, BridgeError> {
+            unreachable!()
+        }
+        async fn put_node_checkpoint_sequenced(
+            &self,
+            _: &TaskId,
+            _: &NodeId,
+            _: &OperationId,
+            _: &str,
+            _: bool,
+            _: i64,
+            _: Option<&bridge_core::orch::UsageSnapshot>,
+        ) -> Result<i64, BridgeError> {
+            unreachable!()
+        }
+        async fn set_terminal_sequenced(
+            &self,
+            _: &TaskId,
+            _: &OperationId,
+            _: TaskRecordStatus,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: i64,
+        ) -> Result<i64, BridgeError> {
+            unreachable!()
+        }
+        async fn journal_from(
+            &self,
+            _: &TaskId,
+            _: i64,
+        ) -> Result<Vec<bridge_core::orch::OrchEvent>, BridgeError> {
+            unreachable!()
+        }
+        async fn progress_snapshot(&self, _: &TaskId) -> Result<TaskProgressSnapshot, BridgeError> {
+            unreachable!()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("tasks.sqlite");
+    let sqlite =
+        Arc::new(bridge_store::sqlite::SqliteStore::open_shared_history(&db_path).unwrap());
+    let forks = Arc::new(AtomicUsize::new(0));
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let stream_entered = Arc::new(tokio::sync::Notify::new());
+    let stream_release = Arc::new(tokio::sync::Notify::new());
+    let pause_stream = Arc::new(AtomicBool::new(false));
+    let agent_id = AgentId::parse("agent").unwrap();
+    let entry = AgentEntry {
+        id: agent_id.clone(),
+        cmd: Some("bin".into()),
+        base_url: None,
+        api_key_env: None,
+        args: vec![],
+        kind: AgentKind::Acp,
+        model_provider: None,
+        model: Some("model-a".into()),
+        effort: None,
+        mode: None,
+        preflight: false,
+        fallback_models: vec![],
+        cwd: None,
+        session_cwd: None,
+        sandbox: None,
+        watchdog: None,
+        liveness: None,
+        auth_method: None,
+        pre_authenticated: false,
+        host_fallback_eligible: false,
+        rename_new_sessions: false,
+        name: Some("agent".into()),
+        description: None,
+        tags: vec![],
+        version: None,
+        mcp: vec![],
+        mcp_delivery: Default::default(),
+        extensions: Default::default(),
+    };
+    let snap = RegistrySnapshot {
+        default: agent_id,
+        entries: vec![entry],
+        allowed_cmds: vec!["bin".into()],
+        billing_identities: vec![],
+    };
+    let spawn: bridge_registry::registry::ObservedSpawnFn = {
+        let forks = Arc::clone(&forks);
+        let prompts = Arc::clone(&prompts);
+        let stream_entered = Arc::clone(&stream_entered);
+        let stream_release = Arc::clone(&stream_release);
+        let pause_stream = Arc::clone(&pause_stream);
+        Arc::new(move |_, _| {
+            let forks = Arc::clone(&forks);
+            let prompts = Arc::clone(&prompts);
+            let stream_entered = Arc::clone(&stream_entered);
+            let stream_release = Arc::clone(&stream_release);
+            let pause_stream = Arc::clone(&pause_stream);
+            Box::pin(async move {
+                Ok(Arc::new(CountingForkBackend {
+                    forks,
+                    prompts,
+                    stream_entered,
+                    stream_release,
+                    pause_stream,
+                }) as Arc<dyn AgentBackend>)
+            })
+        })
+    };
+    let registry: Arc<dyn AgentRegistry> = Arc::new(Registry::new_observed(snap, spawn).unwrap());
+    let sm = Arc::new(bridge_coordinator::session_manager::SessionManager::new(
+        Arc::clone(&registry),
+        Duration::from_secs(3600),
+    ));
+    let store = Arc::new(MintSourceDuringAccountingStore {
+        inner: Arc::clone(&sqlite),
+        sm: Mutex::new(Some(Arc::clone(&sm))),
+        mint_ctx: Mutex::new(Some("late-fork-src".into())),
+    });
+    let accounting = AccountingV1::new(Arc::clone(&store) as Arc<dyn TaskStore>);
+    let coord = Arc::new(
+        bridge_coordinator::Coordinator::new(
+            sm,
+            None,
+            Arc::new(std::collections::HashMap::new()),
+            sqlite.clone(),
+            sqlite.clone(),
+            Arc::new(bridge_policy::permission::AutoPolicy),
+            registry,
+            Arc::new(bridge_coordinator::clock::SystemClock),
+            None,
+            Some(bridge_coordinator::batch::BatchRuntime::new_noop(1, 1)),
+            Arc::new(bridge_observ::NoopObserver),
+            3,
+        )
+        .with_workflow_history(Ok(sqlite))
+        .with_accounting(accounting),
+    );
+    struct RouteAgent;
+    impl RouteDecision for RouteAgent {
+        fn route_before_default(
+            &self,
+            meta: &TaskMeta,
+        ) -> Result<Option<RouteTarget>, BridgeError> {
+            self.route(meta).map(Some)
+        }
+        fn route(&self, _: &TaskMeta) -> Result<RouteTarget, BridgeError> {
+            Ok(RouteTarget::Local(AgentId::parse("agent")?))
+        }
+    }
+    let server = Arc::new(bridge_a2a_inbound::server::InboundServer::from_coordinator(
+        coord,
+        Arc::new(RouteAgent),
+        Arc::new(bridge_policy::auth::AlwaysGrant),
+        "http://localhost",
+        Arc::new(bridge_a2a_outbound::StubDelegation),
+        "agent",
+    ));
+    let owner = AttemptIdentity::initial().unwrap();
+    let body = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"SendMessage", "params":{
+        "message":{"text":"go", "taskId":owner.execution_id.as_str(), "contextId":"fork-dst-1",
+            "metadata":{
+                "a2a-bridge.fork_from":"late-fork-src",
+                "a2a-bridge.execution_id":owner.execution_id.as_str(),
+                "a2a-bridge.attempt_id":owner.attempt_id.as_str()
+            }}
+    }});
+    let response = server
+        .clone()
+        .router()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/")
+                .header("content-type", "application/json")
+                .header("A2A-Version", "1.0")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let text = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        text.contains("fork_source_not_found"),
+        "absent fork source must settle as fork_source_not_found even if created during accounting: {text}"
+    );
+    assert_eq!(
+        forks.load(Ordering::SeqCst),
+        0,
+        "must perform zero fork_session calls"
+    );
+    assert_eq!(
+        prompts.load(Ordering::SeqCst),
+        0,
+        "must perform zero prompts"
+    );
+
+    // Also verify when a streaming cold TaskBinding is ALREADY active for the same taskId:
+    // `fork_from` must still take precedence over `bound_config` and settle `fork_source_not_found`
+    // with zero fork calls even if the absent source appears during accounting.
+    let shared_owner = AttemptIdentity::initial().unwrap();
+    pause_stream.store(true, Ordering::SeqCst);
+    let cold_router = server.clone().router();
+    let cold_body = serde_json::json!({"jsonrpc":"2.0", "id":10, "method":"SendStreamingMessage", "params":{
+        "message":{"text":"hold-cold", "taskId":shared_owner.execution_id.as_str(),
+            "metadata":{
+                "a2a-bridge.execution_id":shared_owner.execution_id.as_str(),
+                "a2a-bridge.attempt_id":shared_owner.attempt_id.as_str()
+            }}
+    }});
+    let cold_task = tokio::spawn(async move {
+        let resp = cold_router
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("content-type", "application/json")
+                    .header("A2A-Version", "1.0")
+                    .body(axum::body::Body::from(cold_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+    });
+    stream_entered.notified().await;
+    // Cold binding is now active for `shared_owner.execution_id`. Arm minting of `late-fork-src-2`
+    // during the fork request's accounting write.
+    *store.mint_ctx.lock().unwrap() = Some("late-fork-src-2".into());
+    let fork_owner = shared_owner.resume().unwrap();
+    let fork_body = serde_json::json!({"jsonrpc":"2.0", "id":11, "method":"SendStreamingMessage", "params":{
+        "message":{"text":"fork-over-cold", "taskId":shared_owner.execution_id.as_str(), "contextId":"fork-dst-2",
+            "metadata":{
+                "a2a-bridge.fork_from":"late-fork-src-2",
+                "a2a-bridge.execution_id":fork_owner.execution_id.as_str(),
+                "a2a-bridge.attempt_id":fork_owner.attempt_id.as_str()
+            }}
+    }});
+    let fork_resp = server
+        .router()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/")
+                .header("content-type", "application/json")
+                .header("A2A-Version", "1.0")
+                .body(axum::body::Body::from(fork_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let fork_text = String::from_utf8(
+        axum::body::to_bytes(fork_resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    stream_release.notify_one();
+    cold_task.await.unwrap();
+    assert!(
+        fork_text.contains("fork_source_not_found"),
+        "fork sharing an active cold taskId must still refuse fork_source_not_found: {fork_text}"
+    );
+    assert_eq!(
+        forks.load(Ordering::SeqCst),
+        0,
+        "must perform zero fork_session calls even with active cold binding"
+    );
+    assert_eq!(
+        prompts.load(Ordering::SeqCst),
+        1,
+        "only the holding cold turn may prompt; the refused fork must never prompt"
+    );
+}

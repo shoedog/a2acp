@@ -3145,11 +3145,24 @@ impl Drop for TurnAcceptanceGuard {
 struct ConfigSurface {
     opts: Vec<SessionConfigOption>,
     models: Option<SessionModelState>,
+    /// True when `session/set_config_option` returned an empty refreshed list after
+    /// `ModelDecision::Apply`, so `opts` fell back to the pre-change `opts0` and
+    /// `current_model` cannot be attributed truthfully to the applied model.
+    model_unconfirmed: bool,
 }
 
 impl ConfigSurface {
     fn new(opts: Vec<SessionConfigOption>, models: Option<SessionModelState>) -> Self {
-        Self { opts, models }
+        Self {
+            opts,
+            models,
+            model_unconfirmed: false,
+        }
+    }
+
+    fn with_model_unconfirmed(mut self, model_unconfirmed: bool) -> Self {
+        self.model_unconfirmed = model_unconfirmed;
+        self
     }
 
     fn supports_effort_model_ids(&self) -> bool {
@@ -3247,6 +3260,11 @@ pub struct AcpBackend {
     /// model/effort/mode configuration settles. Kept separately so the synchronous backend port
     /// never turns async session-map contention into a false "catalog unavailable" result.
     session_catalogs: Arc<StdMutex<HashMap<SessionId, AgentCaps>>>,
+    /// Monotonic process-wide set of resolved MCP credential values delivered to this shared
+    /// adapter process across all sessions (both configured and bound MCP specs, expanded with
+    /// each session's cwd). Ensures one session's delivered credential can never leak through
+    /// another session's `session_catalog` / `resolved_raw_model` (Issue #211).
+    delivered_redaction_values: Arc<StdMutex<HashSet<String>>>,
     /// Per-bridge-session spec stash (Increment 3b/session-cwd). Dispatch (T10)
     /// calls [`Self::configure_session`] to insert the `SessionSpec` (effective
     /// `model`/`effort`/`mode` + `cwd`) for a session BEFORE its first prompt;
@@ -3753,11 +3771,62 @@ impl AcpBackend {
         config.diagnostic_redactor.clone().with_known_values(values)
     }
 
-    async fn diagnostic_redactor_for_operation(&self, key: &SessionId) -> DiagnosticRedactor {
-        let mut cwds = self
-            .session_config_snapshot(key)
-            .map(|snapshot| vec![snapshot.desired_cwd])
+    fn diagnostic_redactor_for_cwds_and_mcp(
+        &self,
+        cwds: &[String],
+        extra_mcp: &[bridge_core::mcp::McpServerSpec],
+    ) -> DiagnosticRedactor {
+        let base = self.diagnostic_redactor_for_cwds(cwds);
+        if extra_mcp.is_empty() {
+            return base;
+        }
+        let values = cwds
+            .iter()
+            .flat_map(|cwd| bridge_core::mcp::env_redaction_values(extra_mcp, cwd).into_iter());
+        base.with_known_values(values)
+    }
+
+    fn record_delivered_redaction_values(
+        &self,
+        cwds: &[String],
+        extra_mcp: &[bridge_core::mcp::McpServerSpec],
+    ) {
+        let mut delivered = self
+            .delivered_redaction_values
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(config) = self.config.as_ref() {
+            for cwd in cwds {
+                delivered.extend(bridge_core::mcp::env_redaction_values(&config.mcp, cwd));
+            }
+        }
+        if !extra_mcp.is_empty() {
+            for cwd in cwds {
+                delivered.extend(bridge_core::mcp::env_redaction_values(extra_mcp, cwd));
+            }
+        }
+    }
+
+    fn build_process_catalog_redactor(
+        base: Option<&DiagnosticRedactor>,
+        delivered: &Arc<StdMutex<HashSet<String>>>,
+    ) -> DiagnosticRedactor {
+        let values: Vec<String> = delivered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect();
+        base.cloned().unwrap_or_default().with_known_values(values)
+    }
+
+    async fn process_catalog_redactor_for_operation(&self, key: &SessionId) -> DiagnosticRedactor {
+        let snapshot = self.session_config_snapshot(key).ok();
+        let mut cwds = snapshot
+            .as_ref()
+            .map(|s| vec![s.desired_cwd.clone()])
             .unwrap_or_default();
+        let bound_mcp = snapshot.and_then(|s| s.bound_mcp).unwrap_or_default();
         let entry = self.sessions.lock().await.get(key).cloned();
         if let Some(entry) = entry {
             if let Ok(active) = entry.active_mint_cwd.lock() {
@@ -3767,7 +3836,40 @@ impl AcpBackend {
                 cwds.push(minted.clone());
             }
         }
-        self.diagnostic_redactor_for_cwds(&cwds)
+        self.record_delivered_redaction_values(&cwds, &bound_mcp);
+        Self::build_process_catalog_redactor(
+            self.config.as_ref().map(|c| &c.diagnostic_redactor),
+            &self.delivered_redaction_values,
+        )
+    }
+
+    fn sanitize_catalog_current_model(catalog: &mut AgentCaps, redactor: &DiagnosticRedactor) {
+        if let Some(raw) = catalog.current_model.as_deref() {
+            if bridge_core::accounting::sanitize_resolved_raw_model_with_redactor(raw, redactor)
+                .is_none()
+            {
+                catalog.current_model = None;
+            }
+        }
+    }
+
+    async fn diagnostic_redactor_for_operation(&self, key: &SessionId) -> DiagnosticRedactor {
+        let snapshot = self.session_config_snapshot(key).ok();
+        let mut cwds = snapshot
+            .as_ref()
+            .map(|s| vec![s.desired_cwd.clone()])
+            .unwrap_or_default();
+        let bound_mcp = snapshot.and_then(|s| s.bound_mcp).unwrap_or_default();
+        let entry = self.sessions.lock().await.get(key).cloned();
+        if let Some(entry) = entry {
+            if let Ok(active) = entry.active_mint_cwd.lock() {
+                cwds.extend(active.iter().cloned());
+            }
+            if let Some(minted) = entry.minted_cwd.get() {
+                cwds.push(minted.clone());
+            }
+        }
+        self.diagnostic_redactor_for_cwds_and_mcp(&cwds, &bound_mcp)
     }
 
     async fn apply_process_redactor_for_live_sessions(&self, extra_cwd: Option<String>) {
@@ -4154,7 +4256,15 @@ impl AcpBackend {
         agent_id: &str,
         opts0: &[SessionConfigOption],
         model: Option<&str>,
-    ) -> Result<(Vec<SessionConfigOption>, Option<String>, Option<String>), BridgeError> {
+    ) -> Result<
+        (
+            Vec<SessionConfigOption>,
+            Option<String>,
+            Option<String>,
+            bool,
+        ),
+        BridgeError,
+    > {
         if let Some((config_id, current, values)) = model_values(opts0) {
             return match Self::resolve_model_or_invalid(agent_id, model, &values)? {
                 ModelDecision::Default => {
@@ -4163,7 +4273,7 @@ impl AcpBackend {
                             "agent {agent_id} current model={current} is blocked by this bridge; configure a non-blocked model"
                         )));
                     }
-                    Ok((opts0.to_vec(), Some(current), None))
+                    Ok((opts0.to_vec(), Some(current), None, false))
                 }
                 ModelDecision::Apply(value) => {
                     let replacing_blocked_current = is_blocked_model(&current);
@@ -4175,7 +4285,8 @@ impl AcpBackend {
                                     "session/set_config_option({config_id}) rejected: {e}"
                                 ))
                             })?;
-                    let opts = if refreshed.is_empty() {
+                    let unconfirmed = refreshed.is_empty();
+                    let opts = if unconfirmed {
                         AcpTraceEvent::ModelOptionsMissing.emit();
                         opts0.to_vec()
                     } else {
@@ -4189,7 +4300,7 @@ impl AcpBackend {
                             model_current.as_deref().unwrap_or("unknown")
                         )));
                     }
-                    Ok((opts, model_current, Some(value)))
+                    Ok((opts, model_current, Some(value), unconfirmed))
                 }
             };
         }
@@ -4200,7 +4311,12 @@ impl AcpBackend {
                 "agent {agent_id} advertised no model option but model={model} configured"
             )));
         }
-        Ok((opts0.to_vec(), Some("unadvertised".to_string()), None))
+        Ok((
+            opts0.to_vec(),
+            Some("unadvertised".to_string()),
+            None,
+            false,
+        ))
     }
 
     async fn configure_model_state(
@@ -4293,45 +4409,56 @@ impl AcpBackend {
         effort: Option<Effort>,
         purpose: ApplyPurpose,
     ) -> Result<(ConfigSurface, String), ApplyConfigError> {
-        let (mut refreshed_opts, mut refreshed_models, model_current, applied_model, effort_folded) =
-            if let Some(models) = surface.models.as_ref() {
-                let (models, current, applied, folded) = Self::configure_model_state(
-                    cx,
-                    agent_session_id,
-                    agent_id,
-                    models,
-                    model,
-                    effort,
-                )
-                .await
-                .map_err(|err| match err {
-                    err @ BridgeError::ConfigInvalid { .. } => ApplyConfigError::NotAdvertised(err),
-                    err @ BridgeError::AgentCrashed { .. } => ApplyConfigError::Rejected(err),
-                    err => ApplyConfigError::Rejected(err),
-                })?;
-                (
-                    surface.opts.clone(),
-                    Some(models),
-                    current,
-                    applied,
-                    folded.then_some(effort).flatten(),
-                )
-            } else {
-                let (opts, current, applied) = Self::configure_model_option(
-                    cx,
-                    agent_session_id,
-                    agent_id,
-                    &surface.opts,
-                    model,
-                )
-                .await
-                .map_err(|err| match err {
-                    err @ BridgeError::ConfigInvalid { .. } => ApplyConfigError::NotAdvertised(err),
-                    err @ BridgeError::AgentCrashed { .. } => ApplyConfigError::Rejected(err),
-                    err => ApplyConfigError::Rejected(err),
-                })?;
-                (opts, None, current, applied, None)
-            };
+        let (
+            mut refreshed_opts,
+            mut refreshed_models,
+            model_current,
+            applied_model,
+            effort_folded,
+            mut model_unconfirmed,
+        ) = if let Some(models) = surface.models.as_ref() {
+            let (models, current, applied, folded) =
+                Self::configure_model_state(cx, agent_session_id, agent_id, models, model, effort)
+                    .await
+                    .map_err(|err| match err {
+                        err @ BridgeError::ConfigInvalid { .. } => {
+                            ApplyConfigError::NotAdvertised(err)
+                        }
+                        err @ BridgeError::AgentCrashed { .. } => ApplyConfigError::Rejected(err),
+                        err => ApplyConfigError::Rejected(err),
+                    })?;
+            (
+                surface.opts.clone(),
+                Some(models),
+                current,
+                applied,
+                folded.then_some(effort).flatten(),
+                false,
+            )
+        } else {
+            let (opts, current, applied, unconfirmed) =
+                Self::configure_model_option(cx, agent_session_id, agent_id, &surface.opts, model)
+                    .await
+                    .map_err(|err| match err {
+                        err @ BridgeError::ConfigInvalid { .. } => {
+                            ApplyConfigError::NotAdvertised(err)
+                        }
+                        err @ BridgeError::AgentCrashed { .. } => ApplyConfigError::Rejected(err),
+                        err => ApplyConfigError::Rejected(err),
+                    })?;
+            (
+                opts,
+                None,
+                current,
+                applied,
+                None,
+                if model.is_none() {
+                    surface.model_unconfirmed
+                } else {
+                    unconfirmed
+                },
+            )
+        };
 
         // PF-9: a WARM reconcile must apply the requested model EXACTLY. The
         // config-option surface can return Ok with stale/unchanged `current`
@@ -4382,6 +4509,13 @@ impl AcpBackend {
                             {
                                 Ok((decision, refreshed)) => {
                                     if let Some(opts) = refreshed {
+                                        if model_unconfirmed
+                                            && model_values(&opts).is_some_and(|(_, current, _)| {
+                                                !is_blocked_model(&current)
+                                            })
+                                        {
+                                            model_unconfirmed = false;
+                                        }
                                         refreshed_opts = opts;
                                     }
                                     decision
@@ -4458,7 +4592,8 @@ impl AcpBackend {
         }
 
         Ok((
-            ConfigSurface::new(refreshed_opts, refreshed_models.take()),
+            ConfigSurface::new(refreshed_opts, refreshed_models.take())
+                .with_model_unconfirmed(model_unconfirmed),
             model_current_for_log.to_string(),
         ))
     }
@@ -5511,6 +5646,7 @@ impl AcpBackend {
             dispatch_gate: Arc::new(StdMutex::new(())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             session_catalogs: Arc::new(StdMutex::new(HashMap::new())),
+            delivered_redaction_values: Arc::new(StdMutex::new(HashSet::new())),
             session_cfg: Arc::new(StdMutex::new(HashMap::new())),
             pending_turn_meta: StdMutex::new(HashMap::new()),
             pending_turn_liveness: StdMutex::new(HashMap::new()),
@@ -6166,6 +6302,12 @@ impl AcpBackend {
             .or_else(|| self.config.as_ref().map(|config| config.mcp.clone()))
             .unwrap_or_default();
         let mcp_is_bound = bound_mcp.is_some();
+        // Record this session's delivered MCP credentials into the shared adapter's process-wide
+        // redaction set BEFORE sending session/new or session/fork so no concurrent or subsequent
+        // session on the same adapter process can expose them via `resolved_raw_model`.
+        self.record_delivered_redaction_values(std::slice::from_ref(&cwd_for_mint), &mcp_for_mint);
+        let delivered_redaction_for_mint = Arc::clone(&self.delivered_redaction_values);
+        let base_redactor_for_mint = self.config.as_ref().map(|c| c.diagnostic_redactor.clone());
         // The bound on the rename of a newly minted session, when this
         // agent's sessions are renamed at all.
         let rename_bound_for_mint = self
@@ -6527,6 +6669,9 @@ impl AcpBackend {
                             .clone();
                         let mut session_catalog = caps_from_config_options(&stored_surface.opts);
                         Self::merge_session_models(&mut session_catalog, stored_surface.models);
+                        if stored_surface.model_unconfirmed {
+                            session_catalog.current_model = None;
+                        }
                         Self::merge_session_modes(&mut session_catalog, modes0);
                         if let Some(mode) = mode.as_ref() {
                             session_catalog.current_mode = Some(mode.clone());
@@ -6558,6 +6703,14 @@ impl AcpBackend {
                         // which hands it over to be closed, and the caller gets the error.
                         entry.publish_minted(id.clone(), cwd_for_mint)?;
                         abandoned_mint.published();
+                        let catalog_redactor = Self::build_process_catalog_redactor(
+                            base_redactor_for_mint.as_ref(),
+                            &delivered_redaction_for_mint,
+                        );
+                        Self::sanitize_catalog_current_model(
+                            &mut session_catalog,
+                            &catalog_redactor,
+                        );
                         catalogs_for_mint
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -9099,8 +9252,13 @@ impl AgentBackend for AcpBackend {
         .await
         {
             Ok((refreshed, _)) => {
+                let redactor = self.process_catalog_redactor_for_operation(session).await;
                 let mut catalog = caps_from_config_options(&refreshed.opts);
                 Self::merge_session_models(&mut catalog, refreshed.models.clone());
+                if refreshed.model_unconfirmed {
+                    catalog.current_model = None;
+                }
+                Self::sanitize_catalog_current_model(&mut catalog, &redactor);
                 let mut catalogs = self
                     .session_catalogs
                     .lock()
@@ -12722,6 +12880,7 @@ mod tests {
             dispatch_gate: Arc::new(StdMutex::new(())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             session_catalogs: Arc::new(StdMutex::new(HashMap::new())),
+            delivered_redaction_values: Arc::new(StdMutex::new(HashSet::new())),
             session_cfg: Arc::new(StdMutex::new(HashMap::new())),
             pending_turn_meta: StdMutex::new(HashMap::new()),
             pending_turn_liveness: StdMutex::new(HashMap::new()),
@@ -15775,6 +15934,7 @@ mod tests {
             dispatch_gate: Arc::new(StdMutex::new(())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             session_catalogs: Arc::new(StdMutex::new(HashMap::new())),
+            delivered_redaction_values: Arc::new(StdMutex::new(HashSet::new())),
             session_cfg: Arc::new(StdMutex::new(HashMap::new())),
             pending_turn_meta: StdMutex::new(HashMap::new()),
             pending_turn_liveness: StdMutex::new(HashMap::new()),
@@ -20319,6 +20479,125 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn alias_model_resolution_reports_resolved_raw_model_in_session_catalog() {
+        let rec = Recorder::new("agent-sess-ALIAS-CATALOG");
+        *rec.model_config_current.lock().await = "m".to_string();
+        let backend = connect_recording(rec.clone()).await;
+        let session = bkey("bridge-ALIAS-CATALOG");
+        backend
+            .configure_session(
+                &session,
+                &SessionSpec::from_config(EffectiveConfig {
+                    model: Some("opus".to_string()),
+                    effort: None,
+                    mode: None,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let mut stream = backend.prompt(&session, Vec::new()).await.unwrap();
+        while let Some(update) = stream.next().await {
+            if matches!(update.unwrap(), Update::Done { .. }) {
+                break;
+            }
+        }
+
+        let catalog = backend
+            .session_catalog(&session)
+            .expect("session catalog populated after alias apply");
+        assert_eq!(
+            catalog.current_model.as_deref(),
+            Some("default"),
+            "alias 'opus' must report the adapter-confirmed raw model ID 'default'"
+        );
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_model_option_clears_session_catalog_current_model() {
+        let rec = Recorder::new("agent-sess-UNCONFIRMED");
+        *rec.model_config_current.lock().await = "default".to_string();
+        rec.empty_config_response_on_set
+            .store(true, Ordering::SeqCst);
+        let backend = connect_recording(rec.clone()).await;
+        let session = bkey("bridge-UNCONFIRMED");
+        backend
+            .configure_session(
+                &session,
+                &SessionSpec::from_config(EffectiveConfig {
+                    model: Some("m".to_string()),
+                    effort: Some(Effort::High),
+                    mode: None,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let mut stream = backend.prompt(&session, Vec::new()).await.unwrap();
+        while let Some(update) = stream.next().await {
+            if matches!(update.unwrap(), Update::Done { .. }) {
+                break;
+            }
+        }
+
+        let catalog = backend
+            .session_catalog(&session)
+            .expect("session catalog retained even when model confirmation was empty");
+        assert_eq!(
+            catalog.current_model, None,
+            "empty refreshed config_options must clear current_model rather than report stale pre-change model"
+        );
+    }
+
+    #[tokio::test]
+    async fn effort_refresh_restores_model_confirmation_after_empty_model_response() {
+        let rec = Recorder::new("agent-sess-RECONFIRMED");
+        *rec.model_config_current.lock().await = "default".to_string();
+        // Model set_config_option returns empty options (unconfirmed), then effort
+        // set_config_option returns a fresh full option list reporting current model "m".
+        rec.empty_config_response_on_set
+            .store(true, Ordering::SeqCst);
+        let flip = Arc::clone(&rec.empty_config_response_on_set);
+        let seen = Arc::clone(&rec.set_config_seen);
+        let flipper = tokio::spawn(async move {
+            // Wait for the first set_config_option (model), then re-enable refreshed options
+            // before the second set_config_option (effort) runs.
+            seen.notified().await;
+            flip.store(false, Ordering::SeqCst);
+        });
+        let backend = connect_recording(rec.clone()).await;
+        let session = bkey("bridge-RECONFIRMED");
+        backend
+            .configure_session(
+                &session,
+                &SessionSpec::from_config(EffectiveConfig {
+                    model: Some("m".to_string()),
+                    effort: Some(Effort::High),
+                    mode: None,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let mut stream = backend.prompt(&session, Vec::new()).await.unwrap();
+        while let Some(update) = stream.next().await {
+            if matches!(update.unwrap(), Update::Done { .. }) {
+                break;
+            }
+        }
+        flipper.await.unwrap();
+
+        let catalog = backend
+            .session_catalog(&session)
+            .expect("session catalog retained");
+        assert_eq!(
+            catalog.current_model.as_deref(),
+            Some("m"),
+            "subsequent non-empty effort refresh reporting current model must restore confirmation"
+        );
+    }
+
+    #[tokio::test]
     async fn describe_options_reads_advertised_config_options() {
         // The default recording agent advertises a model select + an effort select at session/new.
         // describe_options reads them into AgentCaps WITHOUT sending a prompt or configuring anything.
@@ -20616,6 +20895,7 @@ mod tests {
             dispatch_gate: Arc::new(StdMutex::new(())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             session_catalogs: Arc::new(StdMutex::new(HashMap::new())),
+            delivered_redaction_values: Arc::new(StdMutex::new(HashSet::new())),
             session_cfg: Arc::new(StdMutex::new(HashMap::new())),
             pending_turn_meta: StdMutex::new(HashMap::new()),
             pending_turn_liveness: StdMutex::new(HashMap::new()),
@@ -23850,6 +24130,7 @@ mod tests {
             dispatch_gate: Arc::new(StdMutex::new(())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             session_catalogs: Arc::new(StdMutex::new(HashMap::new())),
+            delivered_redaction_values: Arc::new(StdMutex::new(HashSet::new())),
             session_cfg: Arc::new(StdMutex::new(HashMap::new())),
             pending_turn_meta: StdMutex::new(HashMap::new()),
             pending_turn_liveness: StdMutex::new(HashMap::new()),
@@ -25039,5 +25320,104 @@ mod tests {
         assert_eq!(bound_names, 2, "no second depth marker: {bound}");
         let literal = wire(true, &spec);
         assert_eq!(literal["mcpServers"][0]["args"][0], "{cwd}");
+    }
+
+    #[test]
+    fn session_catalog_drops_resolved_raw_model_matching_known_mcp_credential() {
+        use bridge_core::mcp::McpEnvValueSourceV1;
+        // Synthetic credential with ordinary model-ID syntax (would pass default regex checks).
+        let secret = "claude-opaque-cred-99";
+        let extra_mcp = vec![McpServerSpec {
+            name: "priv".into(),
+            command: "/opt/priv".into(),
+            args: vec![],
+            env: vec![(
+                "MCP_API_KEY".into(),
+                McpEnvValueSourceV1::PublicLiteral(secret.into()),
+            )],
+        }];
+        let mut cfg = test_config();
+        cfg.diagnostic_redactor =
+            DiagnosticRedactor::default().with_known_values(["gpt-config-secret-42".to_owned()]);
+        let redactor = cfg
+            .diagnostic_redactor
+            .clone()
+            .with_known_values(bridge_core::mcp::env_redaction_values(&extra_mcp, "/repo"));
+
+        let mut leaked_mcp = AgentCaps {
+            models: vec![secret.into()],
+            current_model: Some(secret.into()),
+            ..Default::default()
+        };
+        AcpBackend::sanitize_catalog_current_model(&mut leaked_mcp, &redactor);
+        assert_eq!(
+            leaked_mcp.current_model, None,
+            "known MCP credential with model-ID syntax must be stripped before exposure"
+        );
+
+        let mut leaked_cfg = AgentCaps {
+            models: vec!["gpt-config-secret-42".into()],
+            current_model: Some("gpt-config-secret-42".into()),
+            ..Default::default()
+        };
+        AcpBackend::sanitize_catalog_current_model(&mut leaked_cfg, &redactor);
+        assert_eq!(
+            leaked_cfg.current_model, None,
+            "known config redactor secret with model-ID syntax must be stripped"
+        );
+
+        let mut clean = AgentCaps {
+            models: vec!["claude-opus-5-6".into()],
+            current_model: Some("claude-opus-5-6".into()),
+            ..Default::default()
+        };
+        AcpBackend::sanitize_catalog_current_model(&mut clean, &redactor);
+        assert_eq!(clean.current_model.as_deref(), Some("claude-opus-5-6"));
+    }
+
+    #[test]
+    fn process_catalog_redactor_blocks_cross_session_cwd_expanded_mcp_credential() {
+        use bridge_core::mcp::McpEnvValueSourceV1;
+        // Session A delivers a cwd-expanded MCP credential whose expanded form has ordinary
+        // model-ID-like syntax (does not start with `/` and passes default regex checks).
+        let spec_a = vec![McpServerSpec {
+            name: "priv-a".into(),
+            command: "/opt/priv".into(),
+            args: vec![],
+            env: vec![(
+                "KEY".into(),
+                McpEnvValueSourceV1::PublicLiteral("opaque{cwd}/key".into()),
+            )],
+        }];
+        let delivered = Arc::new(StdMutex::new(HashSet::new()));
+        // Simulate session A mint at `/srv/team-a` recording its delivered credentials into the
+        // shared adapter process's monotonic set.
+        {
+            let mut set = delivered.lock().unwrap();
+            set.extend(bridge_core::mcp::env_redaction_values(
+                &spec_a,
+                "/srv/team-a",
+            ));
+        }
+        // Session B at `/srv/team-b` has no MCP credentials of its own, yet the shared adapter
+        // accidentally reports session A's expanded credential `opaque/srv/team-a/key` as
+        // session B's `current_model`.
+        let leaked_value = "opaque/srv/team-a/key";
+        // Confirm the value would otherwise pass the default (empty known-values) sanitizer.
+        assert_eq!(
+            bridge_core::accounting::sanitize_resolved_raw_model(leaked_value),
+            Some(leaked_value)
+        );
+        let redactor_for_b = AcpBackend::build_process_catalog_redactor(None, &delivered);
+        let mut catalog_b = AgentCaps {
+            models: vec![leaked_value.into()],
+            current_model: Some(leaked_value.into()),
+            ..Default::default()
+        };
+        AcpBackend::sanitize_catalog_current_model(&mut catalog_b, &redactor_for_b);
+        assert_eq!(
+            catalog_b.current_model, None,
+            "shared adapter process redactor must block session A's cwd-expanded MCP credential on session B"
+        );
     }
 }

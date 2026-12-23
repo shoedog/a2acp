@@ -1099,6 +1099,7 @@ async fn route_matrix_exactly_once() {
                             backend: resolved.backend,
                             eff: Default::default(),
                             lease: Arc::from(resolved.lease),
+                            billing: None,
                         },
                     );
                 }

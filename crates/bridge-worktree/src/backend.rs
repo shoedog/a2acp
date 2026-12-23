@@ -4606,6 +4606,10 @@ impl AgentBackend for WorktreeBackend {
         self.inner.resource_flight_v1()
     }
 
+    fn session_catalog(&self, session: &SessionId) -> Option<bridge_core::catalog::AgentCaps> {
+        self.inner.session_catalog(session)
+    }
+
     fn attach_resource_flight_owner_v1(
         &self,
         session: &SessionId,

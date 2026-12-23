@@ -161,7 +161,16 @@ impl AccountingSelectionV1 {
         self,
         accounting: &crate::accounting::AccountingV1,
     ) -> Result<PreparedAccountingTurnV1, BridgeError> {
-        self.start_with(accounting, |_| Ok(())).await
+        self.start_with_billing(accounting, None).await
+    }
+
+    pub async fn start_with_billing(
+        self,
+        accounting: &crate::accounting::AccountingV1,
+        billing_snapshot: Option<&crate::accounting::BillingSnapshotV1>,
+    ) -> Result<PreparedAccountingTurnV1, BridgeError> {
+        self.start_with_billing_hook(accounting, billing_snapshot, |_| Ok(()))
+            .await
     }
 
     /// Observe the admitted selection before freezing it or writing accounting.
@@ -171,9 +180,23 @@ impl AccountingSelectionV1 {
         accounting: &crate::accounting::AccountingV1,
         hook: impl FnOnce(&Self) -> Result<(), BridgeError>,
     ) -> Result<PreparedAccountingTurnV1, BridgeError> {
+        self.start_with_billing_hook(accounting, None, hook).await
+    }
+
+    pub async fn start_with_billing_hook(
+        self,
+        accounting: &crate::accounting::AccountingV1,
+        billing_snapshot: Option<&crate::accounting::BillingSnapshotV1>,
+        hook: impl FnOnce(&Self) -> Result<(), BridgeError>,
+    ) -> Result<PreparedAccountingTurnV1, BridgeError> {
         hook(&self)?;
         let attempt = accounting
-            .start(&self.owner, self.concrete, self.attribution)
+            .start_with_billing(
+                &self.owner,
+                self.concrete,
+                self.attribution,
+                billing_snapshot,
+            )
             .await?;
         let attribution = attempt.attribution().clone();
         Ok(PreparedAccountingTurnV1 {

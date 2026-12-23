@@ -121,6 +121,7 @@ struct RetainedChain {
     manager: Arc<crate::session_manager::SessionManager>,
     registry: Arc<dyn AgentRegistry>,
     entry: Arc<bridge_core::domain::AgentEntry>,
+    billing: Option<bridge_core::accounting::BillingSnapshotV1>,
     accounting: bridge_core::accounting::AccountingV1,
     history: Arc<dyn bridge_core::workflow_history::WorkflowHistoryStore>,
     owner: bridge_core::ids::AttemptIdentity,
@@ -216,7 +217,10 @@ impl bridge_core::translator::RetainedPrompt for RetainedChain {
             attr.effective_model = Some(candidate.model.clone());
             let selection = AccountingSelectionV1::new(self.owner.clone(), attr.clone())?;
             let id = selection.concrete.clone();
-            let prepared = match selection.start(&self.accounting).await {
+            let prepared = match selection
+                .start_with_billing(&self.accounting, self.billing.as_ref())
+                .await
+            {
                 Ok(p) => p,
                 Err(e) => {
                     failure.persistence = Some(e);
@@ -378,7 +382,8 @@ impl Coordinator {
             mode: config.mode.clone(),
         };
         let cwd = fp.cwd.as_deref().map(SessionCwd::parse).transpose().ok()?;
-        let entry = self.admit_served_candidate(&source, &overrides, cwd.as_ref())?;
+        let (entry, billing) =
+            self.admit_served_candidate_with_billing(&source, &overrides, cwd.as_ref())?;
         let run = bridge_core::fallback_runtime::FrozenFallbackInvocationV1::freeze(
             self.mcp_fallback.clone(),
             source,
@@ -389,6 +394,7 @@ impl Coordinator {
             manager: self.session_manager.clone(),
             registry: self.registry.clone(),
             entry,
+            billing,
             accounting: self.accounting.clone()?,
             history: self.workflow_history.as_ref()?.as_ref().ok()?.clone(),
             owner: attempt?.identity.clone(),
@@ -518,6 +524,9 @@ impl AgentBackend for ProviderPollBackend {
     }
     fn prefix_attestation_capability(&self) -> PrefixAttestationCapability {
         self.inner.prefix_attestation_capability()
+    }
+    fn session_catalog(&self, session: &SessionId) -> Option<bridge_core::catalog::AgentCaps> {
+        self.inner.session_catalog(session)
     }
 }
 impl TerminalEvidenceSink for ProviderPollBackend {
@@ -1333,7 +1342,7 @@ impl Coordinator {
         cwd: Option<&SessionCwd>,
     ) -> Option<bridge_core::routing::FallbackCandidateV1> {
         self.bind_fallback_entry(declared, overrides, cwd)
-            .map(|(_, effective)| effective)
+            .map(|(_, effective, _)| effective)
     }
     pub fn admit_served_candidate(
         &self,
@@ -1341,9 +1350,22 @@ impl Coordinator {
         overrides: &AgentOverride,
         cwd: Option<&SessionCwd>,
     ) -> Option<Arc<bridge_core::domain::AgentEntry>> {
-        self.bind_fallback_entry(declared, overrides, cwd)
-            .filter(|(_, effective)| effective == declared)
+        self.admit_served_candidate_with_billing(declared, overrides, cwd)
             .map(|(entry, _)| entry)
+    }
+
+    pub fn admit_served_candidate_with_billing(
+        &self,
+        declared: &bridge_core::routing::FallbackCandidateV1,
+        overrides: &AgentOverride,
+        cwd: Option<&SessionCwd>,
+    ) -> Option<(
+        Arc<bridge_core::domain::AgentEntry>,
+        Option<bridge_core::accounting::BillingSnapshotV1>,
+    )> {
+        self.bind_fallback_entry(declared, overrides, cwd)
+            .filter(|(_, effective, _)| effective == declared)
+            .map(|(entry, _, billing)| (entry, billing))
     }
 
     fn bind_fallback_entry(
@@ -1354,9 +1376,16 @@ impl Coordinator {
     ) -> Option<(
         Arc<bridge_core::domain::AgentEntry>,
         bridge_core::routing::FallbackCandidateV1,
+        Option<bridge_core::accounting::BillingSnapshotV1>,
     )> {
         let frozen = self.fallback_entries.get(&declared.agent)?;
-        let current = self.registry.entry_snapshot(&declared.agent)?;
+        let (current, billing) = match self.registry.bind_entry_use(&declared.agent) {
+            Some(bound) => {
+                let billing = bound.billing_snapshot().cloned();
+                (bound.entry, billing)
+            }
+            None => (self.registry.entry_snapshot(&declared.agent)?, None),
+        };
         // Refuse authority drift since composition, without resolving the adapter.
         if current.kind != frozen.kind
             || current.cmd != frozen.cmd
@@ -1380,7 +1409,7 @@ impl Coordinator {
         if let Some(cwd) = cwd {
             effective.posture.session_cwd = cwd.as_str().to_string();
         }
-        Some((current, effective))
+        Some((current, effective, billing))
     }
 
     pub async fn prepare_usage(
@@ -1397,21 +1426,54 @@ impl Coordinator {
         }
         let retained_requested = retained.is_some();
         let retained = match retained {
-            Some(ctx) => self.session_manager.accounting_selection(ctx).await,
+            Some(ctx) => self
+                .session_manager
+                .fork_selection(ctx, None)
+                .await
+                .ok()
+                .flatten(),
             None => None,
         };
-        let (agent, config) = match retained {
-            Some(selection) => (selection.0.as_str().to_owned(), Some(selection.1)),
-            None if retained_requested => ("unknown".into(), None),
-            None => (
-                agent.as_str().to_owned(),
-                self.registry
-                    .entry_snapshot(agent)
-                    .map(|entry| bridge_core::domain::effective_config(&entry, overrides)),
-            ),
+        let (agent, config, billing) = match retained {
+            Some(selection) => {
+                let billing = selection.billing_snapshot().cloned();
+                (
+                    selection.agent.as_str().to_owned(),
+                    Some(selection.config),
+                    billing,
+                )
+            }
+            None if retained_requested => ("unknown".into(), None, None),
+            None => match self.registry.bind_entry_use(agent) {
+                Some(bound) => {
+                    let billing = bound.billing_snapshot().cloned();
+                    (
+                        agent.as_str().to_owned(),
+                        Some(bridge_core::domain::effective_config(
+                            &bound.entry,
+                            overrides,
+                        )),
+                        billing,
+                    )
+                }
+                None => (
+                    agent.as_str().to_owned(),
+                    self.registry
+                        .entry_snapshot(agent)
+                        .map(|entry| bridge_core::domain::effective_config(&entry, overrides)),
+                    None,
+                ),
+            },
         };
-        self.prepare_usage_selection(owner, agent, config, kind, node)
-            .await
+        self.prepare_usage_selection_with_billing(
+            owner,
+            agent,
+            config,
+            kind,
+            node,
+            billing.as_ref(),
+        )
+        .await
     }
 
     pub async fn prepare_usage_selection(
@@ -1421,6 +1483,19 @@ impl Coordinator {
         config: Option<bridge_core::domain::EffectiveConfig>,
         kind: &str,
         node: Option<String>,
+    ) -> Result<Option<bridge_core::translator::PreparedAccountingTurnV1>, BridgeError> {
+        self.prepare_usage_selection_with_billing(owner, agent, config, kind, node, None)
+            .await
+    }
+
+    pub async fn prepare_usage_selection_with_billing(
+        &self,
+        owner: bridge_core::ids::AttemptIdentity,
+        agent: String,
+        config: Option<bridge_core::domain::EffectiveConfig>,
+        kind: &str,
+        node: Option<String>,
+        billing: Option<&bridge_core::accounting::BillingSnapshotV1>,
     ) -> Result<Option<bridge_core::translator::PreparedAccountingTurnV1>, BridgeError> {
         if kind == "fanout_local" {
             self.refuse_governed_unsupported_route()?;
@@ -1451,7 +1526,10 @@ impl Coordinator {
                 ..Default::default()
             },
         )?;
-        selection.start(&accounting).await.map(Some)
+        selection
+            .start_with_billing(&accounting, billing)
+            .await
+            .map(Some)
     }
 
     #[must_use]
@@ -1941,42 +2019,100 @@ impl Coordinator {
         } else {
             None
         };
+        let bound = if pin.is_none() {
+            self.registry.bind_entry_use(&agent)
+        } else {
+            None
+        };
         if let Some(attempt) = attempt.as_mut() {
-            attempt.usage = match &pin {
-                Some(pin) => {
-                    self.prepare_usage_selection(
+            attempt.usage = match (&pin, &bound) {
+                (Some(pin), _) => {
+                    self.prepare_usage_selection_with_billing(
                         attempt.identity.clone(),
                         agent.as_str().to_owned(),
                         Some(pin.intended.config.clone()),
                         "direct",
                         None,
+                        pin.billing_snapshot(),
                     )
                     .await?
                 }
-                None => {
-                    self.prepare_usage(
+                (None, Some(bound)) => {
+                    self.prepare_usage_selection_with_billing(
                         attempt.identity.clone(),
-                        &agent,
-                        Some(&overrides),
-                        None,
+                        agent.as_str().to_owned(),
+                        Some(bridge_core::domain::effective_config(
+                            &bound.entry,
+                            Some(&overrides),
+                        )),
                         "direct",
                         None,
+                        bound.billing_snapshot(),
                     )
                     .await?
+                }
+                (None, None) => {
+                    if self.registry.supports_admitted_resolution() {
+                        // Do not re-bind inside `prepare_usage` after a missing-agent bind miss:
+                        // a concurrent reload adding A and replacing it with B would bill A and
+                        // execute B. Record an unbound preparation and refuse UnknownAgent below.
+                        self.prepare_usage_selection_with_billing(
+                            attempt.identity.clone(),
+                            agent.as_str().to_owned(),
+                            None,
+                            "direct",
+                            None,
+                            None,
+                        )
+                        .await?
+                    } else {
+                        self.prepare_usage(
+                            attempt.identity.clone(),
+                            &agent,
+                            Some(&overrides),
+                            None,
+                            "direct",
+                            None,
+                        )
+                        .await?
+                    }
                 }
             };
         }
         let diagnostic = direct_diagnostic_observer();
-        let checkout = match pin {
-            Some(pin) => {
+        let checkout = match (pin, bound.as_ref()) {
+            (Some(pin), _) => {
                 self.session_manager
                     .checkout_retained(&ctx, &pin, diagnostic.clone())
                     .await
             }
-            None => {
+            (None, Some(bound)) => {
                 self.session_manager
-                    .checkout_turn_observed(&ctx, agent, Some(overrides), cwd, diagnostic.clone())
+                    .checkout_bound_turn_observed(
+                        &ctx,
+                        bound,
+                        Some(overrides),
+                        cwd,
+                        diagnostic.clone(),
+                    )
                     .await
+            }
+            (None, None) => {
+                if self.registry.supports_admitted_resolution() {
+                    Err(BridgeError::UnknownAgent {
+                        id: agent.as_str().into(),
+                    })
+                } else {
+                    self.session_manager
+                        .checkout_turn_observed(
+                            &ctx,
+                            agent,
+                            Some(overrides),
+                            cwd,
+                            diagnostic.clone(),
+                        )
+                        .await
+                }
             }
         };
         let turn = match checkout {
@@ -2086,7 +2222,7 @@ impl Coordinator {
             .await;
         if let Some(attempt) = attempt.as_mut() {
             attempt.usage = self
-                .prepare_usage_selection(
+                .prepare_usage_selection_with_billing(
                     attempt.identity.clone(),
                     pin.as_ref().map_or_else(
                         || "unknown".into(),
@@ -2095,6 +2231,7 @@ impl Coordinator {
                     pin.as_ref().map(|p| p.intended.config.clone()),
                     "direct",
                     None,
+                    pin.as_ref().and_then(|p| p.billing_snapshot()),
                 )
                 .await?;
         }
@@ -2171,13 +2308,15 @@ impl Coordinator {
         AccountingFailureV1,
     > {
         let (agent, config) = claim.selection();
+        let billing = claim.billing_snapshot().cloned();
         match self
-            .prepare_usage_selection(
+            .prepare_usage_selection_with_billing(
                 owner,
                 agent.as_str().into(),
                 Some(config.clone()),
                 "direct",
                 None,
+                billing.as_ref(),
             )
             .await
         {

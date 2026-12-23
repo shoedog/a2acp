@@ -221,6 +221,9 @@ impl AgentBackend for RawTurnView {
         )
         .await
     }
+    fn session_catalog(&self, session: &SessionId) -> Option<bridge_core::catalog::AgentCaps> {
+        self.inner.session_catalog(session)
+    }
     async fn prompt_with_observers(
         &self,
         session: &SessionId,

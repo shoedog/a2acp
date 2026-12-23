@@ -962,6 +962,13 @@ pub trait Lease: Send + Sync {
     fn is_retired(&self) -> bool {
         false
     }
+
+    /// Opaque process-local identity of the registry slot this lease pins, when backed by
+    /// a live `Registry`. Used to verify that a retained lease still matches the active slot
+    /// in the same immutable state snapshot that supplies its billing mapping (Issue #212).
+    fn slot_identity(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// Result of resolving an agent: its entry config, the (lazily-spawned) backend, and a lease keeping the slot alive.
@@ -977,6 +984,8 @@ pub struct EntryUseTokenV1 {
     slot: std::sync::Arc<dyn std::any::Any + Send + Sync>,
     entry_identity: usize,
     serial: u64,
+    registry_generation: Option<u64>,
+    billing: Option<crate::accounting::BillingSnapshotV1>,
 }
 
 impl std::fmt::Debug for EntryUseTokenV1 {
@@ -999,6 +1008,28 @@ impl EntryUseTokenV1 {
             slot,
             entry_identity: std::sync::Arc::as_ptr(entry) as usize,
             serial,
+            registry_generation: None,
+            billing: None,
+        }
+    }
+
+    #[must_use]
+    pub fn new_with_billing<T>(
+        slot: std::sync::Arc<T>,
+        entry: &std::sync::Arc<AgentEntry>,
+        serial: u64,
+        registry_generation: u64,
+        billing: crate::accounting::BillingSnapshotV1,
+    ) -> Self
+    where
+        T: std::any::Any + Send + Sync,
+    {
+        Self {
+            slot,
+            entry_identity: std::sync::Arc::as_ptr(entry) as usize,
+            serial,
+            registry_generation: Some(registry_generation),
+            billing: Some(billing),
         }
     }
 
@@ -1014,12 +1045,37 @@ impl EntryUseTokenV1 {
     pub fn matches_entry(&self, entry: &std::sync::Arc<AgentEntry>) -> bool {
         self.entry_identity == std::sync::Arc::as_ptr(entry) as usize
     }
+
+    #[must_use]
+    pub fn billing_snapshot(&self) -> Option<&crate::accounting::BillingSnapshotV1> {
+        self.billing.as_ref()
+    }
+
+    /// Registry generation captured atomically with this exact bound entry (Issue #212).
+    #[must_use]
+    pub fn registry_generation(&self) -> Option<u64> {
+        self.registry_generation
+    }
 }
 
 pub struct BoundEntryUseV1 {
     pub entry: std::sync::Arc<AgentEntry>,
     pub lease: Box<dyn Lease>,
     pub use_token: EntryUseTokenV1,
+}
+
+impl BoundEntryUseV1 {
+    /// Billing snapshot captured atomically with this exact bound entry generation (Issue #212).
+    #[must_use]
+    pub fn billing_snapshot(&self) -> Option<&crate::accounting::BillingSnapshotV1> {
+        self.use_token.billing_snapshot()
+    }
+
+    /// Registry generation captured atomically with this exact bound entry (Issue #212).
+    #[must_use]
+    pub fn registry_generation(&self) -> Option<u64> {
+        self.use_token.registry_generation()
+    }
 }
 
 impl std::fmt::Debug for BoundEntryUseV1 {
@@ -1072,6 +1128,56 @@ pub trait AgentRegistry: Send + Sync {
         _observer: std::sync::Arc<dyn DiagnosticObserver>,
     ) -> Result<std::sync::Arc<dyn AgentBackend>, BridgeError> {
         Err(BridgeError::BindUnsupported)
+    }
+    /// Resolve the default backend owned by the exact slot already captured in `bound`, without
+    /// re-reading mutable registry state (Issue #212). Compatibility registries without bound
+    /// slots fall back to `resolve_observed`.
+    async fn resolve_bound_entry(
+        &self,
+        bound: &BoundEntryUseV1,
+        observer: std::sync::Arc<dyn DiagnosticObserver>,
+    ) -> Result<Resolved, BridgeError> {
+        self.resolve_observed(&bound.entry.id, observer).await
+    }
+    /// Capture the billing snapshot paired with a live retained `lease` in one atomic registry
+    /// state load. Returns `Err(BridgeError::SessionExpired)` if `lease` has been retired or
+    /// replaced by a new slot generation; config-only reloads that retain the same slot succeed
+    /// with the new billing mapping (Issue #212).
+    fn billing_snapshot_for_lease(
+        &self,
+        _agent: &crate::ids::AgentId,
+        lease: &dyn Lease,
+    ) -> Result<Option<crate::accounting::BillingSnapshotV1>, BridgeError> {
+        if lease.is_retired() {
+            return Err(BridgeError::SessionExpired);
+        }
+        Ok(None)
+    }
+    /// Atomically read both the current entry and billing snapshot paired with a live retained
+    /// `lease` from ONE immutable registry state load (Issue #212). Prevents config-only reload
+    /// skew between `claim.entry` and `claim.billing`.
+    fn entry_and_billing_for_lease(
+        &self,
+        agent: &crate::ids::AgentId,
+        lease: &dyn Lease,
+    ) -> Result<
+        (
+            Option<std::sync::Arc<AgentEntry>>,
+            Option<crate::accounting::BillingSnapshotV1>,
+        ),
+        BridgeError,
+    > {
+        let billing = self.billing_snapshot_for_lease(agent, lease)?;
+        Ok((self.entry_snapshot(agent), billing))
+    }
+    /// Retire ONLY the exact slot captured in `bound`, without touching a healthy replacement
+    /// slot installed by a concurrent reload (Issue #212).
+    async fn invalidate_bound_entry(&self, bound: &BoundEntryUseV1) {
+        self.invalidate(&bound.entry.id).await;
+    }
+    /// Current billing snapshot from this registry, when backed by atomic registry snapshots.
+    fn billing_snapshot(&self) -> Option<crate::accounting::BillingSnapshotV1> {
+        None
     }
     /// Retire only the exact backend subslot selected by this bound use. Compatibility registries
     /// have no bound subslots and intentionally do nothing.

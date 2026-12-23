@@ -1443,3 +1443,368 @@ async fn governance_amendment_prior_day_unreserved_dispatch() {
         .unwrap();
     admitted(admission(&store, Some(&p), &b).await);
 }
+
+#[tokio::test]
+async fn resolved_raw_model_recorded_without_mutating_effective_model_or_billing_key() {
+    use bridge_core::accounting_backend::AccountingBackendV1;
+    use bridge_core::catalog::AgentCaps;
+    use bridge_core::domain::Part;
+    use bridge_core::error::BridgeError;
+    use bridge_core::ports::{AgentBackend, BackendResourceFlightV1, BackendStream, Update};
+    use std::collections::VecDeque;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct VecStream(VecDeque<Result<Update, BridgeError>>);
+    impl bridge_core::ports::Stream for VecStream {
+        type Item = Result<Update, BridgeError>;
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.0.pop_front())
+        }
+    }
+
+    struct CatalogStubBackend {
+        raw_model: Option<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentBackend for CatalogStubBackend {
+        async fn prompt(
+            &self,
+            _session: &SessionId,
+            _parts: Vec<Part>,
+        ) -> Result<BackendStream, BridgeError> {
+            Ok(Box::pin(VecStream(VecDeque::from(vec![
+                Ok(Update::Usage(tokens())),
+                Ok(Update::done("end_turn")),
+            ]))))
+        }
+        async fn cancel(&self, _session: &SessionId) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        fn resource_flight_v1(&self) -> Result<BackendResourceFlightV1, BridgeError> {
+            Ok(BackendResourceFlightV1::LegacyV2)
+        }
+        fn session_catalog(&self, _session: &SessionId) -> Option<AgentCaps> {
+            Some(AgentCaps {
+                current_model: self.raw_model.clone(),
+                ..Default::default()
+            })
+        }
+        async fn retire(&self) -> Result<(), BridgeError> {
+            Ok(())
+        }
+    }
+
+    struct SelectorBilling;
+    impl BillingIdentityProviderV1 for SelectorBilling {
+        fn identity(&self, agent: &str, model: Option<&str>) -> Option<BillingIdentityV1> {
+            (agent == "claude" && model == Some("opus")).then(|| BillingIdentityV1 {
+                billing_mode: "subscription".into(),
+                account_group: "team-opus".into(),
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = path(&dir);
+    let store = Arc::new(SqliteStore::open(&db_path).unwrap());
+    let mut service = AccountingV1::new(store.clone());
+    service.billing = Some(Arc::new(SelectorBilling));
+
+    let load_row = |id: &str| -> UsageAttemptV1 {
+        let conn = rusqlite::Connection::open(usage_path(&db_path)).unwrap();
+        let raw: String = conn
+            .query_row(
+                "SELECT record_json FROM usage_attempts_v1 WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    };
+
+    // 1. Alias selector "opus" stays in effective_model + billing while adapter-confirmed
+    //    raw ID "default" is persisted in resolved_raw_model.
+    let owner = AttemptIdentity::initial().unwrap();
+    let attempt = service
+        .start(
+            &owner,
+            AttemptId::mint().unwrap(),
+            UsageAttributionV1 {
+                agent: "claude".into(),
+                effective_model: Some("opus".into()),
+                // Caller-supplied value must be cleared at start; only adapter catalog populates it.
+                resolved_raw_model: Some("caller-forged".into()),
+                attempt_kind: "direct".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let attempt_id = attempt.id().to_owned();
+    let backend = AccountingBackendV1::new(Arc::new(CatalogStubBackend {
+        raw_model: Some("default".into()),
+    }));
+    let session = SessionId::parse("sess-alias-1").unwrap();
+    let mut stream = backend
+        .prompt_accounted_v1(&session, vec![], attempt, None)
+        .await
+        .unwrap();
+    while let Some(item) = next(&mut stream).await {
+        let _ = item.unwrap();
+    }
+
+    let row = load_row(&attempt_id);
+    assert_eq!(row.id, attempt_id);
+    assert_eq!(row.attribution.effective_model.as_deref(), Some("opus"));
+    assert_eq!(
+        row.attribution.resolved_raw_model.as_deref(),
+        Some("default")
+    );
+    assert_eq!(
+        row.attribution.billing,
+        Some(BillingIdentityV1 {
+            billing_mode: "subscription".into(),
+            account_group: "team-opus".into(),
+        })
+    );
+    assert!(row.dispatched && row.finalized);
+
+    // Finalized row ignores any subsequent resolved_raw_model writes.
+    store
+        .update_usage_attempt_with_resolved_model_v1(&attempt_id, false, None, true, Some("other"))
+        .await
+        .unwrap();
+    let reloaded = load_row(&attempt_id);
+    assert_eq!(
+        reloaded.attribution.resolved_raw_model.as_deref(),
+        Some("default")
+    );
+
+    // Summarization continues to group and filter by frozen effective_model ("opus").
+    let summary = store
+        .usage_summary_v1(&UsageQueryV1 {
+            effective_model: Some("opus".into()),
+            group_by_agent: true,
+            group_by_model: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(summary.buckets.len(), 1);
+    assert_eq!(
+        summary.buckets[0].keys.effective_model.as_deref(),
+        Some("opus")
+    );
+
+    // 2. Legacy JSON without `resolved_raw_model` deserializes cleanly as None and omits the key.
+    let legacy_json = r#"{"id":"attempt-legacy","attribution":{"execution":null,"run_attempt":null,"node":null,"agent":"claude","effective_model":"opus","effective_effort":null,"effective_mode":null,"turn":null,"workflow":null,"attempt_kind":"direct","billing":null},"started_ms":1,"utc_day":0,"dispatched":true,"finalized":true,"usage":{"used":null,"size":null,"cost":null,"at_ms":1},"cost_invalid":false}"#;
+    let parsed: UsageAttemptV1 = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(parsed.attribution.resolved_raw_model, None);
+    let reencoded = serde_json::to_string(&parsed).unwrap();
+    assert!(!reencoded.contains("resolved_raw_model"));
+
+    // 3. `prompt_polled` path also records sanitized `resolved_raw_model`, while unsafe/secret/
+    //    path/oversized catalog values are rejected and never written to raw SQLite JSON.
+    let oversized = "m".repeat(300);
+    for unsafe_value in [
+        "sk-live-secret1234567890",
+        "Bearer my-secret-token",
+        "/Users/alice/private/model",
+        "bad\nmodel",
+        " model-with-space",
+        oversized.as_str(),
+    ] {
+        let attempt = service
+            .start(
+                &owner,
+                AttemptId::mint().unwrap(),
+                UsageAttributionV1 {
+                    agent: "claude".into(),
+                    effective_model: Some("opus".into()),
+                    attempt_kind: "direct".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let bad_id = attempt.id().to_owned();
+        let bad_backend = AccountingBackendV1::new(Arc::new(CatalogStubBackend {
+            raw_model: Some(unsafe_value.to_owned()),
+        }));
+        let mut stream = bad_backend
+            .prompt_accounted_v1(&session, vec![], attempt, None)
+            .await
+            .unwrap();
+        while let Some(item) = next(&mut stream).await {
+            let _ = item.unwrap();
+        }
+        // Direct store update must also reject unsafe values for defense in depth.
+        store
+            .update_usage_attempt_with_resolved_model_v1(
+                &bad_id,
+                false,
+                None,
+                true,
+                Some(unsafe_value),
+            )
+            .await
+            .unwrap();
+        let conn = rusqlite::Connection::open(usage_path(&db_path)).unwrap();
+        let raw_json: String = conn
+            .query_row(
+                "SELECT record_json FROM usage_attempts_v1 WHERE id=?1",
+                [&bad_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !raw_json.contains("resolved_raw_model") && !raw_json.contains(unsafe_value),
+            "unsafe catalog value {unsafe_value:?} leaked into SQLite JSON: {raw_json}"
+        );
+    }
+
+    // 4. `prompt_prepared_v1` with `with_provider_poll` (the `prompt_polled` path used by
+    //    workflows and served fallback) records adapter-confirmed raw model IDs.
+    let polled_observed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let polled_turn = bridge_core::translator::AccountingSelectionV1::new(
+        owner.clone(),
+        UsageAttributionV1 {
+            agent: "claude".into(),
+            effective_model: Some("opus".into()),
+            attempt_kind: "node".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .start(&service)
+    .await
+    .unwrap()
+    .with_provider_poll(polled_observed);
+    let polled_id = polled_turn.attribution().turn.clone().unwrap();
+    let polled_backend = AccountingBackendV1::new(Arc::new(CatalogStubBackend {
+        raw_model: Some("claude-opus-5-6".into()),
+    }));
+    let mut stream = polled_backend
+        .prompt_prepared_v1(&session, vec![], polled_turn.into_attempt(), None)
+        .await
+        .unwrap();
+    while let Some(item) = next(&mut stream).await {
+        let _ = item.unwrap();
+    }
+    let polled_row = load_row(&polled_id);
+    assert_eq!(
+        polled_row.attribution.effective_model.as_deref(),
+        Some("opus")
+    );
+    assert_eq!(
+        polled_row.attribution.resolved_raw_model.as_deref(),
+        Some("claude-opus-5-6")
+    );
+
+    // 5. Confirmed `resolved_raw_model` is persisted immediately on prompt open so a stream
+    //    error or premature EOF before Usage/Done still preserves attribution (without finalizing).
+    struct FailingStreamBackend {
+        raw_model: String,
+        emit_error: bool,
+    }
+    #[async_trait::async_trait]
+    impl AgentBackend for FailingStreamBackend {
+        async fn prompt(&self, _: &SessionId, _: Vec<Part>) -> Result<BackendStream, BridgeError> {
+            let items: Vec<Result<Update, BridgeError>> = if self.emit_error {
+                vec![
+                    Ok(Update::Text("partial".into())),
+                    Err(BridgeError::AgentTimedOut),
+                ]
+            } else {
+                vec![Ok(Update::Text("partial-eof".into()))]
+            };
+            Ok(Box::pin(VecStream(VecDeque::from(items))))
+        }
+        async fn cancel(&self, _: &SessionId) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        fn session_catalog(&self, _: &SessionId) -> Option<AgentCaps> {
+            Some(AgentCaps {
+                models: vec![self.raw_model.clone()],
+                current_model: Some(self.raw_model.clone()),
+                ..Default::default()
+            })
+        }
+        fn resource_flight_v1(&self) -> Result<BackendResourceFlightV1, BridgeError> {
+            Ok(BackendResourceFlightV1::LegacyV2)
+        }
+        async fn retire(&self) -> Result<(), BridgeError> {
+            Ok(())
+        }
+    }
+
+    for (emit_error, use_polled) in [(true, false), (false, false), (true, true), (false, true)] {
+        let backend = AccountingBackendV1::new(Arc::new(FailingStreamBackend {
+            raw_model: "claude-opus-5-6".into(),
+            emit_error,
+        }));
+        let (attempt_id, mut stream) = if use_polled {
+            let observed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let turn = bridge_core::translator::AccountingSelectionV1::new(
+                owner.clone(),
+                UsageAttributionV1 {
+                    agent: "claude".into(),
+                    effective_model: Some("opus".into()),
+                    attempt_kind: "node".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .start(&service)
+            .await
+            .unwrap()
+            .with_provider_poll(observed);
+            let id = turn.attribution().turn.clone().unwrap();
+            let s = backend
+                .prompt_prepared_v1(&session, vec![], turn.into_attempt(), None)
+                .await
+                .unwrap();
+            (id, s)
+        } else {
+            let attempt = service
+                .start(
+                    &owner,
+                    AttemptId::mint().unwrap(),
+                    UsageAttributionV1 {
+                        agent: "claude".into(),
+                        effective_model: Some("opus".into()),
+                        attempt_kind: "direct".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let id = attempt.id().to_owned();
+            let s = backend
+                .prompt_accounted_v1(&session, vec![], attempt, None)
+                .await
+                .unwrap();
+            (id, s)
+        };
+        let mut saw_err = false;
+        while let Some(item) = next(&mut stream).await {
+            if item.is_err() {
+                saw_err = true;
+            }
+        }
+        assert!(
+            saw_err,
+            "stream must fail (emit_error={emit_error}, use_polled={use_polled})"
+        );
+        let row = load_row(&attempt_id);
+        assert!(row.dispatched, "prompt was dispatched");
+        assert!(!row.finalized, "stream failed before Done so not finalized");
+        assert_eq!(
+            row.attribution.resolved_raw_model.as_deref(),
+            Some("claude-opus-5-6"),
+            "resolved_raw_model must persist before stream error/EOF (emit_error={emit_error}, use_polled={use_polled})"
+        );
+    }
+}

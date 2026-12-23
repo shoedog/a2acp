@@ -70,7 +70,26 @@ impl AccountingBackendV1 {
         };
         let disconnect = attempt.take_disconnect_signal();
         match result {
-            Ok(stream) => Ok(capture(stream, attempt, disconnect)),
+            Ok(stream) => {
+                let resolved_raw_model = self
+                    .inner
+                    .session_catalog(session)
+                    .and_then(|caps| caps.current_model)
+                    .and_then(|raw| {
+                        crate::accounting::sanitize_resolved_raw_model(&raw).map(str::to_owned)
+                    });
+                if let Some(model) = resolved_raw_model.as_deref() {
+                    if let Err(error) = attempt
+                        .update_with_resolved_model(false, None, false, Some(model))
+                        .await
+                    {
+                        let mut failure = AccountingFailureV1::from(error.clone());
+                        failure.persistence = Some(error);
+                        return Err(failure);
+                    }
+                }
+                Ok(capture(stream, attempt, disconnect, resolved_raw_model))
+            }
             Err(error) => {
                 let mut failure = AccountingFailureV1::prompt_open_failure(error);
                 if !observed.load(std::sync::atomic::Ordering::Acquire) {
@@ -159,7 +178,20 @@ impl AgentBackend for AccountingBackendV1 {
         };
         // Errors can follow acceptance; only Done affirms provider settlement.
         let disconnect = attempt.take_disconnect_signal();
-        Ok(capture(result?, attempt, disconnect))
+        let stream = result?;
+        let resolved_raw_model = self
+            .inner
+            .session_catalog(session)
+            .and_then(|caps| caps.current_model)
+            .and_then(|raw| {
+                crate::accounting::sanitize_resolved_raw_model(&raw).map(str::to_owned)
+            });
+        if let Some(model) = resolved_raw_model.as_deref() {
+            attempt
+                .update_with_resolved_model(false, None, false, Some(model))
+                .await?;
+        }
+        Ok(capture(stream, attempt, disconnect, resolved_raw_model))
     }
     async fn cancel(&self, session: &SessionId) -> Result<(), BridgeError> {
         self.inner.cancel(session).await
@@ -303,6 +335,7 @@ fn capture(
     mut stream: BackendStream,
     attempt: PreparedUsageAttemptV1,
     disconnect: Option<crate::translator::DisconnectDrainSignal>,
+    resolved_raw_model: Option<String>,
 ) -> BackendStream {
     if let Some(sig) = &disconnect {
         sig.mark_prompt_opened();
@@ -322,9 +355,25 @@ fn capture(
                 }
             };
             match &item {
-                Ok(Update::Usage(usage)) => attempt.update(false, Some(usage.clone()), false).await?,
+                Ok(Update::Usage(usage)) => {
+                    attempt
+                        .update_with_resolved_model(
+                            false,
+                            Some(usage.clone()),
+                            false,
+                            resolved_raw_model.as_deref(),
+                        )
+                        .await?;
+                }
                 Ok(Update::Done { .. }) => {
-                    attempt.update(false, None, true).await?;
+                    attempt
+                        .update_with_resolved_model(
+                            false,
+                            None,
+                            true,
+                            resolved_raw_model.as_deref(),
+                        )
+                        .await?;
                     yield item?;
                     return;
                 }

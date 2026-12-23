@@ -2817,12 +2817,25 @@ impl RegistryConfig {
     }
 }
 
+enum BillingProviderInner {
+    Static(std::sync::RwLock<Vec<bridge_core::routing::BillingIdentityV1>>),
+    Registry(std::sync::Arc<bridge_registry::registry::Registry>),
+}
+
 /// Shared by one-shot accounting and serve. Each lookup copies an identity; existing
 /// attempts therefore retain their generation even when this provider is reloaded.
-pub struct BillingProviderV1(std::sync::RwLock<Vec<bridge_core::routing::BillingIdentityV1>>);
+/// In `serve`, backed directly by the live `Registry` so billing identities and registry
+/// slots/entries publish in a single atomic `ArcSwap::store` (Issue #212).
+pub struct BillingProviderV1(BillingProviderInner);
 impl BillingProviderV1 {
     pub fn new(identities: Vec<bridge_core::routing::BillingIdentityV1>) -> Self {
-        Self(std::sync::RwLock::new(identities))
+        Self(BillingProviderInner::Static(std::sync::RwLock::new(
+            identities,
+        )))
+    }
+
+    pub fn from_registry(registry: std::sync::Arc<bridge_registry::registry::Registry>) -> Self {
+        Self(BillingProviderInner::Registry(registry))
     }
 
     pub async fn apply(
@@ -2830,20 +2843,25 @@ impl BillingProviderV1 {
         registry: &dyn bridge_core::ports::AgentRegistry,
         snapshot: RegistrySnapshot,
     ) -> Result<(), bridge_core::error::BridgeError> {
-        let mut identities = snapshot.billing_identities.clone();
-        let mut apply = registry.apply(snapshot);
-        // Serialize billing lookups with each apply poll. No lock crosses an await:
-        // pending leaves the old generation, success publishes both before unlocking,
-        // and validation failure retains both. Registry apply publishes in one poll.
-        futures::future::poll_fn(|cx| {
-            let mut current = self.0.write().unwrap();
-            let result = std::future::Future::poll(apply.as_mut(), cx);
-            if matches!(result, std::task::Poll::Ready(Ok(()))) {
-                *current = std::mem::take(&mut identities);
+        match &self.0 {
+            BillingProviderInner::Registry(_) => registry.apply(snapshot).await,
+            BillingProviderInner::Static(lock) => {
+                let mut identities = snapshot.billing_identities.clone();
+                let mut apply = registry.apply(snapshot);
+                // Serialize billing lookups with each apply poll. No lock crosses an await:
+                // pending leaves the old generation, success publishes both before unlocking,
+                // and validation failure retains both. Registry apply publishes in one poll.
+                futures::future::poll_fn(|cx| {
+                    let mut current = lock.write().unwrap();
+                    let result = std::future::Future::poll(apply.as_mut(), cx);
+                    if matches!(result, std::task::Poll::Ready(Ok(()))) {
+                        *current = std::mem::take(&mut identities);
+                    }
+                    result
+                })
+                .await
             }
-            result
-        })
-        .await
+        }
     }
 }
 impl bridge_core::accounting::BillingIdentityProviderV1 for BillingProviderV1 {
@@ -2852,18 +2870,33 @@ impl bridge_core::accounting::BillingIdentityProviderV1 for BillingProviderV1 {
         agent: &str,
         model: Option<&str>,
     ) -> Option<bridge_core::accounting::BillingIdentityV1> {
-        let identities = self.0.read().unwrap();
-        let identity = identities.iter().find(|identity| {
-            identity.agent.as_str() == agent && Some(identity.effective_model.as_str()) == model
-        })?;
-        Some(bridge_core::accounting::BillingIdentityV1 {
-            account_group: identity.account_group.clone(),
-            billing_mode: match identity.billing_mode {
-                bridge_core::routing::BillingModeV1::Metered => "metered",
-                bridge_core::routing::BillingModeV1::Subscription => "subscription",
+        match &self.0 {
+            BillingProviderInner::Registry(registry) => {
+                use bridge_core::ports::AgentRegistry;
+                registry
+                    .billing_snapshot()
+                    .and_then(|snap| snap.identity(agent, model))
             }
-            .into(),
-        })
+            BillingProviderInner::Static(lock) => {
+                let identities = lock.read().unwrap();
+                let identity = identities.iter().find(|identity| {
+                    identity.agent.as_str() == agent
+                        && Some(identity.effective_model.as_str()) == model
+                })?;
+                Some(bridge_core::accounting::BillingIdentityV1 {
+                    account_group: identity.account_group.clone(),
+                    billing_mode: match identity.billing_mode {
+                        bridge_core::routing::BillingModeV1::Metered => "metered",
+                        bridge_core::routing::BillingModeV1::Subscription => "subscription",
+                    }
+                    .into(),
+                })
+            }
+        }
+    }
+
+    fn accepts_registry_snapshot(&self) -> bool {
+        matches!(self.0, BillingProviderInner::Registry(_))
     }
 }
 
@@ -3634,109 +3667,119 @@ billing_mode = "metered"
         };
         use bridge_store::sqlite::SqliteStore;
         use std::sync::Arc;
-        for invalid in [None, Some("mapping"), Some("registry")] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("config.toml");
-            std::fs::write(&path, PROVIDER_CHAINS).unwrap();
-            let source = FileConfigSource::new(&path);
-            let initial = source.load().await.unwrap();
-            let billing = Arc::new(BillingProviderV1::new(initial.billing_identities.clone()));
-            let registry = bridge_registry::registry::Registry::new(
-                initial,
-                Arc::new(|_| panic!("billing must not probe providers")),
-            )
-            .unwrap();
-            let store_path = dir.path().join("tasks.sqlite");
-            let store = Arc::new(SqliteStore::open_shared_history(&store_path).unwrap());
-            let accounting = AccountingV1 {
-                billing: Some(billing.clone()),
-                ..AccountingV1::new(store.clone())
-            };
-            let owner = AttemptIdentity::initial().unwrap();
-            let attribution = UsageAttributionV1 {
-                agent: "source".into(),
-                effective_model: Some("model-a".into()),
-                ..Default::default()
-            };
-            let old = AccountingSelectionV1::new(owner.clone(), attribution.clone())
-                .unwrap()
-                .start(&accounting)
-                .await
-                .unwrap();
-            let old_attribution = old.attribution().clone();
-            assert_eq!(
-                old_attribution.billing.as_ref().unwrap().account_group,
-                "platform"
-            );
-            // Change the spawn-frozen credential policy and billing mapping in one file generation.
-            let mut changed = PROVIDER_CHAINS
-                .replace("account_group = \"platform\"", "account_group = \"B\"")
-                .replacen(
-                    "cmd = \"codex-acp\"",
-                    "cmd = \"codex-acp\"\nauth_method = \"credential-B\"",
-                    1,
+        for registry_backed in [false, true] {
+            for invalid in [None, Some("mapping"), Some("registry")] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("config.toml");
+                std::fs::write(&path, PROVIDER_CHAINS).unwrap();
+                let source = FileConfigSource::new(&path);
+                let initial = source.load().await.unwrap();
+                let initial_identities = initial.billing_identities.clone();
+                let registry = Arc::new(
+                    bridge_registry::registry::Registry::new(
+                        initial,
+                        Arc::new(|_| panic!("billing must not probe providers")),
+                    )
+                    .unwrap(),
                 );
-            match invalid {
-                Some("mapping") => {
-                    changed = changed.replace("agent = \"source\"", "agent = \"missing\"")
-                }
-                Some("registry") => {
-                    changed = changed.replace("default = \"source\"", "default = \"missing\"")
-                }
-                _ => {}
-            }
-            std::fs::write(&path, changed).unwrap();
-            // This is the same loader and apply pair used by serve's watch/reconcile loop.
-            if let Some(snapshot) = FileConfigSource::try_load(&path).await {
-                assert_eq!(
-                    billing.apply(&registry, snapshot).await.is_err(),
-                    invalid.is_some()
-                );
-            } else {
-                assert_eq!(invalid, Some("mapping"));
-            }
-            let next = AccountingSelectionV1::new(owner, attribution)
-                .unwrap()
-                .start(&accounting)
-                .await
-                .unwrap();
-            let next_attribution = next.attribution().clone();
-            let group = &next_attribution.billing.as_ref().unwrap().account_group;
-            assert_eq!(group, if invalid.is_none() { "B" } else { "platform" });
-            assert_eq!(old.attribution(), &old_attribution);
-            old.into_attempt().preparation_failed().await.unwrap();
-            next.into_attempt().preparation_failed().await.unwrap();
-            let entry = bridge_core::ports::AgentRegistry::entry_snapshot(
-                &registry,
-                &AgentId::parse("source").unwrap(),
-            )
-            .unwrap();
-            assert_eq!(
-                entry.auth_method.as_deref(),
-                invalid.is_none().then_some("credential-B")
-            );
-            drop(accounting);
-            drop(store);
-            let conn = rusqlite::Connection::open_with_flags(
-                dir.path().join("tasks.sqlite.usage-v1.sqlite"),
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .unwrap();
-            let rows: Vec<UsageAttemptV1> = conn
-                .prepare("SELECT record_json FROM usage_attempts_v1")
-                .unwrap()
-                .query_map([], |r| r.get::<_, String>(0))
-                .unwrap()
-                .map(|r| serde_json::from_str(&r.unwrap()).unwrap())
-                .collect();
-            assert_eq!(rows.len(), 2);
-            for expected in [old_attribution, next_attribution] {
-                let row = rows
-                    .iter()
-                    .find(|r| r.attribution.turn == expected.turn)
+                let billing = Arc::new(if registry_backed {
+                    BillingProviderV1::from_registry(Arc::clone(&registry))
+                } else {
+                    BillingProviderV1::new(initial_identities)
+                });
+                assert_eq!(billing.accepts_registry_snapshot(), registry_backed);
+                let store_path = dir.path().join("tasks.sqlite");
+                let store = Arc::new(SqliteStore::open_shared_history(&store_path).unwrap());
+                let accounting = AccountingV1 {
+                    billing: Some(billing.clone()),
+                    ..AccountingV1::new(store.clone())
+                };
+                let owner = AttemptIdentity::initial().unwrap();
+                let attribution = UsageAttributionV1 {
+                    agent: "source".into(),
+                    effective_model: Some("model-a".into()),
+                    ..Default::default()
+                };
+                let old = AccountingSelectionV1::new(owner.clone(), attribution.clone())
+                    .unwrap()
+                    .start(&accounting)
+                    .await
                     .unwrap();
-                assert_eq!(row.attribution, expected);
-                assert!(row.finalized);
+                let old_attribution = old.attribution().clone();
+                assert_eq!(
+                    old_attribution.billing.as_ref().unwrap().account_group,
+                    "platform"
+                );
+                // Change the spawn-frozen credential policy and billing mapping in one file generation.
+                let mut changed = PROVIDER_CHAINS
+                    .replace("account_group = \"platform\"", "account_group = \"B\"")
+                    .replacen(
+                        "cmd = \"codex-acp\"",
+                        "cmd = \"codex-acp\"\nauth_method = \"credential-B\"",
+                        1,
+                    );
+                match invalid {
+                    Some("mapping") => {
+                        changed = changed.replace("agent = \"source\"", "agent = \"missing\"")
+                    }
+                    Some("registry") => {
+                        changed = changed.replace("default = \"source\"", "default = \"missing\"")
+                    }
+                    _ => {}
+                }
+                std::fs::write(&path, changed).unwrap();
+                // This is the same loader and apply pair used by serve's watch/reconcile loop.
+                if let Some(snapshot) = FileConfigSource::try_load(&path).await {
+                    assert_eq!(
+                        billing.apply(registry.as_ref(), snapshot).await.is_err(),
+                        invalid.is_some()
+                    );
+                } else {
+                    assert_eq!(invalid, Some("mapping"));
+                }
+                let next = AccountingSelectionV1::new(owner, attribution)
+                    .unwrap()
+                    .start(&accounting)
+                    .await
+                    .unwrap();
+                let next_attribution = next.attribution().clone();
+                let group = &next_attribution.billing.as_ref().unwrap().account_group;
+                assert_eq!(group, if invalid.is_none() { "B" } else { "platform" });
+                assert_eq!(old.attribution(), &old_attribution);
+                old.into_attempt().preparation_failed().await.unwrap();
+                next.into_attempt().preparation_failed().await.unwrap();
+                let entry = bridge_core::ports::AgentRegistry::entry_snapshot(
+                    registry.as_ref(),
+                    &AgentId::parse("source").unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    entry.auth_method.as_deref(),
+                    invalid.is_none().then_some("credential-B")
+                );
+                drop(accounting);
+                drop(store);
+                let conn = rusqlite::Connection::open_with_flags(
+                    dir.path().join("tasks.sqlite.usage-v1.sqlite"),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap();
+                let rows: Vec<UsageAttemptV1> = conn
+                    .prepare("SELECT record_json FROM usage_attempts_v1")
+                    .unwrap()
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .map(|r| serde_json::from_str(&r.unwrap()).unwrap())
+                    .collect();
+                assert_eq!(rows.len(), 2);
+                for expected in [old_attribution, next_attribution] {
+                    let row = rows
+                        .iter()
+                        .find(|r| r.attribution.turn == expected.turn)
+                        .unwrap();
+                    assert_eq!(row.attribution, expected);
+                    assert!(row.finalized);
+                }
             }
         }
     }

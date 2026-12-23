@@ -2099,3 +2099,1366 @@ async fn c2_selected_replacement_has_fresh_exact_admission_and_cannot_reuse_sour
         );
     }
 }
+
+#[tokio::test]
+async fn workflow_bound_and_legacy_accounting_never_skew_across_replacing_reload() {
+    use bridge_core::accounting::{AccountingV1, BillingIdentityProviderV1, UsageAttemptV1};
+    use bridge_core::domain::{AgentEntry, AgentKind, Part, RegistrySnapshot};
+    use bridge_core::error::BridgeError;
+    use bridge_core::harvest::*;
+    use bridge_core::ids::{AgentId, NodeId, OperationId, SessionId, TaskId};
+    use bridge_core::ports::{
+        AgentBackend, AgentRegistry, BackendResourceFlightV1, BackendStream, Update,
+    };
+    use bridge_core::routing::{BillingIdentityV1, BillingModeV1};
+    use bridge_core::task_store::{
+        ResumeClaim, TaskProgressSnapshot, TaskRecord, TaskRecordStatus, TaskStore,
+    };
+    use bridge_registry::registry::Registry;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    struct GenerationBackend {
+        tag: &'static str,
+        executed: Arc<Mutex<Vec<&'static str>>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentBackend for GenerationBackend {
+        async fn prompt(&self, _: &SessionId, _: Vec<Part>) -> Result<BackendStream, BridgeError> {
+            self.executed.lock().unwrap().push(self.tag);
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(Update::Text(format!("from-{}", self.tag))),
+                Ok(Update::done("end_turn")),
+            ])))
+        }
+        async fn cancel(&self, _: &SessionId) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        async fn configure_bound_session(
+            &self,
+            _: &SessionId,
+            _: &bridge_core::execution_policy::BoundSessionSpecV1,
+        ) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        fn resource_flight_v1(&self) -> Result<BackendResourceFlightV1, BridgeError> {
+            Ok(BackendResourceFlightV1::LegacyV2)
+        }
+        async fn retire(&self) -> Result<(), BridgeError> {
+            Ok(())
+        }
+    }
+
+    struct RegistryBackedBilling(Arc<Registry>);
+    impl BillingIdentityProviderV1 for RegistryBackedBilling {
+        fn identity(
+            &self,
+            agent: &str,
+            model: Option<&str>,
+        ) -> Option<bridge_core::accounting::BillingIdentityV1> {
+            self.0
+                .billing_snapshot()
+                .and_then(|snap| snap.identity(agent, model))
+        }
+        fn accepts_registry_snapshot(&self) -> bool {
+            true
+        }
+    }
+
+    /// Triggers a replacing reload BEFORE or AFTER `start_usage_attempt_v1` to cover both
+    /// forward (accounting-prep then reload then resolve) and reverse (bind then reload then
+    /// accounting-prep then resolve_bound) interleavings from Issue #212.
+    struct ReloadOnStartStore {
+        inner: Arc<bridge_store::sqlite::SqliteStore>,
+        registry: Arc<Registry>,
+        next_snapshot: Mutex<Option<RegistrySnapshot>>,
+        reload_before_start: bool,
+        armed: AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl HarvestAuditStore for ReloadOnStartStore {
+        async fn commit_bundle(
+            &self,
+            _raw: HarvestRawRecordV1,
+            _decision: HarvestSanitizationDecisionV1,
+        ) -> Result<HarvestAuditCommit, HarvestAuditStoreError> {
+            unreachable!()
+        }
+        async fn get_by_audit_id(
+            &self,
+            _audit_id: &str,
+        ) -> Result<Option<HarvestAuditBundleV1>, HarvestAuditStoreError> {
+            unreachable!()
+        }
+        async fn get_by_attempt_key(
+            &self,
+            _run_id: &str,
+            _node_id: &str,
+            _attempt_id: u32,
+            _turn_id: &str,
+        ) -> Result<Option<HarvestAuditBundleV1>, HarvestAuditStoreError> {
+            unreachable!()
+        }
+        async fn list_by_task_id(
+            &self,
+            _task_id: &str,
+            _after_audit_id: Option<&str>,
+            _limit: u32,
+        ) -> Result<Vec<HarvestAuditBundleV1>, HarvestAuditStoreError> {
+            unreachable!()
+        }
+    }
+    #[async_trait::async_trait]
+    impl TaskStore for ReloadOnStartStore {
+        async fn start_usage_attempt_v1(&self, row: &UsageAttemptV1) -> Result<(), BridgeError> {
+            if self.reload_before_start && self.armed.swap(false, Ordering::SeqCst) {
+                let snap = self.next_snapshot.lock().unwrap().take();
+                if let Some(snap) = snap {
+                    self.registry.apply(snap).await.unwrap();
+                }
+            }
+            self.inner.start_usage_attempt_v1(row).await?;
+            if !self.reload_before_start && self.armed.swap(false, Ordering::SeqCst) {
+                let snap = self.next_snapshot.lock().unwrap().take();
+                if let Some(snap) = snap {
+                    self.registry.apply(snap).await.unwrap();
+                }
+            }
+            Ok(())
+        }
+        async fn update_usage_attempt_v1(
+            &self,
+            id: &str,
+            dispatched: bool,
+            usage: Option<bridge_core::orch::UsageSnapshot>,
+            finalized: bool,
+        ) -> Result<(), BridgeError> {
+            self.inner
+                .update_usage_attempt_v1(id, dispatched, usage, finalized)
+                .await
+        }
+        async fn update_usage_attempt_with_resolved_model_v1(
+            &self,
+            id: &str,
+            dispatched: bool,
+            usage: Option<bridge_core::orch::UsageSnapshot>,
+            finalized: bool,
+            resolved_raw_model: Option<&str>,
+        ) -> Result<(), BridgeError> {
+            self.inner
+                .update_usage_attempt_with_resolved_model_v1(
+                    id,
+                    dispatched,
+                    usage,
+                    finalized,
+                    resolved_raw_model,
+                )
+                .await
+        }
+        async fn usage_summary_v1(
+            &self,
+            query: &bridge_core::accounting::UsageQueryV1,
+        ) -> Result<bridge_core::accounting::UsageSummaryV1, BridgeError> {
+            self.inner.usage_summary_v1(query).await
+        }
+        async fn create(&self, _rec: &TaskRecord) -> Result<(), BridgeError> {
+            unreachable!()
+        }
+        async fn set_terminal(
+            &self,
+            _id: &TaskId,
+            _status: TaskRecordStatus,
+            _result: Option<&str>,
+            _error: Option<&str>,
+            _updated_ms: i64,
+        ) -> Result<(), BridgeError> {
+            unreachable!()
+        }
+        async fn get(&self, _id: &TaskId) -> Result<Option<TaskRecord>, BridgeError> {
+            unreachable!()
+        }
+        async fn list(&self, _limit: usize) -> Result<Vec<TaskRecord>, BridgeError> {
+            unreachable!()
+        }
+        async fn sweep_interrupted(&self, _updated_ms: i64) -> Result<u64, BridgeError> {
+            unreachable!()
+        }
+        async fn cancel_if_working(
+            &self,
+            _id: &TaskId,
+            _updated_ms: i64,
+        ) -> Result<bool, BridgeError> {
+            unreachable!()
+        }
+        async fn put_node_checkpoint(
+            &self,
+            _task: &TaskId,
+            _node: &NodeId,
+            _output: &str,
+            _ok: bool,
+            _ts: i64,
+        ) -> Result<(), BridgeError> {
+            unreachable!()
+        }
+        async fn node_checkpoints(
+            &self,
+            _task: &TaskId,
+        ) -> Result<
+            Vec<(
+                NodeId,
+                String,
+                bool,
+                Option<bridge_core::orch::UsageSnapshot>,
+            )>,
+            BridgeError,
+        > {
+            unreachable!()
+        }
+        async fn claim_resume_attempt(
+            &self,
+            _task: &TaskId,
+            _cap: u32,
+            _now_ms: i64,
+        ) -> Result<ResumeClaim, BridgeError> {
+            unreachable!()
+        }
+        async fn working_tasks(&self) -> Result<Vec<TaskRecord>, BridgeError> {
+            unreachable!()
+        }
+        async fn record_node_started(
+            &self,
+            _task: &TaskId,
+            _node: &NodeId,
+            _operation_id: &OperationId,
+            _ts: i64,
+        ) -> Result<i64, BridgeError> {
+            unreachable!()
+        }
+        async fn put_node_checkpoint_sequenced(
+            &self,
+            _task: &TaskId,
+            _node: &NodeId,
+            _operation_id: &OperationId,
+            _output: &str,
+            _ok: bool,
+            _ts: i64,
+            _usage: Option<&bridge_core::orch::UsageSnapshot>,
+        ) -> Result<i64, BridgeError> {
+            unreachable!()
+        }
+        async fn set_terminal_sequenced(
+            &self,
+            _task: &TaskId,
+            _operation_id: &OperationId,
+            _status: TaskRecordStatus,
+            _result: Option<&str>,
+            _error: Option<&str>,
+            _ts: i64,
+        ) -> Result<i64, BridgeError> {
+            unreachable!()
+        }
+        async fn journal_from(
+            &self,
+            _task: &TaskId,
+            _after_seq: i64,
+        ) -> Result<Vec<bridge_core::orch::OrchEvent>, BridgeError> {
+            unreachable!()
+        }
+        async fn progress_snapshot(
+            &self,
+            _task: &TaskId,
+        ) -> Result<TaskProgressSnapshot, BridgeError> {
+            unreachable!()
+        }
+    }
+
+    let make_snap = |auth: &str, group: &str, cwd: &std::path::Path| {
+        let agent_id = AgentId::parse("agent").unwrap();
+        let e = AgentEntry {
+            id: agent_id.clone(),
+            cmd: Some("bin".into()),
+            base_url: None,
+            api_key_env: None,
+            args: vec![],
+            kind: AgentKind::Acp,
+            model_provider: None,
+            model: Some("m".into()),
+            effort: None,
+            mode: None,
+            preflight: false,
+            fallback_models: vec![],
+            cwd: Some(cwd.to_str().unwrap().to_owned()),
+            session_cwd: None,
+            sandbox: None,
+            watchdog: None,
+            liveness: None,
+            auth_method: Some(auth.into()),
+            pre_authenticated: false,
+            host_fallback_eligible: false,
+            rename_new_sessions: false,
+            name: Some("agent".into()),
+            description: None,
+            tags: vec![],
+            version: None,
+            mcp: vec![],
+            mcp_delivery: Default::default(),
+            extensions: Default::default(),
+        };
+        RegistrySnapshot {
+            default: agent_id.clone(),
+            entries: vec![e],
+            allowed_cmds: vec!["bin".into()],
+            billing_identities: vec![BillingIdentityV1 {
+                agent: agent_id,
+                effective_model: "m".into(),
+                billing_mode: BillingModeV1::Metered,
+                account_group: group.into(),
+            }],
+        }
+    };
+
+    let single_node_graph: Arc<WorkflowGraph> = Arc::new(
+        serde_json::from_value(serde_json::json!({
+            "id": "reload_check",
+            "nodes": [
+                {"id":"step1", "agent":"agent", "model":"m", "prompt_template":"{{input}}", "inputs":[]}
+            ]
+        }))
+        .unwrap(),
+    );
+
+    // Cover Legacy V1 (reload after start) and V2 Bound (both reload after start AND reverse
+    // interleaving where reload lands right after bind_frozen_entry before start_usage_attempt_v1).
+    for (bound_v2, reload_before_start) in [(false, false), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("tasks.sqlite");
+        let sqlite = Arc::new(bridge_store::sqlite::SqliteStore::open(&db_path).unwrap());
+        let executed = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let spawn: bridge_registry::registry::BoundObservedSpawnFn = {
+            let executed = Arc::clone(&executed);
+            Arc::new(move |entry, _, _| {
+                let tag: &'static str = match entry.auth_method.as_deref() {
+                    Some("auth-a") => "gen-a",
+                    Some("auth-b") => "gen-b",
+                    _ => "other",
+                };
+                let executed = Arc::clone(&executed);
+                Box::pin(async move {
+                    Ok(Arc::new(GenerationBackend { tag, executed }) as Arc<dyn AgentBackend>)
+                })
+            })
+        };
+        let registry = Arc::new(
+            Registry::new_bound_observed(make_snap("auth-a", "acct-a", dir.path()), spawn).unwrap(),
+        );
+        let store = Arc::new(ReloadOnStartStore {
+            inner: Arc::clone(&sqlite),
+            registry: Arc::clone(&registry),
+            next_snapshot: Mutex::new(Some(make_snap("auth-b", "acct-b", dir.path()))),
+            reload_before_start,
+            armed: AtomicBool::new(true),
+        });
+        let mut accounting = AccountingV1::new(store.clone());
+        accounting.billing = Some(Arc::new(RegistryBackedBilling(Arc::clone(&registry))));
+
+        let executor = WorkflowExecutor::new(registry.clone() as Arc<dyn AgentRegistry>);
+        let owner = AttemptIdentity::initial().unwrap();
+        let session_cwd =
+            bridge_core::session_cwd::SessionCwd::parse(dir.path().to_str().unwrap()).unwrap();
+        let run_ctx = WorkflowRunContext {
+            session_cwd: Some(session_cwd.clone()),
+            ..Default::default()
+        };
+        let mut diag_ctx = WorkflowDiagnosticContext::in_memory(run_ctx).with_accounting(
+            WorkflowAccountingInvocationV1::new(
+                accounting,
+                owner.clone(),
+                WorkflowId::parse("reload_check").unwrap(),
+            ),
+        );
+        if bound_v2 {
+            let admission = bridge_workflow::admission::WorkflowAdmissionV1::new(
+                registry.clone() as Arc<dyn AgentRegistry>,
+                Arc::new(bridge_workflow::admission::DirectWorkflowCheckoutPlannerV1),
+                session_cwd.clone(),
+                None,
+            );
+            let admitted = admission
+                .freeze(bridge_workflow::admission::WorkflowAdmissionRequestV1 {
+                    attempt_id: owner.attempt_id.clone(),
+                    graph: Arc::clone(&single_node_graph),
+                    requested_session_cwd: Some(session_cwd),
+                    policy_invocation: Default::default(),
+                    ledger_admission:
+                        bridge_core::execution_policy::LedgerAdmissionV1::HistoryLedgerAdmitted {
+                            kind:
+                                bridge_core::execution_policy::HistoryAllocationKindV1::Configured,
+                        },
+                    r2f1b: None,
+                })
+                .await
+                .unwrap();
+            diag_ctx = diag_ctx
+                .with_frozen_run_spec(admitted.run_spec, None)
+                .unwrap();
+        }
+
+        let events = executor
+            .run_with_diagnostic_context(
+                Arc::clone(&single_node_graph),
+                "hello".into(),
+                "run-1".into(),
+                CancellationToken::new(),
+                diag_ctx,
+            )
+            .collect::<Vec<_>>()
+            .await;
+        assert!(
+            events.iter().all(Result::is_ok),
+            "bound_v2={bound_v2} reload_before_start={reload_before_start}: {events:?}"
+        );
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev,
+                Ok(bridge_workflow::executor::WorkflowEvent::NodeFinished { ok: true, .. })
+            )),
+            "bound_v2={bound_v2} reload_before_start={reload_before_start}: node must succeed: {events:?}"
+        );
+        assert_eq!(
+            executed.lock().unwrap().as_slice(),
+            &["gen-a"],
+            "bound_v2={bound_v2} reload_before_start={reload_before_start}: must execute gen-a"
+        );
+
+        let conn =
+            rusqlite::Connection::open(db_path.with_extension("sqlite.usage-v1.sqlite")).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT record_json FROM usage_attempts_v1 ORDER BY rowid")
+            .unwrap();
+        let rows: Vec<bridge_core::accounting::UsageAttemptV1> = stmt
+            .query_map([], |r| {
+                let s: String = r.get(0)?;
+                Ok(serde_json::from_str(&s).unwrap())
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0]
+                .attribution
+                .billing
+                .as_ref()
+                .map(|b| b.account_group.as_str()),
+            Some("acct-a"),
+            "bound_v2={bound_v2} reload_before_start={reload_before_start}: gen-a execution must be billed to acct-a"
+        );
+    }
+}
+
+#[tokio::test]
+async fn legacy_workflow_preflight_substitution_keeps_bound_generation_across_reload() {
+    use bridge_core::accounting::{AccountingV1, BillingIdentityProviderV1, UsageAttemptV1};
+    use bridge_core::domain::{AgentEntry, AgentKind, Part, RegistrySnapshot, SessionSpec};
+    use bridge_core::error::BridgeError;
+    use bridge_core::harvest::*;
+    use bridge_core::ids::{AgentId, NodeId, OperationId, SessionId, TaskId};
+    use bridge_core::ports::{
+        AgentBackend, AgentRegistry, BackendResourceFlightV1, BackendStream, Update,
+    };
+    use bridge_core::routing::{BillingIdentityV1, BillingModeV1};
+    use bridge_core::task_store::{
+        ResumeClaim, TaskProgressSnapshot, TaskRecord, TaskRecordStatus, TaskStore,
+    };
+    use bridge_registry::registry::Registry;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    type ExecutedLog = Arc<Mutex<Vec<(&'static str, Option<String>)>>>;
+
+    struct PreflightGenBackend {
+        tag: &'static str,
+        executed: ExecutedLog,
+        stashed: Mutex<std::collections::HashMap<SessionId, Option<String>>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentBackend for PreflightGenBackend {
+        async fn configure_session(
+            &self,
+            session: &SessionId,
+            spec: &SessionSpec,
+        ) -> Result<(), BridgeError> {
+            if spec.config.model.as_deref() == Some("primary") {
+                return Err(BridgeError::ModelNotAvailable);
+            }
+            self.stashed
+                .lock()
+                .unwrap()
+                .insert(session.clone(), spec.config.model.clone());
+            Ok(())
+        }
+        async fn prompt(
+            &self,
+            session: &SessionId,
+            _: Vec<Part>,
+        ) -> Result<BackendStream, BridgeError> {
+            let model = self.stashed.lock().unwrap().get(session).cloned().flatten();
+            self.executed.lock().unwrap().push((self.tag, model));
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(Update::Text("PONG".into())),
+                Ok(Update::done("end_turn")),
+            ])))
+        }
+        async fn cancel(&self, _: &SessionId) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        fn resource_flight_v1(&self) -> Result<BackendResourceFlightV1, BridgeError> {
+            Ok(BackendResourceFlightV1::LegacyV2)
+        }
+        async fn retire(&self) -> Result<(), BridgeError> {
+            Ok(())
+        }
+    }
+
+    struct RegistryBackedBilling(Arc<Registry>);
+    impl BillingIdentityProviderV1 for RegistryBackedBilling {
+        fn identity(
+            &self,
+            agent: &str,
+            model: Option<&str>,
+        ) -> Option<bridge_core::accounting::BillingIdentityV1> {
+            self.0
+                .billing_snapshot()
+                .and_then(|snap| snap.identity(agent, model))
+        }
+        fn accepts_registry_snapshot(&self) -> bool {
+            true
+        }
+    }
+
+    struct ReloadOnNodeStartStore {
+        inner: Arc<bridge_store::sqlite::SqliteStore>,
+        registry: Arc<Registry>,
+        next_snapshot: Mutex<Option<RegistrySnapshot>>,
+        armed: AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl HarvestAuditStore for ReloadOnNodeStartStore {
+        async fn commit_bundle(
+            &self,
+            _: HarvestRawRecordV1,
+            _: HarvestSanitizationDecisionV1,
+        ) -> Result<HarvestAuditCommit, HarvestAuditStoreError> {
+            unreachable!()
+        }
+        async fn get_by_audit_id(
+            &self,
+            _: &str,
+        ) -> Result<Option<HarvestAuditBundleV1>, HarvestAuditStoreError> {
+            unreachable!()
+        }
+        async fn get_by_attempt_key(
+            &self,
+            _: &str,
+            _: &str,
+            _: u32,
+            _: &str,
+        ) -> Result<Option<HarvestAuditBundleV1>, HarvestAuditStoreError> {
+            unreachable!()
+        }
+        async fn list_by_task_id(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: u32,
+        ) -> Result<Vec<HarvestAuditBundleV1>, HarvestAuditStoreError> {
+            unreachable!()
+        }
+    }
+    #[async_trait::async_trait]
+    impl TaskStore for ReloadOnNodeStartStore {
+        async fn start_usage_attempt_v1(&self, row: &UsageAttemptV1) -> Result<(), BridgeError> {
+            self.inner.start_usage_attempt_v1(row).await?;
+            // Trigger replacing reload right after the main node attempt starts (after preflight
+            // substitution selected "fallback"), before resolution runs.
+            if row.attribution.attempt_kind == "node" && self.armed.swap(false, Ordering::SeqCst) {
+                let snap = self.next_snapshot.lock().unwrap().take();
+                if let Some(snap) = snap {
+                    self.registry.apply(snap).await.unwrap();
+                }
+            }
+            Ok(())
+        }
+        async fn update_usage_attempt_v1(
+            &self,
+            id: &str,
+            dispatched: bool,
+            usage: Option<bridge_core::orch::UsageSnapshot>,
+            finalized: bool,
+        ) -> Result<(), BridgeError> {
+            self.inner
+                .update_usage_attempt_v1(id, dispatched, usage, finalized)
+                .await
+        }
+        async fn update_usage_attempt_with_resolved_model_v1(
+            &self,
+            id: &str,
+            dispatched: bool,
+            usage: Option<bridge_core::orch::UsageSnapshot>,
+            finalized: bool,
+            resolved_raw_model: Option<&str>,
+        ) -> Result<(), BridgeError> {
+            self.inner
+                .update_usage_attempt_with_resolved_model_v1(
+                    id,
+                    dispatched,
+                    usage,
+                    finalized,
+                    resolved_raw_model,
+                )
+                .await
+        }
+        async fn usage_summary_v1(
+            &self,
+            query: &bridge_core::accounting::UsageQueryV1,
+        ) -> Result<bridge_core::accounting::UsageSummaryV1, BridgeError> {
+            self.inner.usage_summary_v1(query).await
+        }
+        async fn create(&self, _: &TaskRecord) -> Result<(), BridgeError> {
+            unreachable!()
+        }
+        async fn set_terminal(
+            &self,
+            _: &TaskId,
+            _: TaskRecordStatus,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: i64,
+        ) -> Result<(), BridgeError> {
+            unreachable!()
+        }
+        async fn get(&self, _: &TaskId) -> Result<Option<TaskRecord>, BridgeError> {
+            unreachable!()
+        }
+        async fn list(&self, _: usize) -> Result<Vec<TaskRecord>, BridgeError> {
+            unreachable!()
+        }
+        async fn sweep_interrupted(&self, _: i64) -> Result<u64, BridgeError> {
+            unreachable!()
+        }
+        async fn cancel_if_working(&self, _: &TaskId, _: i64) -> Result<bool, BridgeError> {
+            unreachable!()
+        }
+        async fn put_node_checkpoint(
+            &self,
+            _: &TaskId,
+            _: &NodeId,
+            _: &str,
+            _: bool,
+            _: i64,
+        ) -> Result<(), BridgeError> {
+            unreachable!()
+        }
+        async fn node_checkpoints(
+            &self,
+            _: &TaskId,
+        ) -> Result<
+            Vec<(
+                NodeId,
+                String,
+                bool,
+                Option<bridge_core::orch::UsageSnapshot>,
+            )>,
+            BridgeError,
+        > {
+            unreachable!()
+        }
+        async fn claim_resume_attempt(
+            &self,
+            _: &TaskId,
+            _: u32,
+            _: i64,
+        ) -> Result<ResumeClaim, BridgeError> {
+            unreachable!()
+        }
+        async fn working_tasks(&self) -> Result<Vec<TaskRecord>, BridgeError> {
+            unreachable!()
+        }
+        async fn record_node_started(
+            &self,
+            _: &TaskId,
+            _: &NodeId,
+            _: &OperationId,
+            _: i64,
+        ) -> Result<i64, BridgeError> {
+            unreachable!()
+        }
+        async fn put_node_checkpoint_sequenced(
+            &self,
+            _: &TaskId,
+            _: &NodeId,
+            _: &OperationId,
+            _: &str,
+            _: bool,
+            _: i64,
+            _: Option<&bridge_core::orch::UsageSnapshot>,
+        ) -> Result<i64, BridgeError> {
+            unreachable!()
+        }
+        async fn set_terminal_sequenced(
+            &self,
+            _: &TaskId,
+            _: &OperationId,
+            _: TaskRecordStatus,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: i64,
+        ) -> Result<i64, BridgeError> {
+            unreachable!()
+        }
+        async fn journal_from(
+            &self,
+            _: &TaskId,
+            _: i64,
+        ) -> Result<Vec<bridge_core::orch::OrchEvent>, BridgeError> {
+            unreachable!()
+        }
+        async fn progress_snapshot(&self, _: &TaskId) -> Result<TaskProgressSnapshot, BridgeError> {
+            unreachable!()
+        }
+    }
+
+    let make_snap = |auth: &str, group: &str| {
+        let agent_id = AgentId::parse("agent").unwrap();
+        let e = AgentEntry {
+            id: agent_id.clone(),
+            cmd: Some("bin".into()),
+            base_url: None,
+            api_key_env: None,
+            args: vec![],
+            kind: AgentKind::Acp,
+            model_provider: None,
+            model: Some("primary".into()),
+            effort: None,
+            mode: None,
+            preflight: true,
+            fallback_models: vec!["fallback".into()],
+            cwd: None,
+            session_cwd: None,
+            sandbox: None,
+            watchdog: None,
+            liveness: None,
+            auth_method: Some(auth.into()),
+            pre_authenticated: false,
+            host_fallback_eligible: false,
+            rename_new_sessions: false,
+            name: Some("agent".into()),
+            description: None,
+            tags: vec![],
+            version: None,
+            mcp: vec![],
+            mcp_delivery: Default::default(),
+            extensions: Default::default(),
+        };
+        RegistrySnapshot {
+            default: agent_id.clone(),
+            entries: vec![e],
+            allowed_cmds: vec!["bin".into()],
+            billing_identities: vec![
+                BillingIdentityV1 {
+                    agent: agent_id.clone(),
+                    effective_model: "primary".into(),
+                    billing_mode: BillingModeV1::Metered,
+                    account_group: group.into(),
+                },
+                BillingIdentityV1 {
+                    agent: agent_id,
+                    effective_model: "fallback".into(),
+                    billing_mode: BillingModeV1::Metered,
+                    account_group: group.into(),
+                },
+            ],
+        }
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("tasks.sqlite");
+    let sqlite = Arc::new(bridge_store::sqlite::SqliteStore::open(&db_path).unwrap());
+    let executed = Arc::new(Mutex::new(Vec::<(&'static str, Option<String>)>::new()));
+    let spawn: bridge_registry::registry::ObservedSpawnFn = {
+        let executed = Arc::clone(&executed);
+        Arc::new(move |entry, _| {
+            let tag: &'static str = match entry.auth_method.as_deref() {
+                Some("auth-a") => "gen-a",
+                Some("auth-b") => "gen-b",
+                _ => "other",
+            };
+            let executed = Arc::clone(&executed);
+            Box::pin(async move {
+                Ok(Arc::new(PreflightGenBackend {
+                    tag,
+                    executed,
+                    stashed: Mutex::new(std::collections::HashMap::new()),
+                }) as Arc<dyn AgentBackend>)
+            })
+        })
+    };
+    let registry = Arc::new(Registry::new_observed(make_snap("auth-a", "acct-a"), spawn).unwrap());
+    let store = Arc::new(ReloadOnNodeStartStore {
+        inner: Arc::clone(&sqlite),
+        registry: Arc::clone(&registry),
+        next_snapshot: Mutex::new(Some(make_snap("auth-b", "acct-b"))),
+        armed: AtomicBool::new(true),
+    });
+    let mut accounting = AccountingV1::new(store);
+    accounting.billing = Some(Arc::new(RegistryBackedBilling(Arc::clone(&registry))));
+
+    let graph: Arc<WorkflowGraph> = Arc::new(
+        serde_json::from_value(serde_json::json!({
+            "id": "preflight_reload",
+            "nodes": [
+                {"id":"step1", "agent":"agent", "prompt_template":"{{input}}", "inputs":[]}
+            ]
+        }))
+        .unwrap(),
+    );
+    let owner = AttemptIdentity::initial().unwrap();
+    let diag_ctx = WorkflowDiagnosticContext::in_memory(WorkflowRunContext::default())
+        .with_accounting(WorkflowAccountingInvocationV1::new(
+            accounting,
+            owner,
+            WorkflowId::parse("preflight_reload").unwrap(),
+        ));
+    let events = WorkflowExecutor::new(registry.clone() as Arc<dyn AgentRegistry>)
+        .run_with_diagnostic_context(
+            graph,
+            "hello".into(),
+            "run-1".into(),
+            CancellationToken::new(),
+            diag_ctx,
+        )
+        .collect::<Vec<_>>()
+        .await;
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            Ok(bridge_workflow::executor::WorkflowEvent::NodeFinished { ok: true, .. })
+        )),
+        "substituted node must succeed: {events:?}"
+    );
+    // Both preflight fallback probe AND main node execution must have run on gen-a (never gen-b)!
+    let calls = executed.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![
+            ("gen-a", Some("fallback".into())),
+            ("gen-a", Some("fallback".into()))
+        ],
+        "substituted Legacy V1 node must stay on bound gen-a instead of re-resolving gen-b"
+    );
+
+    let conn =
+        rusqlite::Connection::open(db_path.with_extension("sqlite.usage-v1.sqlite")).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT record_json FROM usage_attempts_v1 ORDER BY rowid")
+        .unwrap();
+    let rows: Vec<bridge_core::accounting::UsageAttemptV1> = stmt
+        .query_map([], |r| {
+            let s: String = r.get(0)?;
+            Ok(serde_json::from_str(&s).unwrap())
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let node_row = rows
+        .iter()
+        .find(|r| r.attribution.attempt_kind == "node")
+        .expect("node accounting row");
+    assert_eq!(
+        node_row.attribution.effective_model.as_deref(),
+        Some("fallback")
+    );
+    assert_eq!(
+        node_row
+            .attribution
+            .billing
+            .as_ref()
+            .map(|b| b.account_group.as_str()),
+        Some("acct-a"),
+        "node row must bill acct-a matching gen-a execution"
+    );
+}
+
+#[tokio::test]
+async fn legacy_workflow_preflight_binds_slot_and_cache_key_across_reload() {
+    use bridge_core::accounting::{AccountingV1, BillingIdentityProviderV1};
+    use bridge_core::domain::{AgentEntry, AgentKind, Part, RegistrySnapshot, SessionSpec};
+    use bridge_core::ports::{
+        AgentBackend, AgentRegistry, BackendResourceFlightV1, BackendStream, Update,
+    };
+    use bridge_core::routing::{BillingIdentityV1, BillingModeV1};
+    use bridge_registry::registry::Registry;
+    use std::sync::Mutex;
+
+    type CallLog = Arc<Mutex<Vec<(&'static str, Option<String>)>>>;
+
+    struct ReloadDuringPreflightBackend {
+        tag: &'static str,
+        reject_primary: bool,
+        calls: CallLog,
+        stashed: Mutex<std::collections::HashMap<SessionId, Option<String>>>,
+        reload_on_first_prompt: Option<(Arc<Registry>, Mutex<Option<RegistrySnapshot>>)>,
+    }
+    #[async_trait::async_trait]
+    impl AgentBackend for ReloadDuringPreflightBackend {
+        async fn configure_session(
+            &self,
+            session: &SessionId,
+            spec: &SessionSpec,
+        ) -> Result<(), BridgeError> {
+            if self.reject_primary && spec.config.model.as_deref() == Some("primary") {
+                return Err(BridgeError::ModelNotAvailable);
+            }
+            self.stashed
+                .lock()
+                .unwrap()
+                .insert(session.clone(), spec.config.model.clone());
+            Ok(())
+        }
+        async fn prompt(
+            &self,
+            session: &SessionId,
+            _: Vec<Part>,
+        ) -> Result<BackendStream, BridgeError> {
+            let model = self.stashed.lock().unwrap().get(session).cloned().flatten();
+            self.calls.lock().unwrap().push((self.tag, model));
+            if let Some((registry, next)) = &self.reload_on_first_prompt {
+                let snap = next.lock().unwrap().take();
+                if let Some(snap) = snap {
+                    // Replace gen-A with gen-B right during step1's preflight probe!
+                    registry.apply(snap).await.unwrap();
+                }
+            }
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(Update::Text("PONG".into())),
+                Ok(Update::done("end_turn")),
+            ])))
+        }
+        async fn cancel(&self, _: &SessionId) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        fn resource_flight_v1(&self) -> Result<BackendResourceFlightV1, BridgeError> {
+            Ok(BackendResourceFlightV1::LegacyV2)
+        }
+        async fn retire(&self) -> Result<(), BridgeError> {
+            Ok(())
+        }
+    }
+
+    struct RegistryBilling(Arc<Registry>);
+    impl BillingIdentityProviderV1 for RegistryBilling {
+        fn identity(
+            &self,
+            agent: &str,
+            model: Option<&str>,
+        ) -> Option<bridge_core::accounting::BillingIdentityV1> {
+            self.0
+                .billing_snapshot()
+                .and_then(|snap| snap.identity(agent, model))
+        }
+        fn accepts_registry_snapshot(&self) -> bool {
+            true
+        }
+    }
+
+    let make_snap = |auth: &str, group: &str| {
+        let agent_id = AgentId::parse("agent").unwrap();
+        let e = AgentEntry {
+            id: agent_id.clone(),
+            cmd: Some("bin".into()),
+            base_url: None,
+            api_key_env: None,
+            args: vec![],
+            kind: AgentKind::Acp,
+            model_provider: None,
+            model: Some("primary".into()),
+            effort: None,
+            mode: None,
+            preflight: true,
+            fallback_models: vec!["fallback".into()],
+            cwd: None,
+            session_cwd: None,
+            sandbox: None,
+            watchdog: None,
+            liveness: None,
+            auth_method: Some(auth.into()),
+            pre_authenticated: false,
+            host_fallback_eligible: false,
+            rename_new_sessions: false,
+            name: Some("agent".into()),
+            description: None,
+            tags: vec![],
+            version: None,
+            mcp: vec![],
+            mcp_delivery: Default::default(),
+            extensions: Default::default(),
+        };
+        RegistrySnapshot {
+            default: agent_id.clone(),
+            entries: vec![e],
+            allowed_cmds: vec!["bin".into()],
+            billing_identities: vec![
+                BillingIdentityV1 {
+                    agent: agent_id.clone(),
+                    effective_model: "primary".into(),
+                    billing_mode: BillingModeV1::Metered,
+                    account_group: group.into(),
+                },
+                BillingIdentityV1 {
+                    agent: agent_id,
+                    effective_model: "fallback".into(),
+                    billing_mode: BillingModeV1::Metered,
+                    account_group: group.into(),
+                },
+            ],
+        }
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("tasks.sqlite");
+    let sqlite = Arc::new(bridge_store::sqlite::SqliteStore::open(&db_path).unwrap());
+    let calls = Arc::new(Mutex::new(Vec::<(&'static str, Option<String>)>::new()));
+    let reg_holder: Arc<Mutex<Option<Arc<Registry>>>> = Arc::new(Mutex::new(None));
+    let next_snap = make_snap("auth-b", "acct-b");
+    let spawn: bridge_registry::registry::ObservedSpawnFn = {
+        let calls = Arc::clone(&calls);
+        let reg_holder = Arc::clone(&reg_holder);
+        Arc::new(move |entry, _| {
+            let (tag, reject_primary) = match entry.auth_method.as_deref() {
+                Some("auth-a") => ("gen-a", true),
+                Some("auth-b") => ("gen-b", false),
+                _ => ("other", false),
+            };
+            let calls = Arc::clone(&calls);
+            let reload = if tag == "gen-a" {
+                reg_holder
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|r| (Arc::clone(r), Mutex::new(Some(next_snap.clone()))))
+            } else {
+                None
+            };
+            Box::pin(async move {
+                Ok(Arc::new(ReloadDuringPreflightBackend {
+                    tag,
+                    reject_primary,
+                    calls,
+                    stashed: Mutex::new(std::collections::HashMap::new()),
+                    reload_on_first_prompt: reload,
+                }) as Arc<dyn AgentBackend>)
+            })
+        })
+    };
+    let registry = Arc::new(Registry::new_observed(make_snap("auth-a", "acct-a"), spawn).unwrap());
+    *reg_holder.lock().unwrap() = Some(Arc::clone(&registry));
+    let mut accounting = AccountingV1::new(sqlite as Arc<dyn bridge_core::task_store::TaskStore>);
+    accounting.billing = Some(Arc::new(RegistryBilling(Arc::clone(&registry))));
+
+    let graph: Arc<WorkflowGraph> = Arc::new(
+        serde_json::from_value(serde_json::json!({
+            "id": "wf_preflight_bind_cache",
+            "nodes": [
+                {"id":"step1", "agent":"agent", "prompt_template":"one {{input}}", "inputs":[]},
+                {"id":"step2", "agent":"agent", "prompt_template":"two {{step1}}", "inputs":["step1"]}
+            ]
+        }))
+        .unwrap(),
+    );
+    let owner = AttemptIdentity::initial().unwrap();
+    let diag_ctx = WorkflowDiagnosticContext::in_memory(WorkflowRunContext::default())
+        .with_accounting(WorkflowAccountingInvocationV1::new(
+            accounting,
+            owner,
+            WorkflowId::parse("wf_preflight_bind_cache").unwrap(),
+        ));
+    let events = WorkflowExecutor::new(registry.clone() as Arc<dyn AgentRegistry>)
+        .run_with_diagnostic_context(
+            graph,
+            "hello".into(),
+            "run-1".into(),
+            CancellationToken::new(),
+            diag_ctx,
+        )
+        .collect::<Vec<_>>()
+        .await;
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            Ok(bridge_workflow::executor::WorkflowEvent::Terminal {
+                outcome: bridge_workflow::executor::WorkflowOutcome::Completed,
+                ..
+            })
+        )),
+        "workflow must complete cleanly: {events:?}"
+    );
+    // step1 bound gen-A BEFORE preflight: preflight fallback + step1 execute BOTH run on gen-A ("fallback"),
+    // even though gen-B replaced gen-A during step1's preflight probe!
+    // step2 binds AFTER reload to gen-B: its cache key includes slot B's identity, so it MUST NOT
+    // reuse gen-A's cached "fallback" decision; it probes gen-B ("primary") and executes "primary" on gen-B!
+    let log = calls.lock().unwrap().clone();
+    assert_eq!(
+        log,
+        vec![
+            ("gen-a", Some("fallback".into())),
+            ("gen-a", Some("fallback".into())),
+            ("gen-b", Some("primary".into())),
+            ("gen-b", Some("primary".into())),
+        ],
+        "step1 must stay on bound gen-A and step2 must probe fresh slot gen-B without reusing gen-A's cache entry"
+    );
+
+    let conn =
+        rusqlite::Connection::open(db_path.with_extension("sqlite.usage-v1.sqlite")).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT record_json FROM usage_attempts_v1 ORDER BY rowid")
+        .unwrap();
+    let rows: Vec<bridge_core::accounting::UsageAttemptV1> = stmt
+        .query_map([], |r| {
+            let s: String = r.get(0)?;
+            Ok(serde_json::from_str(&s).unwrap())
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let step1_node = rows
+        .iter()
+        .find(|r| {
+            r.attribution.attempt_kind == "node" && r.attribution.node.as_deref() == Some("step1")
+        })
+        .expect("step1 node row");
+    assert_eq!(
+        step1_node.attribution.effective_model.as_deref(),
+        Some("fallback")
+    );
+    assert_eq!(
+        step1_node
+            .attribution
+            .billing
+            .as_ref()
+            .map(|b| b.account_group.as_str()),
+        Some("acct-a")
+    );
+    let step2_node = rows
+        .iter()
+        .find(|r| {
+            r.attribution.attempt_kind == "node" && r.attribution.node.as_deref() == Some("step2")
+        })
+        .expect("step2 node row");
+    assert_eq!(
+        step2_node.attribution.effective_model.as_deref(),
+        Some("primary")
+    );
+    assert_eq!(
+        step2_node
+            .attribution
+            .billing
+            .as_ref()
+            .map(|b| b.account_group.as_str()),
+        Some("acct-b")
+    );
+}
+
+#[tokio::test]
+async fn legacy_workflow_preflight_fallback_rebinds_fresh_same_generation_slot() {
+    use bridge_core::accounting::{AccountingV1, BillingIdentityProviderV1};
+    use bridge_core::domain::{AgentEntry, AgentKind, Part, RegistrySnapshot, SessionSpec};
+    use bridge_core::ports::{
+        AgentBackend, AgentRegistry, BackendResourceFlightV1, BackendStream, Update,
+    };
+    use bridge_core::routing::{BillingIdentityV1, BillingModeV1};
+    use bridge_registry::registry::Registry;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
+
+    type PromptLog = Arc<Mutex<Vec<(usize, Option<String>)>>>;
+
+    struct InstanceBackend {
+        instance: usize,
+        prompts: PromptLog,
+        stashed: Mutex<std::collections::HashMap<SessionId, Option<String>>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentBackend for InstanceBackend {
+        async fn configure_session(
+            &self,
+            session: &SessionId,
+            spec: &SessionSpec,
+        ) -> Result<(), BridgeError> {
+            // Instance 0 is poisoned/broken for ALL models; only the freshly spawned same-gen
+            // replacement instance 1 accepts `"fallback"`.
+            if self.instance == 0 || spec.config.model.as_deref() == Some("primary") {
+                return Err(BridgeError::ModelNotAvailable);
+            }
+            self.stashed
+                .lock()
+                .unwrap()
+                .insert(session.clone(), spec.config.model.clone());
+            Ok(())
+        }
+        async fn prompt(
+            &self,
+            session: &SessionId,
+            _: Vec<Part>,
+        ) -> Result<BackendStream, BridgeError> {
+            let model = self.stashed.lock().unwrap().get(session).cloned().flatten();
+            self.prompts.lock().unwrap().push((self.instance, model));
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(Update::Text("PONG".into())),
+                Ok(Update::done("end_turn")),
+            ])))
+        }
+        async fn cancel(&self, _: &SessionId) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        fn resource_flight_v1(&self) -> Result<BackendResourceFlightV1, BridgeError> {
+            Ok(BackendResourceFlightV1::LegacyV2)
+        }
+        async fn retire(&self) -> Result<(), BridgeError> {
+            Ok(())
+        }
+    }
+
+    struct RegistryBilling(Arc<Registry>);
+    impl BillingIdentityProviderV1 for RegistryBilling {
+        fn identity(
+            &self,
+            agent: &str,
+            model: Option<&str>,
+        ) -> Option<bridge_core::accounting::BillingIdentityV1> {
+            self.0
+                .billing_snapshot()
+                .and_then(|snap| snap.identity(agent, model))
+        }
+        fn accepts_registry_snapshot(&self) -> bool {
+            true
+        }
+    }
+
+    let agent_id = AgentId::parse("agent").unwrap();
+    let entry = AgentEntry {
+        id: agent_id.clone(),
+        cmd: Some("bin".into()),
+        base_url: None,
+        api_key_env: None,
+        args: vec![],
+        kind: AgentKind::Acp,
+        model_provider: None,
+        model: Some("primary".into()),
+        effort: None,
+        mode: None,
+        preflight: true,
+        fallback_models: vec!["fallback".into()],
+        cwd: None,
+        session_cwd: None,
+        sandbox: None,
+        watchdog: None,
+        liveness: None,
+        auth_method: Some("auth-a".into()),
+        pre_authenticated: false,
+        host_fallback_eligible: false,
+        rename_new_sessions: false,
+        name: Some("agent".into()),
+        description: None,
+        tags: vec![],
+        version: None,
+        mcp: vec![],
+        mcp_delivery: Default::default(),
+        extensions: Default::default(),
+    };
+    let snap = RegistrySnapshot {
+        default: agent_id.clone(),
+        entries: vec![entry],
+        allowed_cmds: vec!["bin".into()],
+        billing_identities: vec![
+            BillingIdentityV1 {
+                agent: agent_id.clone(),
+                effective_model: "primary".into(),
+                billing_mode: BillingModeV1::Metered,
+                account_group: "acct-a".into(),
+            },
+            BillingIdentityV1 {
+                agent: agent_id,
+                effective_model: "fallback".into(),
+                billing_mode: BillingModeV1::Metered,
+                account_group: "acct-a".into(),
+            },
+        ],
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("tasks.sqlite");
+    let sqlite = Arc::new(bridge_store::sqlite::SqliteStore::open(&db_path).unwrap());
+    let next_instance = Arc::new(AtomicUsize::new(0));
+    let prompts = Arc::new(Mutex::new(Vec::<(usize, Option<String>)>::new()));
+    let spawn: bridge_registry::registry::ObservedSpawnFn = {
+        let next_instance = Arc::clone(&next_instance);
+        let prompts = Arc::clone(&prompts);
+        Arc::new(move |_, _| {
+            let instance = next_instance.fetch_add(1, Ordering::SeqCst);
+            let prompts = Arc::clone(&prompts);
+            Box::pin(async move {
+                Ok(Arc::new(InstanceBackend {
+                    instance,
+                    prompts,
+                    stashed: Mutex::new(std::collections::HashMap::new()),
+                }) as Arc<dyn AgentBackend>)
+            })
+        })
+    };
+    let registry = Arc::new(Registry::new_observed(snap, spawn).unwrap());
+    let mut accounting = AccountingV1::new(sqlite as Arc<dyn bridge_core::task_store::TaskStore>);
+    accounting.billing = Some(Arc::new(RegistryBilling(Arc::clone(&registry))));
+
+    let graph: Arc<WorkflowGraph> = Arc::new(
+        serde_json::from_value(serde_json::json!({
+            "id": "wf_preflight_rebind",
+            "nodes": [
+                {"id":"step1", "agent":"agent", "prompt_template":"go {{input}}", "inputs":[]}
+            ]
+        }))
+        .unwrap(),
+    );
+    let owner = AttemptIdentity::initial().unwrap();
+    let diag_ctx = WorkflowDiagnosticContext::in_memory(WorkflowRunContext::default())
+        .with_accounting(WorkflowAccountingInvocationV1::new(
+            accounting,
+            owner,
+            WorkflowId::parse("wf_preflight_rebind").unwrap(),
+        ));
+    let events = WorkflowExecutor::new(registry.clone() as Arc<dyn AgentRegistry>)
+        .run_with_diagnostic_context(
+            graph,
+            "hello".into(),
+            "run-1".into(),
+            CancellationToken::new(),
+            diag_ctx,
+        )
+        .collect::<Vec<_>>()
+        .await;
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            Ok(bridge_workflow::executor::WorkflowEvent::Terminal {
+                outcome: bridge_workflow::executor::WorkflowOutcome::Completed,
+                ..
+            })
+        )),
+        "fallback after same-generation invalidation must succeed on fresh replacement instance: {events:?}"
+    );
+    assert_eq!(
+        *prompts.lock().unwrap(),
+        vec![(1, Some("fallback".into())), (1, Some("fallback".into()))],
+        "both fallback preflight and node execution must use the fresh same-generation instance 1"
+    );
+}

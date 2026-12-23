@@ -688,7 +688,28 @@ impl RawDirectProjection {
             }
             text
         };
-        json!({"payloads":payloads.iter().map(|p|canonicalize(p)).collect::<Vec<_>>(),"stderr":self.stderr.iter().map(|s|canonicalize(s)).collect::<Vec<_>>(),"records":records.iter().map(|r|canonicalize(r)).collect::<Vec<_>>()})
+        // Issue #211 adds `resolved_raw_model` on adapter-confirmed turns while keeping
+        // the historical pre-211 G-min.4 baseline fixture bytes untouched.
+        let records: Vec<String> = records
+            .iter()
+            .map(|r| {
+                let canonical = canonicalize(r);
+                if canonical.contains(r#""effective_model":"good","#) {
+                    assert!(
+                        canonical.contains(r#""resolved_raw_model":"good","#),
+                        "dispatched direct turn must record resolved_raw_model: {canonical}"
+                    );
+                    canonical.replacen(r#""resolved_raw_model":"good","#, "", 1)
+                } else {
+                    assert!(
+                        !canonical.contains("resolved_raw_model"),
+                        "undispatched/rejected turn must omit resolved_raw_model: {canonical}"
+                    );
+                    canonical
+                }
+            })
+            .collect();
+        json!({"payloads":payloads.iter().map(|p|canonicalize(p)).collect::<Vec<_>>(),"stderr":self.stderr.iter().map(|s|canonicalize(s)).collect::<Vec<_>>(),"records":records})
     }
 }
 #[tokio::test]

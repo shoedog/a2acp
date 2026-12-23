@@ -1438,6 +1438,10 @@ impl AgentBackend for SmokePromptBoundary {
     async fn cancel(&self, session: &SessionId) -> Result<(), BridgeError> {
         self.inner.cancel(session).await
     }
+
+    fn session_catalog(&self, session: &SessionId) -> Option<bridge_core::catalog::AgentCaps> {
+        self.inner.session_catalog(session)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
