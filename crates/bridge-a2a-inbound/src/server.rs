@@ -945,6 +945,43 @@ async fn accounted_local_dispatch(
                 entry.1.as_ref(),
             )
             .await?
+    } else if routed.fork_from.is_some() {
+        // Fork accounting takes precedence over any active cold TaskBinding on the same taskId
+        // so a fork never bypasses `forked_selection` or runs unpinned.
+        match forked_selection(srv, routed).await? {
+            // A fork runs the source's effective config under the request's overrides.
+            Some(selection) => {
+                let usage = srv
+                    .coordinator()
+                    .prepare_usage_selection_with_billing(
+                        owner,
+                        agent.as_str().into(),
+                        Some(selection.config.clone()),
+                        "direct",
+                        None,
+                        selection.billing_snapshot(),
+                    )
+                    .await?;
+                pinned_fork = Some(selection);
+                usage
+            }
+            None => {
+                // The requested fork source did not exist when accounting prepared.
+                // Never fall through to unpinned fork checkout (a concurrent mint during
+                // accounting could copy an unpinned source before the translator rejects it).
+                missing_fork_source = true;
+                srv.coordinator()
+                    .prepare_usage_selection_with_billing(
+                        owner,
+                        agent.as_str().into(),
+                        None,
+                        "direct",
+                        None,
+                        None,
+                    )
+                    .await?
+            }
+        }
     } else {
         match bound_config {
             Some((agent, config, billing)) => {
@@ -959,85 +996,51 @@ async fn accounted_local_dispatch(
                     )
                     .await?
             }
-            None => match forked_selection(srv, routed).await? {
-                // A fork runs the source's effective config under the request's overrides.
-                Some(selection) => {
-                    let usage = srv
-                        .coordinator()
-                        .prepare_usage_selection_with_billing(
-                            owner,
-                            agent.as_str().into(),
-                            Some(selection.config.clone()),
-                            "direct",
-                            None,
-                            selection.billing_snapshot(),
-                        )
-                        .await?;
-                    pinned_fork = Some(selection);
-                    usage
-                }
-                None if routed.fork_from.is_some() => {
-                    // The requested fork source did not exist when accounting prepared.
-                    // Never fall through to unpinned fork checkout (a concurrent mint during
-                    // accounting could copy an unpinned source before the translator rejects it).
-                    missing_fork_source = true;
-                    srv.coordinator()
-                        .prepare_usage_selection_with_billing(
-                            owner,
-                            agent.as_str().into(),
-                            None,
-                            "direct",
-                            None,
-                            None,
-                        )
-                        .await?
-                }
-                None => {
-                    fresh_bound = srv.registry().bind_entry_use(agent);
-                    match &fresh_bound {
-                        Some(bound) => {
-                            srv.coordinator()
-                                .prepare_usage_selection_with_billing(
-                                    owner,
-                                    agent.as_str().into(),
-                                    Some(effective_config(&bound.entry, routed.overrides.as_ref())),
-                                    "direct",
-                                    None,
-                                    bound.billing_snapshot(),
-                                )
-                                .await?
-                        }
-                        None if srv.registry().supports_admitted_resolution() => {
-                            // Do not re-bind inside `prepare_usage` after a missing-agent bind
-                            // miss: a reload adding A and replacing it with B would bill A and
-                            // execute B. Record an unbound preparation and refuse UnknownAgent.
-                            missing_bound_agent = true;
-                            srv.coordinator()
-                                .prepare_usage_selection_with_billing(
-                                    owner,
-                                    agent.as_str().into(),
-                                    None,
-                                    "direct",
-                                    None,
-                                    None,
-                                )
-                                .await?
-                        }
-                        None => {
-                            srv.coordinator()
-                                .prepare_usage(
-                                    owner,
-                                    agent,
-                                    routed.overrides.as_ref(),
-                                    None,
-                                    "direct",
-                                    None,
-                                )
-                                .await?
-                        }
+            None => {
+                fresh_bound = srv.registry().bind_entry_use(agent);
+                match &fresh_bound {
+                    Some(bound) => {
+                        srv.coordinator()
+                            .prepare_usage_selection_with_billing(
+                                owner,
+                                agent.as_str().into(),
+                                Some(effective_config(&bound.entry, routed.overrides.as_ref())),
+                                "direct",
+                                None,
+                                bound.billing_snapshot(),
+                            )
+                            .await?
+                    }
+                    None if srv.registry().supports_admitted_resolution() => {
+                        // Do not re-bind inside `prepare_usage` after a missing-agent bind
+                        // miss: a reload adding A and replacing it with B would bill A and
+                        // execute B. Record an unbound preparation and refuse UnknownAgent.
+                        missing_bound_agent = true;
+                        srv.coordinator()
+                            .prepare_usage_selection_with_billing(
+                                owner,
+                                agent.as_str().into(),
+                                None,
+                                "direct",
+                                None,
+                                None,
+                            )
+                            .await?
+                    }
+                    None => {
+                        srv.coordinator()
+                            .prepare_usage(
+                                owner,
+                                agent,
+                                routed.overrides.as_ref(),
+                                None,
+                                "direct",
+                                None,
+                            )
+                            .await?
                     }
                 }
-            },
+            }
         }
     };
     let result = if missing_fork_source {

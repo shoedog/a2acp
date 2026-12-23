@@ -2236,12 +2236,15 @@ impl SessionManager {
         })
     }
 
-    /// Whether `source` is still owned by the handle and fingerprint a fork was admitted against.
+    /// Whether `source` is still owned by the live handle and fingerprint a fork was admitted
+    /// against (rejecting release/recreate, in-place reconcile, or a replacing reload retiring the
+    /// source's lease).
     fn fork_source_unchanged_locked(tab: &SessionTable, source: &ForkSourceRef) -> bool {
         tab.get(&source.ctx).is_some_and(|h| {
             h.id == source.handle
                 && h.generation == source.generation
                 && h.fingerprint == source.fingerprint
+                && !h.lease.is_retired()
         })
     }
 

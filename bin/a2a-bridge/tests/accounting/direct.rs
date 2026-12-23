@@ -2003,7 +2003,7 @@ async fn compaction_bound_warm_fork_and_handoff_refuse_reload_skew_and_admission
     let t_mid = sm
         .checkout_turn(
             &reconcile_src_ctx,
-            agent,
+            agent.clone(),
             Some(bridge_core::domain::AgentOverride {
                 model: Some("m-during-setup".into()),
                 effort: None,
@@ -2031,6 +2031,60 @@ async fn compaction_bound_warm_fork_and_handoff_refuse_reload_skew_and_admission
         forks.load(Ordering::SeqCst),
         0,
         "reconcile during target configure_session must prevent fork_session"
+    );
+
+    // 7. A replacing reload retiring the source lease WHILE target `configure_session` is paused
+    //    must ALSO refuse `SourceExpired` before `fork_session` is called.
+    let reload_pin = sm
+        .fork_selection(&reconcile_src_ctx, None)
+        .await
+        .unwrap()
+        .expect("fork selection before replacing reload during setup");
+    let reload_entered = Arc::new(tokio::sync::Notify::new());
+    let reload_release = Arc::new(tokio::sync::Notify::new());
+    *configure_gate.lock().unwrap() =
+        Some((Arc::clone(&reload_entered), Arc::clone(&reload_release)));
+    let fork_reload_dst = ContextId::parse("ctx-fork-reload-setup-dst").unwrap();
+    let fork_reload_task = {
+        let sm = Arc::clone(&sm);
+        let src = reconcile_src_ctx.clone();
+        let dst = fork_reload_dst.clone();
+        let obs = new_obs();
+        tokio::spawn(async move {
+            sm.checkout_fork_turn_pinned_observed(
+                &src,
+                &dst,
+                agent,
+                None,
+                None,
+                obs,
+                Some(&reload_pin),
+            )
+            .await
+        })
+    };
+    reload_entered.notified().await;
+    // Replacing reload: auth-b -> auth-c retires the source lease while handle/gen/fingerprint stay identical.
+    registry
+        .apply(make_snap("auth-c", "acct-c", Some("write")))
+        .await
+        .unwrap();
+    reload_release.notify_one();
+    let reload_res = fork_reload_task.await.unwrap();
+    assert!(
+        matches!(
+            reload_res,
+            Err(BridgeError::ForkRefused {
+                reason: ForkRefusal::SourceExpired
+            })
+        ),
+        "replacing reload during target configure_session must refuse SourceExpired, got {:?}",
+        reload_res.err()
+    );
+    assert_eq!(
+        forks.load(Ordering::SeqCst),
+        0,
+        "replacing reload during target configure_session must prevent fork_session"
     );
     assert!(prompts.lock().unwrap().is_empty());
     let _ = AccountingV1::new(Arc::new(
@@ -2566,11 +2620,27 @@ async fn absent_fork_source_created_during_accounting_refuses_with_zero_forks() 
     struct CountingForkBackend {
         forks: Arc<AtomicUsize>,
         prompts: Arc<AtomicUsize>,
+        stream_entered: Arc<tokio::sync::Notify>,
+        stream_release: Arc<tokio::sync::Notify>,
+        pause_stream: Arc<AtomicBool>,
     }
     #[async_trait::async_trait]
     impl AgentBackend for CountingForkBackend {
         async fn prompt(&self, _: &SessionId, _: Vec<Part>) -> Result<BackendStream, BridgeError> {
             self.prompts.fetch_add(1, Ordering::SeqCst);
+            if self.pause_stream.swap(false, Ordering::SeqCst) {
+                let entered = Arc::clone(&self.stream_entered);
+                let release = Arc::clone(&self.stream_release);
+                return Ok(Box::pin(futures::stream::unfold(
+                    Some((entered, release)),
+                    |state| async move {
+                        let (entered, release) = state?;
+                        entered.notify_one();
+                        release.notified().await;
+                        Some((Ok(Update::done("end_turn")), None))
+                    },
+                )));
+            }
             Ok(Box::pin(futures::stream::iter(vec![
                 Ok(Update::Text("ok".into())),
                 Ok(Update::done("end_turn")),
@@ -2597,7 +2667,7 @@ async fn absent_fork_source_created_during_accounting_refuses_with_zero_forks() 
     struct MintSourceDuringAccountingStore {
         inner: Arc<bridge_store::sqlite::SqliteStore>,
         sm: Mutex<Option<Arc<bridge_coordinator::session_manager::SessionManager>>>,
-        armed: AtomicBool,
+        mint_ctx: Mutex<Option<String>>,
     }
     #[async_trait::async_trait]
     impl bridge_core::harvest::HarvestAuditStore for MintSourceDuringAccountingStore {
@@ -2648,10 +2718,11 @@ async fn absent_fork_source_created_during_accounting_refuses_with_zero_forks() 
     impl TaskStore for MintSourceDuringAccountingStore {
         async fn start_usage_attempt_v1(&self, row: &UsageAttemptV1) -> Result<(), BridgeError> {
             self.inner.start_usage_attempt_v1(row).await?;
-            if self.armed.swap(false, Ordering::SeqCst) {
+            let ctx_name = self.mint_ctx.lock().unwrap().take();
+            if let Some(ctx_name) = ctx_name {
                 let sm = self.sm.lock().unwrap().clone();
                 if let Some(sm) = sm {
-                    let src = ContextId::parse("late-fork-src").unwrap();
+                    let src = ContextId::parse(ctx_name).unwrap();
                     let t = sm
                         .checkout_turn(&src, AgentId::parse("agent").unwrap(), None, None)
                         .await
@@ -2795,6 +2866,9 @@ async fn absent_fork_source_created_during_accounting_refuses_with_zero_forks() 
         Arc::new(bridge_store::sqlite::SqliteStore::open_shared_history(&db_path).unwrap());
     let forks = Arc::new(AtomicUsize::new(0));
     let prompts = Arc::new(AtomicUsize::new(0));
+    let stream_entered = Arc::new(tokio::sync::Notify::new());
+    let stream_release = Arc::new(tokio::sync::Notify::new());
+    let pause_stream = Arc::new(AtomicBool::new(false));
     let agent_id = AgentId::parse("agent").unwrap();
     let entry = AgentEntry {
         id: agent_id.clone(),
@@ -2835,11 +2909,23 @@ async fn absent_fork_source_created_during_accounting_refuses_with_zero_forks() 
     let spawn: bridge_registry::registry::ObservedSpawnFn = {
         let forks = Arc::clone(&forks);
         let prompts = Arc::clone(&prompts);
+        let stream_entered = Arc::clone(&stream_entered);
+        let stream_release = Arc::clone(&stream_release);
+        let pause_stream = Arc::clone(&pause_stream);
         Arc::new(move |_, _| {
             let forks = Arc::clone(&forks);
             let prompts = Arc::clone(&prompts);
+            let stream_entered = Arc::clone(&stream_entered);
+            let stream_release = Arc::clone(&stream_release);
+            let pause_stream = Arc::clone(&pause_stream);
             Box::pin(async move {
-                Ok(Arc::new(CountingForkBackend { forks, prompts }) as Arc<dyn AgentBackend>)
+                Ok(Arc::new(CountingForkBackend {
+                    forks,
+                    prompts,
+                    stream_entered,
+                    stream_release,
+                    pause_stream,
+                }) as Arc<dyn AgentBackend>)
             })
         })
     };
@@ -2851,9 +2937,9 @@ async fn absent_fork_source_created_during_accounting_refuses_with_zero_forks() 
     let store = Arc::new(MintSourceDuringAccountingStore {
         inner: Arc::clone(&sqlite),
         sm: Mutex::new(Some(Arc::clone(&sm))),
-        armed: AtomicBool::new(true),
+        mint_ctx: Mutex::new(Some("late-fork-src".into())),
     });
-    let accounting = AccountingV1::new(store);
+    let accounting = AccountingV1::new(Arc::clone(&store) as Arc<dyn TaskStore>);
     let coord = Arc::new(
         bridge_coordinator::Coordinator::new(
             sm,
@@ -2902,6 +2988,7 @@ async fn absent_fork_source_created_during_accounting_refuses_with_zero_forks() 
             }}
     }});
     let response = server
+        .clone()
         .router()
         .oneshot(
             axum::http::Request::builder()
@@ -2934,5 +3021,85 @@ async fn absent_fork_source_created_during_accounting_refuses_with_zero_forks() 
         prompts.load(Ordering::SeqCst),
         0,
         "must perform zero prompts"
+    );
+
+    // Also verify when a streaming cold TaskBinding is ALREADY active for the same taskId:
+    // `fork_from` must still take precedence over `bound_config` and settle `fork_source_not_found`
+    // with zero fork calls even if the absent source appears during accounting.
+    let shared_owner = AttemptIdentity::initial().unwrap();
+    pause_stream.store(true, Ordering::SeqCst);
+    let cold_router = server.clone().router();
+    let cold_body = serde_json::json!({"jsonrpc":"2.0", "id":10, "method":"SendStreamingMessage", "params":{
+        "message":{"text":"hold-cold", "taskId":shared_owner.execution_id.as_str(),
+            "metadata":{
+                "a2a-bridge.execution_id":shared_owner.execution_id.as_str(),
+                "a2a-bridge.attempt_id":shared_owner.attempt_id.as_str()
+            }}
+    }});
+    let cold_task = tokio::spawn(async move {
+        let resp = cold_router
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/")
+                    .header("content-type", "application/json")
+                    .header("A2A-Version", "1.0")
+                    .body(axum::body::Body::from(cold_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+    });
+    stream_entered.notified().await;
+    // Cold binding is now active for `shared_owner.execution_id`. Arm minting of `late-fork-src-2`
+    // during the fork request's accounting write.
+    *store.mint_ctx.lock().unwrap() = Some("late-fork-src-2".into());
+    let fork_owner = shared_owner.resume().unwrap();
+    let fork_body = serde_json::json!({"jsonrpc":"2.0", "id":11, "method":"SendStreamingMessage", "params":{
+        "message":{"text":"fork-over-cold", "taskId":shared_owner.execution_id.as_str(), "contextId":"fork-dst-2",
+            "metadata":{
+                "a2a-bridge.fork_from":"late-fork-src-2",
+                "a2a-bridge.execution_id":fork_owner.execution_id.as_str(),
+                "a2a-bridge.attempt_id":fork_owner.attempt_id.as_str()
+            }}
+    }});
+    let fork_resp = server
+        .router()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/")
+                .header("content-type", "application/json")
+                .header("A2A-Version", "1.0")
+                .body(axum::body::Body::from(fork_body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let fork_text = String::from_utf8(
+        axum::body::to_bytes(fork_resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    stream_release.notify_one();
+    cold_task.await.unwrap();
+    assert!(
+        fork_text.contains("fork_source_not_found"),
+        "fork sharing an active cold taskId must still refuse fork_source_not_found: {fork_text}"
+    );
+    assert_eq!(
+        forks.load(Ordering::SeqCst),
+        0,
+        "must perform zero fork_session calls even with active cold binding"
+    );
+    assert_eq!(
+        prompts.load(Ordering::SeqCst),
+        1,
+        "only the holding cold turn may prompt; the refused fork must never prompt"
     );
 }
