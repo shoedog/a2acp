@@ -3145,11 +3145,24 @@ impl Drop for TurnAcceptanceGuard {
 struct ConfigSurface {
     opts: Vec<SessionConfigOption>,
     models: Option<SessionModelState>,
+    /// True when `session/set_config_option` returned an empty refreshed list after
+    /// `ModelDecision::Apply`, so `opts` fell back to the pre-change `opts0` and
+    /// `current_model` cannot be attributed truthfully to the applied model.
+    model_unconfirmed: bool,
 }
 
 impl ConfigSurface {
     fn new(opts: Vec<SessionConfigOption>, models: Option<SessionModelState>) -> Self {
-        Self { opts, models }
+        Self {
+            opts,
+            models,
+            model_unconfirmed: false,
+        }
+    }
+
+    fn with_model_unconfirmed(mut self, model_unconfirmed: bool) -> Self {
+        self.model_unconfirmed = model_unconfirmed;
+        self
     }
 
     fn supports_effort_model_ids(&self) -> bool {
@@ -4154,7 +4167,15 @@ impl AcpBackend {
         agent_id: &str,
         opts0: &[SessionConfigOption],
         model: Option<&str>,
-    ) -> Result<(Vec<SessionConfigOption>, Option<String>, Option<String>), BridgeError> {
+    ) -> Result<
+        (
+            Vec<SessionConfigOption>,
+            Option<String>,
+            Option<String>,
+            bool,
+        ),
+        BridgeError,
+    > {
         if let Some((config_id, current, values)) = model_values(opts0) {
             return match Self::resolve_model_or_invalid(agent_id, model, &values)? {
                 ModelDecision::Default => {
@@ -4163,7 +4184,7 @@ impl AcpBackend {
                             "agent {agent_id} current model={current} is blocked by this bridge; configure a non-blocked model"
                         )));
                     }
-                    Ok((opts0.to_vec(), Some(current), None))
+                    Ok((opts0.to_vec(), Some(current), None, false))
                 }
                 ModelDecision::Apply(value) => {
                     let replacing_blocked_current = is_blocked_model(&current);
@@ -4175,7 +4196,8 @@ impl AcpBackend {
                                     "session/set_config_option({config_id}) rejected: {e}"
                                 ))
                             })?;
-                    let opts = if refreshed.is_empty() {
+                    let unconfirmed = refreshed.is_empty();
+                    let opts = if unconfirmed {
                         AcpTraceEvent::ModelOptionsMissing.emit();
                         opts0.to_vec()
                     } else {
@@ -4189,7 +4211,7 @@ impl AcpBackend {
                             model_current.as_deref().unwrap_or("unknown")
                         )));
                     }
-                    Ok((opts, model_current, Some(value)))
+                    Ok((opts, model_current, Some(value), unconfirmed))
                 }
             };
         }
@@ -4200,7 +4222,12 @@ impl AcpBackend {
                 "agent {agent_id} advertised no model option but model={model} configured"
             )));
         }
-        Ok((opts0.to_vec(), Some("unadvertised".to_string()), None))
+        Ok((
+            opts0.to_vec(),
+            Some("unadvertised".to_string()),
+            None,
+            false,
+        ))
     }
 
     async fn configure_model_state(
@@ -4293,45 +4320,56 @@ impl AcpBackend {
         effort: Option<Effort>,
         purpose: ApplyPurpose,
     ) -> Result<(ConfigSurface, String), ApplyConfigError> {
-        let (mut refreshed_opts, mut refreshed_models, model_current, applied_model, effort_folded) =
-            if let Some(models) = surface.models.as_ref() {
-                let (models, current, applied, folded) = Self::configure_model_state(
-                    cx,
-                    agent_session_id,
-                    agent_id,
-                    models,
-                    model,
-                    effort,
-                )
-                .await
-                .map_err(|err| match err {
-                    err @ BridgeError::ConfigInvalid { .. } => ApplyConfigError::NotAdvertised(err),
-                    err @ BridgeError::AgentCrashed { .. } => ApplyConfigError::Rejected(err),
-                    err => ApplyConfigError::Rejected(err),
-                })?;
-                (
-                    surface.opts.clone(),
-                    Some(models),
-                    current,
-                    applied,
-                    folded.then_some(effort).flatten(),
-                )
-            } else {
-                let (opts, current, applied) = Self::configure_model_option(
-                    cx,
-                    agent_session_id,
-                    agent_id,
-                    &surface.opts,
-                    model,
-                )
-                .await
-                .map_err(|err| match err {
-                    err @ BridgeError::ConfigInvalid { .. } => ApplyConfigError::NotAdvertised(err),
-                    err @ BridgeError::AgentCrashed { .. } => ApplyConfigError::Rejected(err),
-                    err => ApplyConfigError::Rejected(err),
-                })?;
-                (opts, None, current, applied, None)
-            };
+        let (
+            mut refreshed_opts,
+            mut refreshed_models,
+            model_current,
+            applied_model,
+            effort_folded,
+            model_unconfirmed,
+        ) = if let Some(models) = surface.models.as_ref() {
+            let (models, current, applied, folded) =
+                Self::configure_model_state(cx, agent_session_id, agent_id, models, model, effort)
+                    .await
+                    .map_err(|err| match err {
+                        err @ BridgeError::ConfigInvalid { .. } => {
+                            ApplyConfigError::NotAdvertised(err)
+                        }
+                        err @ BridgeError::AgentCrashed { .. } => ApplyConfigError::Rejected(err),
+                        err => ApplyConfigError::Rejected(err),
+                    })?;
+            (
+                surface.opts.clone(),
+                Some(models),
+                current,
+                applied,
+                folded.then_some(effort).flatten(),
+                false,
+            )
+        } else {
+            let (opts, current, applied, unconfirmed) =
+                Self::configure_model_option(cx, agent_session_id, agent_id, &surface.opts, model)
+                    .await
+                    .map_err(|err| match err {
+                        err @ BridgeError::ConfigInvalid { .. } => {
+                            ApplyConfigError::NotAdvertised(err)
+                        }
+                        err @ BridgeError::AgentCrashed { .. } => ApplyConfigError::Rejected(err),
+                        err => ApplyConfigError::Rejected(err),
+                    })?;
+            (
+                opts,
+                None,
+                current,
+                applied,
+                None,
+                if model.is_none() {
+                    surface.model_unconfirmed
+                } else {
+                    unconfirmed
+                },
+            )
+        };
 
         // PF-9: a WARM reconcile must apply the requested model EXACTLY. The
         // config-option surface can return Ok with stale/unchanged `current`
@@ -4458,7 +4496,8 @@ impl AcpBackend {
         }
 
         Ok((
-            ConfigSurface::new(refreshed_opts, refreshed_models.take()),
+            ConfigSurface::new(refreshed_opts, refreshed_models.take())
+                .with_model_unconfirmed(model_unconfirmed),
             model_current_for_log.to_string(),
         ))
     }
@@ -6527,6 +6566,9 @@ impl AcpBackend {
                             .clone();
                         let mut session_catalog = caps_from_config_options(&stored_surface.opts);
                         Self::merge_session_models(&mut session_catalog, stored_surface.models);
+                        if stored_surface.model_unconfirmed {
+                            session_catalog.current_model = None;
+                        }
                         Self::merge_session_modes(&mut session_catalog, modes0);
                         if let Some(mode) = mode.as_ref() {
                             session_catalog.current_mode = Some(mode.clone());
@@ -9101,6 +9143,9 @@ impl AgentBackend for AcpBackend {
             Ok((refreshed, _)) => {
                 let mut catalog = caps_from_config_options(&refreshed.opts);
                 Self::merge_session_models(&mut catalog, refreshed.models.clone());
+                if refreshed.model_unconfirmed {
+                    catalog.current_model = None;
+                }
                 let mut catalogs = self
                     .session_catalogs
                     .lock()
@@ -20316,6 +20361,77 @@ mod tests {
 
         backend.release_session_checked(&session).await.unwrap();
         assert_eq!(backend.session_catalog(&session), None);
+    }
+
+    #[tokio::test]
+    async fn alias_model_resolution_reports_resolved_raw_model_in_session_catalog() {
+        let rec = Recorder::new("agent-sess-ALIAS-CATALOG");
+        *rec.model_config_current.lock().await = "m".to_string();
+        let backend = connect_recording(rec.clone()).await;
+        let session = bkey("bridge-ALIAS-CATALOG");
+        backend
+            .configure_session(
+                &session,
+                &SessionSpec::from_config(EffectiveConfig {
+                    model: Some("opus".to_string()),
+                    effort: None,
+                    mode: None,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let mut stream = backend.prompt(&session, Vec::new()).await.unwrap();
+        while let Some(update) = stream.next().await {
+            if matches!(update.unwrap(), Update::Done { .. }) {
+                break;
+            }
+        }
+
+        let catalog = backend
+            .session_catalog(&session)
+            .expect("session catalog populated after alias apply");
+        assert_eq!(
+            catalog.current_model.as_deref(),
+            Some("default"),
+            "alias 'opus' must report the adapter-confirmed raw model ID 'default'"
+        );
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_model_option_clears_session_catalog_current_model() {
+        let rec = Recorder::new("agent-sess-UNCONFIRMED");
+        *rec.model_config_current.lock().await = "default".to_string();
+        rec.empty_config_response_on_set
+            .store(true, Ordering::SeqCst);
+        let backend = connect_recording(rec.clone()).await;
+        let session = bkey("bridge-UNCONFIRMED");
+        backend
+            .configure_session(
+                &session,
+                &SessionSpec::from_config(EffectiveConfig {
+                    model: Some("m".to_string()),
+                    effort: Some(Effort::High),
+                    mode: None,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let mut stream = backend.prompt(&session, Vec::new()).await.unwrap();
+        while let Some(update) = stream.next().await {
+            if matches!(update.unwrap(), Update::Done { .. }) {
+                break;
+            }
+        }
+
+        let catalog = backend
+            .session_catalog(&session)
+            .expect("session catalog retained even when model confirmation was empty");
+        assert_eq!(
+            catalog.current_model, None,
+            "empty refreshed config_options must clear current_model rather than report stale pre-change model"
+        );
     }
 
     #[tokio::test]

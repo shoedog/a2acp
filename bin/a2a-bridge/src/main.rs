@@ -11602,9 +11602,6 @@ async fn main() -> Result<(), BoxError> {
         .iter()
         .map(|e| (e.id.as_str().to_string(), e.clone()))
         .collect();
-    let billing = Arc::new(config::BillingProviderV1::new(
-        snapshot.billing_identities.clone(),
-    ));
     // Registry::new VALIDATES the snapshot → boot fails loud on bad config (spec §7).
     // Warm-session expiry only drops a lease; idle retirement frees the shared adapter process
     // (and its agent-side session/MCP children) once no lease has used it for the TTL.
@@ -11612,6 +11609,9 @@ async fn main() -> Result<(), BoxError> {
         Registry::new_bound_observed(snapshot, spawn)?
             .with_idle_ttl(Duration::from_secs(cfg.server.adapter_idle_ttl_secs)),
     );
+    let billing = Arc::new(config::BillingProviderV1::from_registry(Arc::clone(
+        &registry,
+    )));
 
     // 6. Reconcile loop — consume `watch()` and `apply()` each new snapshot so
     //    on-disk edits hot-reload the live registry. The watch stream is held for

@@ -48,6 +48,8 @@ pub struct TaskBinding {
     /// bound backend (a follow-up turn, a cancel) co-holds a clone, so the slot's active-task
     /// count only reaches zero once the backend is truly unused.
     pub lease: Arc<dyn Lease>,
+    /// Billing snapshot captured atomically with the bound registry generation (Issue #212).
+    pub billing: Option<bridge_core::accounting::BillingSnapshotV1>,
 }
 
 /// Shared cold-incarnation custody. Eviction stops new follow-ups immediately;
@@ -73,6 +75,10 @@ impl Lease for ColdBindingLease {
     fn is_retired(&self) -> bool {
         self.lease.is_retired()
     }
+
+    fn slot_identity(&self) -> Option<usize> {
+        self.lease.slot_identity()
+    }
 }
 
 // BindingGuard's existing backend slot co-holds the same owner as the turn leases.
@@ -91,6 +97,9 @@ impl AgentBackend for ColdBindingLease {
     }
     async fn forget_session(&self, _: &SessionId) {
         // The final Arc drop performs the one underlying forget below.
+    }
+    fn session_catalog(&self, session: &SessionId) -> Option<bridge_core::catalog::AgentCaps> {
+        self.backend.session_catalog(session)
     }
 }
 

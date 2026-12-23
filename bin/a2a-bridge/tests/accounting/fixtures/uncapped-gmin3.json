@@ -20,6 +20,7 @@
             "node": "review",
             "agent": "agent",
             "effective_model": "good",
+            "resolved_raw_model": "good",
             "effective_effort": null,
             "effective_mode": null,
             "turn": "attempt-33333333333333333333333333333333",
@@ -52,7 +53,7 @@
         }
       ],
       "accounting_records": [
-        "{\"id\":\"attempt-33333333333333333333333333333333\",\"attribution\":{\"execution\":\"exec-11111111111111111111111111111111\",\"run_attempt\":\"attempt-22222222222222222222222222222222\",\"node\":\"review\",\"agent\":\"agent\",\"effective_model\":\"good\",\"effective_effort\":null,\"effective_mode\":null,\"turn\":\"attempt-33333333333333333333333333333333\",\"workflow\":\"flow\",\"attempt_kind\":\"node\",\"billing\":{\"billing_mode\":\"metered\",\"account_group\":\"fixture\"}},\"started_ms\":0,\"utc_day\":0,\"dispatched\":true,\"finalized\":true,\"usage\":{\"used\":99,\"size\":1000,\"cost\":{\"amount\":0.25,\"currency\":\"USD\"},\"terminal\":{\"totalTokens\":15,\"inputTokens\":10,\"outputTokens\":5},\"at_ms\":0},\"cost_invalid\":false}"
+        "{\"id\":\"attempt-33333333333333333333333333333333\",\"attribution\":{\"execution\":\"exec-11111111111111111111111111111111\",\"run_attempt\":\"attempt-22222222222222222222222222222222\",\"node\":\"review\",\"agent\":\"agent\",\"effective_model\":\"good\",\"resolved_raw_model\":\"good\",\"effective_effort\":null,\"effective_mode\":null,\"turn\":\"attempt-33333333333333333333333333333333\",\"workflow\":\"flow\",\"attempt_kind\":\"node\",\"billing\":{\"billing_mode\":\"metered\",\"account_group\":\"fixture\"}},\"started_ms\":0,\"utc_day\":0,\"dispatched\":true,\"finalized\":true,\"usage\":{\"used\":99,\"size\":1000,\"cost\":{\"amount\":0.25,\"currency\":\"USD\"},\"terminal\":{\"totalTokens\":15,\"inputTokens\":10,\"outputTokens\":5},\"at_ms\":0},\"cost_invalid\":false}"
       ],
       "public_failure_projection": [
         {

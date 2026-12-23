@@ -184,10 +184,15 @@ pub struct RetainedSelection {
     generation: SessionGeneration,
     before: SessionSpecFingerprint,
     pub(crate) intended: SessionSpecFingerprint,
+    billing: Option<bridge_core::accounting::BillingSnapshotV1>,
 }
 impl RetainedSelection {
     pub fn fingerprint(&self) -> &SessionSpecFingerprint {
         &self.intended
+    }
+
+    pub fn billing_snapshot(&self) -> Option<&bridge_core::accounting::BillingSnapshotV1> {
+        self.billing.as_ref()
     }
 }
 
@@ -195,6 +200,7 @@ impl RetainedSelection {
 /// The source is read under its idle lock, never released or changed.
 pub struct HandoffPlan {
     entry: Arc<bridge_core::domain::AgentEntry>,
+    bound: Option<bridge_core::ports::BoundEntryUseV1>,
     config: bridge_core::domain::EffectiveConfig,
     cwd: Option<SessionCwd>,
     target: ContextId,
@@ -204,11 +210,18 @@ impl HandoffPlan {
     pub fn config(&self) -> &bridge_core::domain::EffectiveConfig {
         &self.config
     }
+
+    pub fn billing_snapshot(&self) -> Option<&bridge_core::accounting::BillingSnapshotV1> {
+        self.bound
+            .as_ref()
+            .and_then(|bound| bound.billing_snapshot())
+    }
 }
 
 enum CheckoutPin<'a> {
     Retained(&'a RetainedSelection),
     Handoff(Box<HandoffPlan>),
+    Bound(&'a bridge_core::ports::BoundEntryUseV1),
 }
 
 impl SessionManager {
@@ -281,10 +294,14 @@ impl SessionManager {
         if !self.registry.supports_admitted_resolution() {
             return Err(denied);
         }
-        let entry = self
-            .registry
-            .entry_snapshot(agent)
-            .ok_or_else(|| denied.clone())?;
+        let bound = self.registry.bind_entry_use(agent);
+        let entry = match &bound {
+            Some(bound) => Arc::clone(&bound.entry),
+            None => self
+                .registry
+                .entry_snapshot(agent)
+                .ok_or_else(|| denied.clone())?,
+        };
         let config = effective_config(&entry, overrides);
         let tab = self.by_context.lock().await;
         if tab.contains_key(target) || tab.tombstone(target).is_some() {
@@ -328,6 +345,7 @@ impl SessionManager {
         let seed = history.seed(caller)?;
         Ok(HandoffPlan {
             entry,
+            bound,
             config,
             cwd,
             target: target.clone(),
@@ -659,6 +677,7 @@ pub struct GovernedTurnClaim {
     applying: bool,
     attempt: Option<String>,
     entry: Option<Arc<bridge_core::domain::AgentEntry>>,
+    billing: Option<bridge_core::accounting::BillingSnapshotV1>,
     armed: bool,
     abort: CancellationToken,
     observer: Arc<dyn DiagnosticObserver>,
@@ -671,6 +690,10 @@ impl GovernedTurnClaim {
 
     pub fn selection(&self) -> (&AgentId, &bridge_core::domain::EffectiveConfig) {
         (&self.intended.agent, &self.intended.config)
+    }
+
+    pub fn billing_snapshot(&self) -> Option<&bridge_core::accounting::BillingSnapshotV1> {
+        self.billing.as_ref()
     }
 
     fn matches(&self, usage: &bridge_core::translator::PreparedAccountingTurnV1) -> bool {
@@ -1026,6 +1049,7 @@ impl Drop for GovernedTurnClaim {
                 applying: self.applying,
                 attempt: self.attempt.take(),
                 entry: self.entry.take(),
+                billing: self.billing.take(),
                 armed: true,
                 abort: self.abort.clone(),
                 observer: self.observer.clone(),
@@ -1422,6 +1446,23 @@ impl SessionManager {
             .map(CompactionSnapshot::from)
     }
 
+    pub async fn compaction_snapshot_with_billing(
+        &self,
+        ctx: &ContextId,
+    ) -> Option<(
+        CompactionSnapshot,
+        Option<bridge_core::accounting::BillingSnapshotV1>,
+    )> {
+        let tab = self.by_context.lock().await;
+        let h = tab.get(ctx)?;
+        let billing = self
+            .registry
+            .billing_snapshot_for_lease(&h.agent, h.lease.as_ref())
+            .ok()
+            .flatten();
+        Some((CompactionSnapshot::from(h), billing))
+    }
+
     pub(crate) async fn retained_fingerprint(
         &self,
         meta: &bridge_core::permission::TurnMeta,
@@ -1538,11 +1579,17 @@ impl SessionManager {
         if let Some(effort) = overrides.effort {
             intended.config.effort = Some(effort);
         }
+        let billing = self
+            .registry
+            .billing_snapshot_for_lease(&h.agent, h.lease.as_ref())
+            .ok()
+            .flatten();
         Some(RetainedSelection {
             id: h.id.clone(),
             generation: h.generation,
             before: h.fingerprint.clone(),
             intended,
+            billing,
         })
     }
 
@@ -1581,6 +1628,24 @@ impl SessionManager {
             .await
             .get(ctx)
             .map(|h| (h.agent.clone(), h.fingerprint.config.clone()))
+    }
+
+    pub async fn accounting_selection_with_billing(
+        &self,
+        ctx: &ContextId,
+    ) -> Option<(
+        bridge_core::ids::AgentId,
+        bridge_core::domain::EffectiveConfig,
+        Option<bridge_core::accounting::BillingSnapshotV1>,
+    )> {
+        let tab = self.by_context.lock().await;
+        let h = tab.get(ctx)?;
+        let billing = self
+            .registry
+            .billing_snapshot_for_lease(&h.agent, h.lease.as_ref())
+            .ok()
+            .flatten();
+        Some((h.agent.clone(), h.fingerprint.config.clone(), billing))
     }
 
     fn warm_turn_from_handle(
@@ -1776,10 +1841,23 @@ impl SessionManager {
                 );
             }
         }
-        let resolved = self
-            .registry
-            .resolve_observed(&agent, observer.clone())
-            .await?;
+        let bound = self.registry.bind_entry_use(&agent);
+        let resolved = match &bound {
+            Some(bound) => {
+                self.registry
+                    .resolve_bound_entry(bound, observer.clone())
+                    .await?
+            }
+            None => {
+                self.registry
+                    .resolve_observed(&agent, observer.clone())
+                    .await?
+            }
+        };
+        let bound_billing = bound
+            .as_ref()
+            .and_then(|bound| bound.billing_snapshot().cloned());
+        let bound_entry = bound.as_ref().map(|bound| Arc::clone(&bound.entry));
         let mut tab = self.by_context.lock().await;
         if tab.contains_key(ctx) {
             return Err(BridgeError::HandleBusy);
@@ -1814,7 +1892,17 @@ impl SessionManager {
                 last_used: self.clock.now_instant(),
             },
         );
-        let result = self.claim_governed_locked(&mut tab, ctx, None, None, None, true, observer);
+        let result = self
+            .claim_governed_locked(&mut tab, ctx, None, None, None, true, observer)
+            .map(|mut claim| {
+                if let Some(billing) = bound_billing {
+                    claim.billing = Some(billing);
+                }
+                if let Some(entry) = bound_entry {
+                    claim.entry = Some(entry);
+                }
+                claim
+            });
         if result.is_err() {
             tab.remove(ctx);
         }
@@ -1877,6 +1965,9 @@ impl SessionManager {
                 }
             }
         }
+        let billing = self
+            .registry
+            .billing_snapshot_for_lease(&h.agent, h.lease.as_ref())?;
         let claim = GovernedTurnClaim {
             sm: self.clone(),
             ctx: ctx.clone(),
@@ -1891,6 +1982,7 @@ impl SessionManager {
             applying: false,
             attempt: None,
             entry: self.registry.entry_snapshot(&h.agent),
+            billing,
             armed: true,
             abort: CancellationToken::new(),
             observer,
@@ -1931,6 +2023,30 @@ impl SessionManager {
     ) -> Result<WarmTurn, BridgeError> {
         let (res, removed) = self
             .checkout_turn_inner(ctx, agent, overrides, cwd, observer, None)
+            .await;
+        for ctx in &removed {
+            self.prune_child_registration(ctx).await;
+        }
+        res
+    }
+
+    pub async fn checkout_bound_turn_observed(
+        &self,
+        ctx: &ContextId,
+        bound: &bridge_core::ports::BoundEntryUseV1,
+        overrides: Option<AgentOverride>,
+        cwd: Option<SessionCwd>,
+        observer: Arc<dyn DiagnosticObserver>,
+    ) -> Result<WarmTurn, BridgeError> {
+        let (res, removed) = self
+            .checkout_turn_inner(
+                ctx,
+                bound.entry.id.clone(),
+                overrides,
+                cwd,
+                observer,
+                Some(CheckoutPin::Bound(bound)),
+            )
             .await;
         for ctx in &removed {
             self.prune_child_registration(ctx).await;
@@ -2394,10 +2510,11 @@ impl SessionManager {
         // distinguish "no handle at #1, none at #2 either" (proceed fresh, unchanged) from "a handle was
         // here at #1 but is gone at #2" (a concurrent release/reap landed in the off-lock window below —
         // must NOT fresh-mint; see the check at lock #2).
-        let (retained, handoff) = match pin {
-            Some(CheckoutPin::Retained(r)) => (Some(r), None),
-            Some(CheckoutPin::Handoff(p)) => (None, Some(p)),
-            None => (None, None),
+        let (retained, handoff, bound) = match pin {
+            Some(CheckoutPin::Retained(r)) => (Some(r), None, None),
+            Some(CheckoutPin::Handoff(p)) => (None, Some(p), None),
+            Some(CheckoutPin::Bound(b)) => (None, None, Some(b)),
+            None => (None, None, None),
         };
         let mut saw_handle = false;
         {
@@ -2426,13 +2543,17 @@ impl SessionManager {
             }
         }
 
-        let resolution = match &handoff {
-            Some(p) => {
-                self.registry
-                    .resolve_admitted_observed(&p.entry, observer)
-                    .await
-            }
-            None => self.registry.resolve_observed(&agent, observer).await,
+        let resolution = match (&handoff, bound) {
+            (Some(p), _) => match &p.bound {
+                Some(bound) => self.registry.resolve_bound_entry(bound, observer).await,
+                None => {
+                    self.registry
+                        .resolve_admitted_observed(&p.entry, observer)
+                        .await
+                }
+            },
+            (None, Some(bound)) => self.registry.resolve_bound_entry(bound, observer).await,
+            (None, None) => self.registry.resolve_observed(&agent, observer).await,
         };
         let resolved = match resolution {
             Ok(resolved) => resolved,

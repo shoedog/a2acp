@@ -76,6 +76,17 @@ impl WorkflowAccountingInvocationV1 {
         kind: &str,
         config: &EffectiveConfig,
     ) -> Result<WorkflowAccountingSelectionV1, BridgeError> {
+        self.select_with_billing(node, agent, kind, config, None)
+    }
+
+    pub fn select_with_billing(
+        &self,
+        node: &NodeId,
+        agent: &AgentId,
+        kind: &str,
+        config: &EffectiveConfig,
+        billing: Option<bridge_core::accounting::BillingSnapshotV1>,
+    ) -> Result<WorkflowAccountingSelectionV1, BridgeError> {
         let selection = AccountingSelectionV1::new(
             self.owner.clone(),
             UsageAttributionV1 {
@@ -92,6 +103,7 @@ impl WorkflowAccountingInvocationV1 {
         Ok(WorkflowAccountingSelectionV1 {
             accounting: self.accounting.clone(),
             selection,
+            billing,
         })
     }
 }
@@ -101,6 +113,7 @@ impl WorkflowAccountingInvocationV1 {
 pub struct WorkflowAccountingSelectionV1 {
     accounting: AccountingV1,
     selection: AccountingSelectionV1,
+    billing: Option<bridge_core::accounting::BillingSnapshotV1>,
 }
 
 impl WorkflowAccountingSelectionV1 {
@@ -174,6 +187,8 @@ impl WorkflowAccountingSelectionV1 {
     /// `PreparedAccountingTurnV1::reject_preparation` on an admitted rejection.
     /// Dropping a prepared turn deliberately leaves a pending row.
     pub async fn prepare(self) -> Result<PreparedAccountingTurnV1, BridgeError> {
-        self.selection.start(&self.accounting).await
+        self.selection
+            .start_with_billing(&self.accounting, self.billing.as_ref())
+            .await
     }
 }

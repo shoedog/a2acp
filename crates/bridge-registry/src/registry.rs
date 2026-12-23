@@ -116,6 +116,10 @@ pub(crate) struct Slot {
     /// the complete frozen provider-effect digest so two effective cwds can never alias.
     pub bound_backends: SyncMutex<BoundBackendMap>,
     pub retired: Arc<AtomicBool>,
+    /// Set by `spawn_retirement` once its drain loop has finished inspecting `backend`.
+    /// Prevents `resolve_bound_entry` from leaving a late-initialized backend unretired on a
+    /// slot whose retirement task has already exited.
+    pub retirement_finished: Arc<AtomicBool>,
     pub leases: Arc<AtomicUsize>,
     /// Notified on every lease drop so the detached retirement task wakes the
     /// instant `leases` reaches zero (no sleep-polling).
@@ -132,12 +136,18 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
+    #[cfg(test)]
     fn new(entry: AgentEntry) -> Arc<Self> {
+        Self::new_arc(Arc::new(entry))
+    }
+
+    fn new_arc(entry: Arc<AgentEntry>) -> Arc<Self> {
         Arc::new(Self {
-            entry: ArcSwap::from_pointee(entry),
+            entry: ArcSwap::from(entry),
             backend: OnceCell::new(),
             bound_backends: SyncMutex::new(HashMap::new()),
             retired: Arc::new(AtomicBool::new(false)),
+            retirement_finished: Arc::new(AtomicBool::new(false)),
             leases: Arc::new(AtomicUsize::new(0)),
             lease_notify: Arc::new(Notify::new()),
             lease_acquisitions: Arc::new(AtomicU64::new(0)),
@@ -199,10 +209,14 @@ impl IdleWatch {
     }
 }
 
-/// Immutable-by-swap registry state: the slot map plus the default agent id.
+/// Immutable-by-swap registry state: generation, slots, entries, default id, and billing table.
+/// Published in one `ArcSwap::store` so every reader observes a consistent snapshot (Issue #212).
 pub(crate) struct State {
+    pub generation: u64,
     pub slots: HashMap<AgentId, Arc<Slot>>,
+    pub entries: HashMap<AgentId, Arc<AgentEntry>>,
     pub default: AgentId,
+    pub billing_identities: Arc<[bridge_core::routing::BillingIdentityV1]>,
 }
 
 /// RAII lease: increments a slot's active count on construction, decrements on
@@ -212,16 +226,18 @@ struct LeaseGuard {
     count: Arc<AtomicUsize>,
     notify: Arc<Notify>,
     retired: Arc<AtomicBool>,
+    slot_identity: usize,
 }
 impl LeaseGuard {
     /// Count the lease, THEN bump the acquisition epoch (the order [`Slot::claim_idle`] relies on).
-    fn acquire(slot: &Slot) -> Self {
+    fn acquire(slot: &Arc<Slot>) -> Self {
         slot.leases.fetch_add(1, SeqCst);
         slot.lease_acquisitions.fetch_add(1, SeqCst);
         Self {
             count: slot.leases.clone(),
             notify: slot.lease_notify.clone(),
             retired: slot.retired.clone(),
+            slot_identity: Arc::as_ptr(slot) as usize,
         }
     }
 }
@@ -235,6 +251,10 @@ impl Drop for LeaseGuard {
 impl Lease for LeaseGuard {
     fn is_retired(&self) -> bool {
         self.retired.load(SeqCst)
+    }
+
+    fn slot_identity(&self) -> Option<usize> {
+        Some(self.slot_identity)
     }
 }
 
@@ -461,15 +481,21 @@ impl Registry {
         grace: Duration,
     ) -> Result<Self, BridgeError> {
         validate(&snap)?;
-        let slots = snap
-            .entries
-            .into_iter()
-            .map(|e| (e.id.clone(), Slot::new(e)))
-            .collect();
+        let mut slots = HashMap::with_capacity(snap.entries.len());
+        let mut entries = HashMap::with_capacity(snap.entries.len());
+        for e in snap.entries {
+            let id = e.id.clone();
+            let entry = Arc::new(e);
+            slots.insert(id.clone(), Slot::new_arc(Arc::clone(&entry)));
+            entries.insert(id, entry);
+        }
         Ok(Self {
             state: Arc::new(ArcSwap::from_pointee(State {
+                generation: 0,
                 slots,
+                entries,
                 default: snap.default,
+                billing_identities: Arc::from(snap.billing_identities),
             })),
             spawn,
             bound_aware_spawn,
@@ -522,13 +548,17 @@ impl Registry {
     ) -> Result<Resolved, BridgeError> {
         Self::observe_resolve(&observer, PhaseStatus::Started, None).await?;
         loop {
-            // Clone the slot Arc out of a short scope so the ArcSwap Guard is
-            // dropped before any await (clippy: no Guard held across await).
-            let slot = {
+            // Clone the slot and entry Arcs from ONE immutable state snapshot so
+            // config-only reloads cannot produce a torn pair, and drop the ArcSwap
+            // Guard before any await (clippy: no Guard held across await).
+            let pair = {
                 let st = self.state.load();
-                st.slots.get(id).cloned()
+                st.slots
+                    .get(id)
+                    .cloned()
+                    .and_then(|slot| st.entries.get(id).cloned().map(|entry| (slot, entry)))
             };
-            let Some(slot) = slot else {
+            let Some((slot, entry_for_spawn)) = pair else {
                 if admitted.is_some() {
                     return Err(BridgeError::ConfigMismatch {
                         field: "fallback entry",
@@ -546,18 +576,18 @@ impl Registry {
             // `backend.reused` to their own observer.
             let initialized_here = Arc::new(AtomicBool::new(false));
             let initialized_in_closure = initialized_here.clone();
-            let entry_for_spawn = slot.entry.load_full();
             if admitted.is_some_and(|entry| !Arc::ptr_eq(entry, &entry_for_spawn)) {
                 return Err(BridgeError::ConfigMismatch {
                     field: "fallback entry",
                 });
             }
             let observer_for_spawn = observer.clone();
+            let spawn_entry = Arc::clone(&entry_for_spawn);
             let backend = match slot
                 .backend
                 .get_or_try_init(|| {
                     initialized_in_closure.store(true, SeqCst);
-                    (self.spawn)(entry_for_spawn.clone(), None, observer_for_spawn)
+                    (self.spawn)(spawn_entry, None, observer_for_spawn)
                 })
                 .await
             {
@@ -597,8 +627,16 @@ impl Registry {
 
             let code = (!initialized_here.load(SeqCst)).then_some("backend.reused");
             Self::observe_resolve(&observer, PhaseStatus::Completed, code).await?;
+            let resolved_entry = admitted.cloned().unwrap_or_else(|| {
+                self.state
+                    .load()
+                    .entries
+                    .get(id)
+                    .cloned()
+                    .unwrap_or(entry_for_spawn)
+            });
             return Ok(Resolved {
-                entry: admitted.cloned().unwrap_or_else(|| slot.entry.load_full()),
+                entry: resolved_entry,
                 backend,
                 lease: Box::new(lease),
             });
@@ -644,6 +682,7 @@ impl Registry {
         slot.lease_notify.notify_waiters();
         tokio::spawn(async move {
             Self::wait_for_slot_drain(&slot, grace).await;
+            slot.retirement_finished.store(true, SeqCst);
             if let Some(b) = slot.backend.get() {
                 let _ = Self::retire_join_or_refuse(&agent, b).await;
             }
@@ -765,7 +804,11 @@ impl Registry {
         };
         let _g = write_lock.lock().await;
         let cur = state.load_full();
-        let entry = slot.entry.load_full();
+        let entry = cur
+            .entries
+            .get(&slot.entry.load().id)
+            .cloned()
+            .unwrap_or_else(|| slot.entry.load_full());
         let mapped = cur
             .slots
             .get(&entry.id)
@@ -774,7 +817,7 @@ impl Registry {
             return true;
         }
         let mut next = cur.slots.clone();
-        next.insert(entry.id.clone(), Slot::new((*entry).clone()));
+        next.insert(entry.id.clone(), Slot::new_arc(Arc::clone(&entry)));
 
         watch.pause_at(IdleSeam::BeforeClaim).await;
         // A lease taken at ANY point since `epoch` (including while we waited for the lock or just
@@ -784,8 +827,11 @@ impl Registry {
         }
         watch.pause_at(IdleSeam::AfterClaim).await;
         state.store(Arc::new(State {
+            generation: cur.generation,
             slots: next,
+            entries: cur.entries.clone(),
             default: cur.default.clone(),
+            billing_identities: Arc::clone(&cur.billing_identities),
         }));
         slot.retired.store(true, SeqCst);
         tracing::info!(
@@ -827,13 +873,18 @@ impl AgentRegistry for Registry {
 
     fn bind_entry_use(&self, id: &AgentId) -> Option<BoundEntryUseV1> {
         loop {
-            // Capture one exact slot from one immutable state snapshot. The lease is acquired
-            // before inspecting `retired`, matching `resolve_with_observer` and closing the
-            // zero-lease retirement window.
-            let slot = {
+            // Capture slot, entry, generation, and billing identities from ONE immutable state
+            // snapshot (Issue #212). The lease is acquired before inspecting `retired`, matching
+            // `resolve_with_observer` and closing the zero-lease retirement window.
+            let (generation, slot, entry, billing) = {
                 let state = self.state.load();
-                state.slots.get(id).cloned()
-            }?;
+                let slot = state.slots.get(id).cloned()?;
+                let entry = state.entries.get(id).cloned()?;
+                let billing = bridge_core::accounting::BillingSnapshotV1::new(Arc::clone(
+                    &state.billing_identities,
+                ));
+                (state.generation, slot, entry, billing)
+            };
             let lease = LeaseGuard::acquire(&slot);
             // An idle-retirement claim is held only for a few synchronous steps under the writer
             // lock before it is either dropped or followed by the swap, so retrying is bounded.
@@ -842,20 +893,21 @@ impl AgentRegistry for Registry {
                 continue;
             }
 
-            // ArcSwap yields an immutable entry object. A config-only reload may publish a new
-            // object on the same slot after this load; that is fine because the bound use owns
-            // this exact Arc and `resolve_bound` must initialize from it.
-            let entry = slot.entry.load_full();
-
-            // Revalidate that this exact slot is still the live mapping after both the lease and
-            // entry capture. A replacing reload sets `retired` synchronously after its state swap;
-            // either mismatch causes a retry without returning a mixed-generation token.
+            // Revalidate that this exact generation and slot are still live after acquiring the
+            // lease. A concurrent config-only or replacing reload bumps `generation`; a replacing
+            // reload also sets `retired` synchronously after its state swap. Either mismatch
+            // retries cleanly without returning a mixed-generation token.
             let still_live = {
                 let state = self.state.load();
-                state
-                    .slots
-                    .get(id)
-                    .is_some_and(|mapped| Arc::ptr_eq(mapped, &slot))
+                state.generation == generation
+                    && state
+                        .slots
+                        .get(id)
+                        .is_some_and(|mapped| Arc::ptr_eq(mapped, &slot))
+                    && state
+                        .entries
+                        .get(id)
+                        .is_some_and(|mapped| Arc::ptr_eq(mapped, &entry))
             } && !slot.retired.load(SeqCst);
             if !still_live {
                 drop(lease);
@@ -864,11 +916,103 @@ impl AgentRegistry for Registry {
 
             let serial = self.next_bound_use.fetch_add(1, SeqCst);
             return Some(BoundEntryUseV1 {
-                use_token: EntryUseTokenV1::new(slot, &entry, serial),
+                use_token: EntryUseTokenV1::new_with_billing(slot, &entry, serial, billing),
                 entry,
                 lease: Box::new(lease),
             });
         }
+    }
+
+    async fn resolve_bound_entry(
+        &self,
+        bound: &BoundEntryUseV1,
+        observer: Arc<dyn DiagnosticObserver>,
+    ) -> Result<Resolved, BridgeError> {
+        let Some(slot) = bound.use_token.downcast_slot::<Slot>() else {
+            return Err(BridgeError::BindUnsupported);
+        };
+        if !bound.use_token.matches_entry(&bound.entry) {
+            return Err(BridgeError::ConfigMismatch {
+                field: "bound_entry",
+            });
+        }
+
+        Self::observe_resolve(&observer, PhaseStatus::Started, None).await?;
+        let initialized_here = Arc::new(AtomicBool::new(false));
+        let initialized_in_closure = initialized_here.clone();
+        let entry_for_spawn = Arc::clone(&bound.entry);
+        let observer_for_spawn = observer.clone();
+        let backend = match slot
+            .backend
+            .get_or_try_init(|| {
+                initialized_in_closure.store(true, SeqCst);
+                (self.spawn)(entry_for_spawn, None, observer_for_spawn)
+            })
+            .await
+        {
+            Ok(backend) => backend.clone(),
+            Err(error) => {
+                Self::observe_resolve(
+                    &observer,
+                    PhaseStatus::Failed,
+                    Some("backend.initialize_failed"),
+                )
+                .await?;
+                return Err(error);
+            }
+        };
+
+        // `bound.lease` kept this slot pinned across the spawn, so a concurrent reload's
+        // retirement task normally waits for `leases == 0`. If its grace deadline already elapsed
+        // and it finished before our spawn completed, retire this late backend immediately instead
+        // of leaking it.
+        if slot.retirement_finished.load(SeqCst) {
+            if initialized_here.load(SeqCst) {
+                let _ = Self::retire_join_or_refuse(&bound.entry.id, &backend).await;
+            }
+            return Err(BridgeError::SessionExpired);
+        }
+
+        let lease = LeaseGuard::acquire(&slot);
+        self.start_idle_watch(&slot);
+        let code = (!initialized_here.load(SeqCst)).then_some("backend.reused");
+        Self::observe_resolve(&observer, PhaseStatus::Completed, code).await?;
+        Ok(Resolved {
+            entry: Arc::clone(&bound.entry),
+            backend,
+            lease: Box::new(lease),
+        })
+    }
+
+    fn billing_snapshot_for_lease(
+        &self,
+        agent: &AgentId,
+        lease: &dyn Lease,
+    ) -> Result<Option<bridge_core::accounting::BillingSnapshotV1>, BridgeError> {
+        let state = self.state.load();
+        if lease.is_retired() {
+            return Err(BridgeError::SessionExpired);
+        }
+        let matches_live_slot = match lease.slot_identity() {
+            Some(expected) => state
+                .slots
+                .get(agent)
+                .is_some_and(|slot| Arc::as_ptr(slot) as usize == expected),
+            None => true,
+        };
+        if !matches_live_slot {
+            return Err(BridgeError::SessionExpired);
+        }
+        Ok(Some(bridge_core::accounting::BillingSnapshotV1::new(
+            Arc::clone(&state.billing_identities),
+        )))
+    }
+
+    fn billing_snapshot(&self) -> Option<bridge_core::accounting::BillingSnapshotV1> {
+        let state = self.state.load();
+        Some(bridge_core::accounting::BillingSnapshotV1::new(Arc::clone(
+            &state.billing_identities,
+        )))
     }
 
     async fn resolve_bound(
@@ -968,7 +1112,10 @@ impl AgentRegistry for Registry {
             .slots
             .get(&bound.entry.id)
             .is_some_and(|mapped| Arc::ptr_eq(mapped, &slot))
-            && Arc::ptr_eq(&slot.entry.load_full(), &bound.entry)
+            && current
+                .entries
+                .get(&bound.entry.id)
+                .is_some_and(|mapped| Arc::ptr_eq(mapped, &bound.entry))
             && !slot.retired.load(SeqCst);
         if !still_exact {
             return;
@@ -998,10 +1145,16 @@ impl AgentRegistry for Registry {
         }
 
         let mut next = current.slots.clone();
-        next.insert(bound.entry.id.clone(), Slot::new((*bound.entry).clone()));
+        next.insert(
+            bound.entry.id.clone(),
+            Slot::new_arc(Arc::clone(&bound.entry)),
+        );
         self.state.store(Arc::new(State {
+            generation: current.generation,
             slots: next,
+            entries: current.entries.clone(),
             default: current.default.clone(),
+            billing_identities: Arc::clone(&current.billing_identities),
         }));
         slot.retired.store(true, SeqCst);
         Self::spawn_retirement(slot, INVALIDATE_RETIRE_GRACE);
@@ -1013,20 +1166,18 @@ impl AgentRegistry for Registry {
 
     fn configured_effective(&self, id: &AgentId) -> Option<bridge_core::domain::EffectiveConfig> {
         let state = self.state.load();
-        let slot = state.slots.get(id)?;
-        let entry = slot.entry.load();
+        let entry = state.entries.get(id)?;
         Some(bridge_core::domain::effective_config(entry.as_ref(), None))
     }
 
     fn mcp_advertisement(&self) -> Vec<(String, Vec<String>)> {
-        // Read each slot's (swappable) entry config — NO spawn — and report the MCP server names
+        // Read each entry from the immutable snapshot — NO spawn — and report the MCP server names
         // for agents that have any. Sorted for a stable agent-card (ADR-0028).
         let st = self.state.load();
         let mut out: Vec<(String, Vec<String>)> = st
-            .slots
+            .entries
             .iter()
-            .filter_map(|(id, slot)| {
-                let entry = slot.entry.load();
+            .filter_map(|(id, entry)| {
                 if entry.mcp.is_empty() {
                     None
                 } else {
@@ -1043,59 +1194,72 @@ impl AgentRegistry for Registry {
 
     async fn apply(&self, desired: RegistrySnapshot) -> Result<(), BridgeError> {
         let _g = self.write_lock.lock().await;
-        // Atomic reconcile [spec §7]:
+        // Atomic reconcile [spec §7, Issue #212]:
         //  - validate first → malformed config is rejected before any state change.
         //  - reuse the live slot for a config-only edit (same spawn-frozen identity)
         //    so its warm OnceCell backend + active leases survive [req #1].
         //  - a new slot for an add OR any spawn-frozen identity change.
-        //  - swap the (slots, default) pair in ONE store → no partial-snapshot window.
+        //  - swap (generation, slots, entries, default, billing_identities) in ONE store →
+        //    no partial-snapshot or config/billing skew window.
         //  - retire by slot-INSTANCE identity (Arc ptr) = removed ∪ replaced [req #2];
         //    retired slots are simply absent from `next` so resolve can't livelock [req #3].
         validate(&desired)?;
         let old = self.state.load_full();
         let mut next: HashMap<AgentId, Arc<Slot>> = HashMap::new();
+        let mut next_entries: HashMap<AgentId, Arc<AgentEntry>> =
+            HashMap::with_capacity(desired.entries.len());
+        let mut reused_entry_updates: Vec<(Arc<Slot>, Arc<AgentEntry>)> = Vec::new();
         for e in desired.entries {
-            // `e` is owned; clone the id before moving `e` into the slot.
+            // `e` is owned; clone the id before moving `e` into the Arc.
             let id = e.id.clone();
-            let reuse = old.slots.get(&id).filter(|cur| {
-                let c = cur.entry.load();
-                c.cmd == e.cmd
-                    && c.base_url == e.base_url
-                    && c.args == e.args
-                    && c.cwd == e.cwd
-                    && c.auth_method == e.auth_method
-                    && c.pre_authenticated == e.pre_authenticated
-                    && c.kind == e.kind
-                    // These are frozen into the backend at spawn and never refreshed on warm reuse,
-                    // so a change to any MUST force a fresh slot. In particular, auth policy changes
-                    // must not leave an already-spawned connection alive under the old policy.
-                    && c.sandbox == e.sandbox
-                    && c.session_cwd == e.session_cwd
-                    && c.api_key_env == e.api_key_env
-                    && c.watchdog == e.watchdog
-                    && c.liveness == e.liveness
-                    && c.mcp == e.mcp
-                    && c.mcp_delivery == e.mcp_delivery
-                    && c.rename_new_sessions == e.rename_new_sessions
+            let entry = Arc::new(e);
+            let reuse = old.slots.get(&id).filter(|_| {
+                old.entries.get(&id).is_some_and(|c| {
+                    c.cmd == entry.cmd
+                        && c.base_url == entry.base_url
+                        && c.args == entry.args
+                        && c.cwd == entry.cwd
+                        && c.auth_method == entry.auth_method
+                        && c.pre_authenticated == entry.pre_authenticated
+                        && c.kind == entry.kind
+                        // These are frozen into the backend at spawn and never refreshed on warm reuse,
+                        // so a change to any MUST force a fresh slot. In particular, auth policy changes
+                        // must not leave an already-spawned connection alive under the old policy.
+                        && c.sandbox == entry.sandbox
+                        && c.session_cwd == entry.session_cwd
+                        && c.api_key_env == entry.api_key_env
+                        && c.watchdog == entry.watchdog
+                        && c.liveness == entry.liveness
+                        && c.mcp == entry.mcp
+                        && c.mcp_delivery == entry.mcp_delivery
+                        && c.rename_new_sessions == entry.rename_new_sessions
+                })
             });
             match reuse {
-                // Config-only edit: keep the warm slot, swap only its entry config.
+                // Config-only edit: keep the warm slot; publish the new entry atomically via `State`.
                 Some(cur) => {
-                    cur.entry.store(Arc::new(e));
-                    next.insert(id, cur.clone());
+                    reused_entry_updates.push((cur.clone(), Arc::clone(&entry)));
+                    next.insert(id.clone(), cur.clone());
                 }
                 // Add OR cmd/args/cwd/auth change → fresh slot (cold backend).
                 None => {
-                    next.insert(id, Slot::new(e));
+                    next.insert(id.clone(), Slot::new_arc(Arc::clone(&entry)));
                 }
             }
+            next_entries.insert(id, entry);
         }
 
-        // ATOMIC: store the slot map and default together in a single ArcSwap swap.
+        // ATOMIC: store generation, slots, entries, default, and billing together in ONE ArcSwap swap.
         self.state.store(Arc::new(State {
+            generation: old.generation + 1,
             slots: next.clone(),
+            entries: next_entries,
             default: desired.default,
+            billing_identities: Arc::from(desired.billing_identities),
         }));
+        for (slot, entry) in reused_entry_updates {
+            slot.entry.store(entry);
+        }
 
         // Retire by slot-instance identity = removed ∪ replaced. The old `State` Arc
         // (and thus the removed slots + their leases) stays alive until this loop ends.
@@ -1120,12 +1284,19 @@ impl AgentRegistry for Registry {
         let Some(old_slot) = cur.slots.get(agent).cloned() else {
             return;
         };
-        let entry = old_slot.entry.load_full();
+        let entry = cur
+            .entries
+            .get(agent)
+            .cloned()
+            .unwrap_or_else(|| old_slot.entry.load_full());
         let mut next = cur.slots.clone();
-        next.insert(agent.clone(), Slot::new((*entry).clone()));
+        next.insert(agent.clone(), Slot::new_arc(entry));
         self.state.store(Arc::new(State {
+            generation: cur.generation,
             slots: next,
+            entries: cur.entries.clone(),
             default: cur.default.clone(),
+            billing_identities: Arc::clone(&cur.billing_identities),
         }));
 
         old_slot.retired.store(true, SeqCst);
@@ -1134,7 +1305,7 @@ impl AgentRegistry for Registry {
 
     fn entry_snapshot(&self, id: &AgentId) -> Option<Arc<AgentEntry>> {
         let st = self.state.load();
-        st.slots.get(id).map(|slot| slot.entry.load_full())
+        st.entries.get(id).cloned()
     }
 
     fn list(&self) -> Vec<AgentId> {
@@ -3313,4 +3484,94 @@ mod tests {
     // the bridge-claude retirement, so there is no 2nd kind to flip. It returns when a
     // 2nd kind (B1 ClaudeApi) re-expands the seam. The cmd/args/cwd/auth_method reuse-
     // identity is still covered by the other apply() tests.)
+
+    #[tokio::test]
+    async fn bind_entry_use_captures_atomic_entry_and_billing_generation_across_replacing_reload() {
+        use bridge_core::accounting::BillingIdentityProviderV1;
+        use bridge_core::routing::{BillingIdentityV1, BillingModeV1};
+
+        let make_snap = |auth: &str, group: &str| {
+            let mut e = entry("a");
+            e.model = Some("m".into());
+            e.auth_method = Some(auth.into());
+            RegistrySnapshot {
+                default: AgentId::parse("a").unwrap(),
+                entries: vec![e],
+                allowed_cmds: vec!["fake-cmd".into()],
+                billing_identities: vec![BillingIdentityV1 {
+                    agent: AgentId::parse("a").unwrap(),
+                    effective_model: "m".into(),
+                    billing_mode: BillingModeV1::Metered,
+                    account_group: group.into(),
+                }],
+            }
+        };
+
+        let spawned_auths = Arc::new(StdMutex::new(Vec::<Option<String>>::new()));
+        let spawn: ObservedSpawnFn = {
+            let spawned_auths = Arc::clone(&spawned_auths);
+            Arc::new(move |entry, _observer| {
+                spawned_auths
+                    .lock()
+                    .unwrap()
+                    .push(entry.auth_method.clone());
+                Box::pin(async move {
+                    Ok(Arc::new(FakeBackend {
+                        retired: Arc::new(AtomicUsize::new(0)),
+                    }) as Arc<dyn AgentBackend>)
+                })
+            })
+        };
+
+        let registry = Registry::new_observed(make_snap("auth-a", "acct-a"), spawn).unwrap();
+        let id = AgentId::parse("a").unwrap();
+
+        // Bind gen A BEFORE a replacing reload publishes gen B.
+        let bound_a = registry.bind_entry_use(&id).expect("bind gen A");
+        assert_eq!(
+            bound_a
+                .billing_snapshot()
+                .and_then(|snap| snap.identity("a", Some("m")))
+                .map(|b| b.account_group),
+            Some("acct-a".into())
+        );
+
+        // Replacing reload (auth_method + account_group changed, same agent/model).
+        registry.apply(make_snap("auth-b", "acct-b")).await.unwrap();
+
+        // Resolving via `bound_a` must execute gen A (auth-a) matching its bound acct-a billing,
+        // NOT gen B (auth-b).
+        let resolved_a = registry
+            .resolve_bound_entry(&bound_a, Arc::new(NoopDiagnosticObserver::default()))
+            .await
+            .unwrap();
+        assert_eq!(resolved_a.entry.auth_method.as_deref(), Some("auth-a"));
+        assert_eq!(
+            spawned_auths.lock().unwrap().as_slice(),
+            &[Some("auth-a".to_string())]
+        );
+
+        // `billing_snapshot_for_lease` refuses the retired gen A lease after replacing reload.
+        assert!(matches!(
+            registry.billing_snapshot_for_lease(&id, resolved_a.lease.as_ref()),
+            Err(BridgeError::SessionExpired)
+        ));
+        drop(resolved_a);
+        drop(bound_a);
+
+        // Now resolve live gen B, then perform a config-only reload (same auth-b, new acct-c).
+        let resolved_b = registry.resolve(&id).await.unwrap();
+        assert_eq!(resolved_b.entry.auth_method.as_deref(), Some("auth-b"));
+        registry.apply(make_snap("auth-b", "acct-c")).await.unwrap();
+
+        // Config-only reload keeps the live slot alive and exposes the updated acct-c billing.
+        let billing_c = registry
+            .billing_snapshot_for_lease(&id, resolved_b.lease.as_ref())
+            .expect("config-only reload preserves live slot lease")
+            .expect("registry provides billing snapshot");
+        assert_eq!(
+            billing_c.identity("a", Some("m")).map(|b| b.account_group),
+            Some("acct-c".into())
+        );
+    }
 }

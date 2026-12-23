@@ -614,6 +614,17 @@ pub trait TaskStore: HarvestAuditStore + Send + Sync {
     ) -> Result<(), BridgeError> {
         Err(BridgeError::StoreFailure)
     }
+    async fn update_usage_attempt_with_resolved_model_v1(
+        &self,
+        id: &str,
+        dispatched: bool,
+        usage: Option<crate::orch::UsageSnapshot>,
+        finalized: bool,
+        _resolved_raw_model: Option<&str>,
+    ) -> Result<(), BridgeError> {
+        self.update_usage_attempt_v1(id, dispatched, usage, finalized)
+            .await
+    }
     /// Establish accounting coverage without reading or aggregating historical attempts.
     /// Stores that support governed direct execution must opt in; defaults fail closed.
     async fn ensure_usage_coverage_v1(&self) -> Result<(), BridgeError> {

@@ -631,6 +631,8 @@ pub struct ContainerRwBackend {
     /// removal so observed cleanup can join the exact detached attempt. A later
     /// container generation for the same session replaces the settled entry.
     session_reaps: StdMutex<HashMap<SessionId, ReapOwner>>,
+    /// Latest per-session catalog observed from the inner backend once prompt dispatch succeeds.
+    session_catalogs: StdMutex<HashMap<SessionId, bridge_core::catalog::AgentCaps>>,
     /// Warm mode only: sessions with an in-flight turn → the turn's monotonic epoch (concurrency reject).
     /// The epoch lets a stale (early-drop) detached clear remove ONLY its own turn's marker, never a later
     /// turn's (review finding: a bare `HashSet` clear could erase the next turn's marker).
@@ -723,6 +725,7 @@ impl ContainerRwBackend {
             lifecycle: Lifecycle::PerTurn,
             warm: Mutex::new(HashMap::new()),
             session_reaps: StdMutex::new(HashMap::new()),
+            session_catalogs: StdMutex::new(HashMap::new()),
             turn_active: Arc::new(Mutex::new(HashMap::new())),
             turn_epoch: AtomicU64::new(0),
         })
@@ -1366,8 +1369,27 @@ impl ContainerRwBackend {
         };
         drop(dispatch);
         let inner_stream = match prompt_result {
-            Ok(s) => s,
+            Ok(s) => {
+                let catalog = inner.session_catalog(session);
+                let mut catalogs = self
+                    .session_catalogs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match catalog {
+                    Some(caps) => {
+                        catalogs.insert(session.clone(), caps);
+                    }
+                    None => {
+                        catalogs.remove(session);
+                    }
+                }
+                s
+            }
             Err(e) => {
+                self.session_catalogs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(session);
                 if cache_miss {
                     // First-turn failure → reap + remove (no cumulative work to protect).
                     let mut warm = self.warm.lock().await;
@@ -1736,8 +1758,27 @@ impl ContainerRwBackend {
         };
         drop(dispatch);
         let inner_stream = match prompt_result {
-            Ok(s) => s,
+            Ok(s) => {
+                let catalog = wi.inner.session_catalog(session);
+                let mut catalogs = self
+                    .session_catalogs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match catalog {
+                    Some(caps) => {
+                        catalogs.insert(session.clone(), caps);
+                    }
+                    None => {
+                        catalogs.remove(session);
+                    }
+                }
+                s
+            }
             Err(e) => {
+                self.session_catalogs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(session);
                 let mut inflight = self.inflight.lock().await;
                 if inflight.get(session).map(InflightState::generation) == Some(generation) {
                     inflight.remove(session);
@@ -1948,6 +1989,10 @@ impl AgentBackend for ContainerRwBackend {
         self.session_cfg.lock().await.remove(session);
         self.pending_turn_meta.lock().await.remove(session);
         self.pending_turn_liveness.lock().await.remove(session);
+        self.session_catalogs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session);
         result.map_err(|failure| match build_reap_failure(failure) {
             Ok(diagnostic) => container_reap_failure_error(diagnostic),
             Err(error) => error,
@@ -1967,6 +2012,10 @@ impl AgentBackend for ContainerRwBackend {
         self.session_cfg.lock().await.remove(session);
         self.pending_turn_meta.lock().await.remove(session);
         self.pending_turn_liveness.lock().await.remove(session);
+        self.session_catalogs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session);
         result
     }
 
@@ -1986,6 +2035,10 @@ impl AgentBackend for ContainerRwBackend {
         self.session_cfg.lock().await.remove(session);
         self.pending_turn_meta.lock().await.remove(session);
         self.pending_turn_liveness.lock().await.remove(session);
+        self.session_catalogs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session);
         result.map_err(|failure| match build_reap_failure(failure) {
             Ok(diagnostic) => container_reap_failure_error(diagnostic),
             Err(error) => error,
@@ -2005,7 +2058,19 @@ impl AgentBackend for ContainerRwBackend {
         self.session_cfg.lock().await.remove(session);
         self.pending_turn_meta.lock().await.remove(session);
         self.pending_turn_liveness.lock().await.remove(session);
+        self.session_catalogs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session);
         result
+    }
+
+    fn session_catalog(&self, session: &SessionId) -> Option<bridge_core::catalog::AgentCaps> {
+        self.session_catalogs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session)
+            .cloned()
     }
 
     async fn set_host_custody(&self, held: bool) -> Result<(), BridgeError> {
@@ -2103,6 +2168,10 @@ impl AgentBackend for ContainerRwBackend {
                 };
             }
         }
+        self.session_catalogs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         match first_error {
             Some(error) => Err(error),
             None => Ok(()),
