@@ -7993,7 +7993,10 @@ impl WorkflowExecutor {
                         let mut cleanup_deadline_fired = $deadline_already_fired;
                         let mut transferred_nodes: HashSet<NodeId> = $initial_transferred;
                         let mut had_untransferred = $initial_untransferred;
-                        if scheduler_active && !cleanup_deadline_fired {
+                        // Bound error drains even when the frozen R2f1b scheduler is not
+                        // active (e.g. a legacy worktree sibling stalled in Git teardown)
+                        // using the same `CLEANUP_TAIL_MS` budget and custody handoff path.
+                        if !cleanup_deadline_fired {
                             arm_scheduler_cleanup!();
                         }
                         while !inflight.is_empty() {
@@ -8012,40 +8015,36 @@ impl WorkflowExecutor {
                                         }
                                     }
                                 }
-                            } else if scheduler_active {
-                                if let Some((anchor, deadline)) = scheduler_cleanup {
-                                    let due_ms = anchor
-                                        .saturating_add(deadline)
-                                        .saturating_sub(scheduler_started_ms);
-                                    tokio::select! {
-                                        biased;
-                                        item = inflight.next() => Some(item),
-                                        _ = wait_for_attempt_offset_v1(
-                                            &scheduler_schedule,
-                                            scheduler_started_ms,
-                                            due_ms,
-                                        ) => {
-                                            cleanup_deadline_fired = true;
-                                            let _ = scheduler_cleanup.take();
-                                            let (confirmed, untransferred, _secondary_error) =
-                                                transfer_cleanup_deadline_for_nodes(
-                                                    cleanup_tracker.as_ref(),
-                                                    cleanup_clock.as_ref(),
-                                                    &node_cancels,
-                                                    &post_transfer_terminalizers,
-                                                    &mut retained_cleanup_transfers,
-                                                    anchor,
-                                                    deadline,
-                                                    true,
-                                                )
-                                                .await;
-                                            transferred_nodes = confirmed;
-                                            had_untransferred = untransferred;
-                                            None
-                                        }
+                            } else if let Some((anchor, deadline)) = scheduler_cleanup {
+                                let due_ms = anchor
+                                    .saturating_add(deadline)
+                                    .saturating_sub(scheduler_started_ms);
+                                tokio::select! {
+                                    biased;
+                                    item = inflight.next() => Some(item),
+                                    _ = wait_for_attempt_offset_v1(
+                                        &scheduler_schedule,
+                                        scheduler_started_ms,
+                                        due_ms,
+                                    ) => {
+                                        cleanup_deadline_fired = true;
+                                        let _ = scheduler_cleanup.take();
+                                        let (confirmed, untransferred, _secondary_error) =
+                                            transfer_cleanup_deadline_for_nodes(
+                                                cleanup_tracker.as_ref(),
+                                                cleanup_clock.as_ref(),
+                                                &node_cancels,
+                                                &post_transfer_terminalizers,
+                                                &mut retained_cleanup_transfers,
+                                                anchor,
+                                                deadline,
+                                                true,
+                                            )
+                                            .await;
+                                        transferred_nodes = confirmed;
+                                        had_untransferred = untransferred;
+                                        None
                                     }
-                                } else {
-                                    Some(inflight.next().await)
                                 }
                             } else {
                                 Some(inflight.next().await)
@@ -19325,6 +19324,640 @@ mod tests {
                 assert!(
                     !backend.settlements.lock().unwrap().is_empty(),
                     "workflow checkout must still settle (fail_transfer={fail_transfer})"
+                );
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn error_drain_mixed_transfer_and_unscheduled_deadline_bound() {
+            // Issue #195 Pass-2 regression:
+            // (1) Mixed two-stuck-siblings run: `alpha` refuses cleanup transfer while
+            //     `beta` confirms transfer in the same error drain. `beta` must transfer,
+            //     keep its guard live through checkout settlement, and terminalize while
+            //     `alpha` remains untransferred/pending and `StoreFailure` returns promptly.
+            // (2) Non-`scheduler_active` legacy workflow: a sibling wedged in `cancel()`
+            //     still hits the bounded `CLEANUP_TAIL_MS` deadline, settles checkouts,
+            //     and returns `StoreFailure` instead of hanging indefinitely.
+            use bridge_core::accounting::{AccountingV1, UsageAttemptV1};
+            use bridge_core::harvest::{
+                HarvestAuditBundleV1, HarvestAuditCommit, HarvestAuditStore,
+                HarvestAuditStoreError, HarvestRawRecordV1, HarvestSanitizationDecisionV1,
+            };
+            use bridge_core::ids::AttemptIdentity;
+            use bridge_core::task_store::{
+                ResumeClaim, TaskProgressSnapshot, TaskRecord, TaskRecordStatus, TaskStore,
+            };
+
+            struct FailCodexWhenReady {
+                ready: Arc<tokio::sync::Notify>,
+            }
+            #[async_trait::async_trait]
+            impl HarvestAuditStore for FailCodexWhenReady {
+                async fn commit_bundle(
+                    &self,
+                    _: HarvestRawRecordV1,
+                    _: HarvestSanitizationDecisionV1,
+                ) -> Result<HarvestAuditCommit, HarvestAuditStoreError> {
+                    unreachable!()
+                }
+                async fn get_by_audit_id(
+                    &self,
+                    _: &str,
+                ) -> Result<Option<HarvestAuditBundleV1>, HarvestAuditStoreError> {
+                    unreachable!()
+                }
+                async fn get_by_attempt_key(
+                    &self,
+                    _: &str,
+                    _: &str,
+                    _: u32,
+                    _: &str,
+                ) -> Result<Option<HarvestAuditBundleV1>, HarvestAuditStoreError> {
+                    unreachable!()
+                }
+                async fn list_by_task_id(
+                    &self,
+                    _: &str,
+                    _: Option<&str>,
+                    _: u32,
+                ) -> Result<Vec<HarvestAuditBundleV1>, HarvestAuditStoreError> {
+                    unreachable!()
+                }
+            }
+            #[async_trait::async_trait]
+            impl TaskStore for FailCodexWhenReady {
+                async fn start_usage_attempt_v1(
+                    &self,
+                    row: &UsageAttemptV1,
+                ) -> Result<(), BridgeError> {
+                    if row.attribution.node.as_deref() == Some("codex") {
+                        self.ready.notified().await;
+                        return Err(BridgeError::StoreFailure);
+                    }
+                    Ok(())
+                }
+                async fn update_usage_attempt_v1(
+                    &self,
+                    _: &str,
+                    _: bool,
+                    _: Option<UsageSnapshot>,
+                    _: bool,
+                ) -> Result<(), BridgeError> {
+                    Ok(())
+                }
+                async fn create(&self, _: &TaskRecord) -> Result<(), BridgeError> {
+                    unreachable!()
+                }
+                async fn set_terminal(
+                    &self,
+                    _: &bridge_core::ids::TaskId,
+                    _: TaskRecordStatus,
+                    _: Option<&str>,
+                    _: Option<&str>,
+                    _: i64,
+                ) -> Result<(), BridgeError> {
+                    unreachable!()
+                }
+                async fn get(
+                    &self,
+                    _: &bridge_core::ids::TaskId,
+                ) -> Result<Option<TaskRecord>, BridgeError> {
+                    unreachable!()
+                }
+                async fn list(&self, _: usize) -> Result<Vec<TaskRecord>, BridgeError> {
+                    unreachable!()
+                }
+                async fn sweep_interrupted(&self, _: i64) -> Result<u64, BridgeError> {
+                    unreachable!()
+                }
+                async fn cancel_if_working(
+                    &self,
+                    _: &bridge_core::ids::TaskId,
+                    _: i64,
+                ) -> Result<bool, BridgeError> {
+                    unreachable!()
+                }
+                async fn put_node_checkpoint(
+                    &self,
+                    _: &bridge_core::ids::TaskId,
+                    _: &NodeId,
+                    _: &str,
+                    _: bool,
+                    _: i64,
+                ) -> Result<(), BridgeError> {
+                    unreachable!()
+                }
+                async fn node_checkpoints(
+                    &self,
+                    _: &bridge_core::ids::TaskId,
+                ) -> Result<Vec<(NodeId, String, bool, Option<UsageSnapshot>)>, BridgeError>
+                {
+                    unreachable!()
+                }
+                async fn claim_resume_attempt(
+                    &self,
+                    _: &bridge_core::ids::TaskId,
+                    _: u32,
+                    _: i64,
+                ) -> Result<ResumeClaim, BridgeError> {
+                    unreachable!()
+                }
+                async fn record_node_started(
+                    &self,
+                    _: &bridge_core::ids::TaskId,
+                    _: &NodeId,
+                    _: &OperationId,
+                    _: i64,
+                ) -> Result<i64, BridgeError> {
+                    unreachable!()
+                }
+                async fn put_node_checkpoint_sequenced(
+                    &self,
+                    _: &bridge_core::ids::TaskId,
+                    _: &NodeId,
+                    _: &OperationId,
+                    _: &str,
+                    _: bool,
+                    _: i64,
+                    _: Option<&UsageSnapshot>,
+                ) -> Result<i64, BridgeError> {
+                    unreachable!()
+                }
+                async fn set_terminal_sequenced(
+                    &self,
+                    _: &bridge_core::ids::TaskId,
+                    _: &OperationId,
+                    _: TaskRecordStatus,
+                    _: Option<&str>,
+                    _: Option<&str>,
+                    _: i64,
+                ) -> Result<i64, BridgeError> {
+                    unreachable!()
+                }
+                async fn journal_from(
+                    &self,
+                    _: &bridge_core::ids::TaskId,
+                    _: i64,
+                ) -> Result<Vec<bridge_core::orch::OrchEvent>, BridgeError> {
+                    unreachable!()
+                }
+                async fn progress_snapshot(
+                    &self,
+                    _: &bridge_core::ids::TaskId,
+                ) -> Result<TaskProgressSnapshot, BridgeError> {
+                    unreachable!()
+                }
+                async fn working_tasks(&self) -> Result<Vec<TaskRecord>, BridgeError> {
+                    unreachable!()
+                }
+            }
+
+            // (1) Mixed two stuck siblings: alpha refuses transfer, beta confirms transfer.
+            {
+                struct MixedBackend {
+                    beta_harness: Arc<TerminalizationHarness>,
+                    entered: AtomicUsize,
+                    both_entered: tokio::sync::Notify,
+                    cancels_started: AtomicUsize,
+                    both_cancelling: tokio::sync::Notify,
+                    alpha_cancel_dropped: Arc<AtomicBool>,
+                    beta_cancel_dropped: Arc<AtomicBool>,
+                    alpha_still_pending_at_settle: AtomicBool,
+                    beta_terminalized_before_settle: AtomicBool,
+                    beta_guard_live_at_settle: AtomicBool,
+                    settlements: Mutex<Vec<String>>,
+                }
+                struct DropFlag(Arc<AtomicBool>);
+                impl Drop for DropFlag {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::SeqCst);
+                    }
+                }
+                struct MixedRegistry(Arc<MixedBackend>);
+                #[async_trait::async_trait]
+                impl AgentRegistry for MixedRegistry {
+                    async fn resolve(&self, id: &AgentId) -> Result<Resolved, BridgeError> {
+                        Ok(Resolved {
+                            entry: Arc::new(minimal_entry(id)),
+                            backend: self.0.clone(),
+                            lease: Box::new(NoopLease),
+                        })
+                    }
+                    fn default_id(&self) -> AgentId {
+                        AgentId::parse("codex").unwrap()
+                    }
+                    async fn apply(&self, _: RegistrySnapshot) -> Result<(), BridgeError> {
+                        Ok(())
+                    }
+                    fn list(&self) -> Vec<AgentId> {
+                        vec![]
+                    }
+                }
+                #[async_trait::async_trait]
+                impl AgentBackend for MixedBackend {
+                    async fn configure_session(
+                        &self,
+                        session: &SessionId,
+                        _spec: &SessionSpec,
+                    ) -> Result<(), BridgeError> {
+                        if session.as_str().contains("-beta-") {
+                            self.beta_harness.attach(session);
+                        }
+                        Ok(())
+                    }
+                    async fn prompt(
+                        &self,
+                        session: &SessionId,
+                        _parts: Vec<Part>,
+                    ) -> Result<BackendStream, BridgeError> {
+                        if session.as_str().contains("-alpha-")
+                            || session.as_str().contains("-beta-")
+                        {
+                            if self.entered.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+                                self.both_entered.notify_waiters();
+                            }
+                            return Ok(Box::pin(futures::stream::pending()));
+                        }
+                        Ok(Box::pin(tokio_stream::iter(vec![Ok(Update::done(
+                            "end_turn",
+                        ))])))
+                    }
+                    async fn cancel(&self, session: &SessionId) -> Result<(), BridgeError> {
+                        let flag = if session.as_str().contains("-alpha-") {
+                            self.alpha_cancel_dropped.clone()
+                        } else {
+                            self.beta_harness.begin_cancel(session);
+                            self.beta_cancel_dropped.clone()
+                        };
+                        let _drop_guard = DropFlag(flag);
+                        if self.cancels_started.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+                            self.both_cancelling.notify_waiters();
+                        }
+                        futures::future::pending::<()>().await;
+                        Ok(())
+                    }
+                    fn resource_flight_v1(&self) -> Result<BackendResourceFlightV1, BridgeError> {
+                        Ok(BackendResourceFlightV1::ProtectedV3)
+                    }
+                    fn transfer_cleanup_deadline_v1(
+                        &self,
+                        session: &SessionId,
+                        reason: BoundedRecoveryReasonV1,
+                    ) -> Result<CleanupDeadlineTransferV1, BridgeError> {
+                        if session.as_str().contains("-alpha-") {
+                            return Err(BridgeError::StoreFailure);
+                        }
+                        Ok(self.beta_harness.transfer(reason))
+                    }
+                    async fn settle_workflow_checkout_v1(
+                        &self,
+                        session: &SessionId,
+                        _outcome: WorkflowCheckoutOutcomeV1,
+                    ) -> CheckoutSettlementV1 {
+                        if session.as_str().contains("-alpha-") {
+                            self.alpha_still_pending_at_settle.store(
+                                !self.alpha_cancel_dropped.load(Ordering::SeqCst),
+                                Ordering::SeqCst,
+                            );
+                        }
+                        if session.as_str().contains("-beta-") {
+                            self.beta_terminalized_before_settle.store(
+                                self.beta_cancel_dropped.load(Ordering::SeqCst),
+                                Ordering::SeqCst,
+                            );
+                            // Verify beta's transfer was confirmed and its flight still exists.
+                            let confirmed = self
+                                .beta_harness
+                                .flight
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .is_some_and(|(_, transferred, _)| *transferred);
+                            self.beta_guard_live_at_settle
+                                .store(confirmed, Ordering::SeqCst);
+                        }
+                        self.settlements
+                            .lock()
+                            .unwrap()
+                            .push(session.as_str().to_owned());
+                        CheckoutSettlementV1::NoCheckoutUnderCustody
+                    }
+                }
+
+                let clock = Arc::new(PausedSchedulerClock(tokio::time::Instant::now()));
+                let beta_harness = Arc::new(TerminalizationHarness {
+                    clock: clock.clone(),
+                    flight: Mutex::new(None),
+                    cancel_release: tokio::sync::Notify::new(),
+                    cancel_started: tokio::sync::Notify::new(),
+                    cancel_calls: AtomicUsize::new(0),
+                    cancel_completed: AtomicUsize::new(0),
+                });
+                let backend = Arc::new(MixedBackend {
+                    beta_harness: beta_harness.clone(),
+                    entered: AtomicUsize::new(0),
+                    both_entered: tokio::sync::Notify::new(),
+                    cancels_started: AtomicUsize::new(0),
+                    both_cancelling: tokio::sync::Notify::new(),
+                    alpha_cancel_dropped: Arc::new(AtomicBool::new(false)),
+                    beta_cancel_dropped: Arc::new(AtomicBool::new(false)),
+                    alpha_still_pending_at_settle: AtomicBool::new(false),
+                    beta_terminalized_before_settle: AtomicBool::new(false),
+                    beta_guard_live_at_settle: AtomicBool::new(false),
+                    settlements: Mutex::new(Vec::new()),
+                });
+                let graph = Arc::new(WorkflowGraph {
+                    id: WorkflowId::parse("wf-mixed-195").unwrap(),
+                    nodes: vec![
+                        WorkflowNode {
+                            model: None,
+                            effort: None,
+                            mode: None,
+                            id: NodeId::parse("alpha").unwrap(),
+                            agent: AgentId::parse("codex").unwrap(),
+                            prompt_template: "{{input}}".into(),
+                            inputs: vec![],
+                            retry: None,
+                            harvest_sanitization: None,
+                        },
+                        WorkflowNode {
+                            model: None,
+                            effort: None,
+                            mode: None,
+                            id: NodeId::parse("beta").unwrap(),
+                            agent: AgentId::parse("codex").unwrap(),
+                            prompt_template: "{{input}}".into(),
+                            inputs: vec![],
+                            retry: None,
+                            harvest_sanitization: None,
+                        },
+                        WorkflowNode {
+                            model: None,
+                            effort: None,
+                            mode: None,
+                            id: NodeId::parse("codex").unwrap(),
+                            agent: AgentId::parse("codex").unwrap(),
+                            prompt_template: "{{input}}".into(),
+                            inputs: vec![],
+                            retry: None,
+                            harvest_sanitization: None,
+                        },
+                        WorkflowNode {
+                            model: None,
+                            effort: None,
+                            mode: None,
+                            id: NodeId::parse("synth").unwrap(),
+                            agent: AgentId::parse("codex").unwrap(),
+                            prompt_template: "{{alpha}}{{beta}}{{codex}}".into(),
+                            inputs: vec![
+                                NodeId::parse("alpha").unwrap(),
+                                NodeId::parse("beta").unwrap(),
+                                NodeId::parse("codex").unwrap(),
+                            ],
+                            retry: None,
+                            harvest_sanitization: None,
+                        },
+                    ],
+                    panel: None,
+                    controls: None,
+                });
+                let ready = Arc::new(tokio::sync::Notify::new());
+                let accounting = WorkflowAccountingInvocationV1::new(
+                    AccountingV1::new(Arc::new(FailCodexWhenReady {
+                        ready: ready.clone(),
+                    })),
+                    AttemptIdentity::initial().unwrap(),
+                    graph.id.clone(),
+                );
+                let context = WorkflowDiagnosticContext::in_memory(WorkflowRunContext {
+                    make_rich_sink: Some(beta_harness.clone()),
+                    ..Default::default()
+                })
+                .with_accounting(accounting);
+                let backend_ref = backend.clone();
+                let task = tokio::spawn(async move {
+                    WorkflowExecutor::new(Arc::new(MixedRegistry(backend_ref)))
+                        .run_with_diagnostic_context(
+                            graph,
+                            "input".into(),
+                            "mixed-run".into(),
+                            CancellationToken::new(),
+                            context,
+                        )
+                        .collect::<Vec<_>>()
+                        .await
+                });
+
+                soon(backend.both_entered.notified()).await;
+                ready.notify_waiters();
+                soon(backend.both_cancelling.notified()).await;
+
+                tokio::time::advance(std::time::Duration::from_millis(59_999)).await;
+                tokio::task::yield_now().await;
+                assert!(!task.is_finished(), "must wait until cleanup deadline");
+
+                tokio::time::advance(std::time::Duration::from_millis(1)).await;
+                let events = soon(task).await.unwrap();
+                assert!(
+                    matches!(events.last(), Some(Err(BridgeError::StoreFailure))),
+                    "primary StoreFailure must return promptly on mixed transfer: {events:?}"
+                );
+                assert!(
+                    beta_harness.flight.lock().unwrap().as_ref().unwrap().1,
+                    "beta transfer must be confirmed even though alpha refused"
+                );
+                assert!(
+                    backend
+                        .beta_terminalized_before_settle
+                        .load(Ordering::SeqCst),
+                    "beta must terminalize after confirmed transfer before checkout settlement"
+                );
+                assert!(
+                    backend.alpha_still_pending_at_settle.load(Ordering::SeqCst),
+                    "alpha (transfer refused) must remain pending/unterminalized during checkout settlement"
+                );
+                assert!(
+                    backend.beta_guard_live_at_settle.load(Ordering::SeqCst),
+                    "beta's confirmed transfer must be live during checkout settlement"
+                );
+                let settled = backend.settlements.lock().unwrap().clone();
+                assert!(
+                    settled.iter().any(|s| s.contains("-alpha-"))
+                        && settled.iter().any(|s| s.contains("-beta-")),
+                    "both alpha and beta checkouts must settle: {settled:?}"
+                );
+            }
+
+            // (2) Unscheduled legacy workflow (no frozen run spec, scheduler_active=false):
+            // a sibling stalled in `cancel()` hits the bounded 60s cleanup tail instead of hanging.
+            {
+                struct LegacyStallBackend {
+                    entered: tokio::sync::Notify,
+                    cancel_started: tokio::sync::Notify,
+                    settled: Mutex<Vec<String>>,
+                }
+                struct LegacyStallRegistry(Arc<LegacyStallBackend>);
+                #[async_trait::async_trait]
+                impl AgentRegistry for LegacyStallRegistry {
+                    async fn resolve(&self, id: &AgentId) -> Result<Resolved, BridgeError> {
+                        Ok(Resolved {
+                            entry: Arc::new(minimal_entry(id)),
+                            backend: self.0.clone(),
+                            lease: Box::new(NoopLease),
+                        })
+                    }
+                    fn default_id(&self) -> AgentId {
+                        AgentId::parse("codex").unwrap()
+                    }
+                    async fn apply(&self, _: RegistrySnapshot) -> Result<(), BridgeError> {
+                        Ok(())
+                    }
+                    fn list(&self) -> Vec<AgentId> {
+                        vec![]
+                    }
+                }
+                #[async_trait::async_trait]
+                impl AgentBackend for LegacyStallBackend {
+                    async fn prompt(
+                        &self,
+                        session: &SessionId,
+                        _parts: Vec<Part>,
+                    ) -> Result<BackendStream, BridgeError> {
+                        if session.as_str().contains("-stall-") {
+                            self.entered.notify_waiters();
+                            return Ok(Box::pin(futures::stream::pending()));
+                        }
+                        Ok(Box::pin(tokio_stream::iter(vec![Ok(Update::done(
+                            "end_turn",
+                        ))])))
+                    }
+                    async fn cancel(&self, _session: &SessionId) -> Result<(), BridgeError> {
+                        self.cancel_started.notify_waiters();
+                        futures::future::pending::<()>().await;
+                        Ok(())
+                    }
+                    async fn settle_workflow_checkout_v1(
+                        &self,
+                        session: &SessionId,
+                        _outcome: WorkflowCheckoutOutcomeV1,
+                    ) -> CheckoutSettlementV1 {
+                        self.settled
+                            .lock()
+                            .unwrap()
+                            .push(session.as_str().to_owned());
+                        CheckoutSettlementV1::NoCheckoutUnderCustody
+                    }
+                }
+
+                let clock = Arc::new(PausedSchedulerClock(tokio::time::Instant::now()));
+                let harness = Arc::new(TerminalizationHarness {
+                    clock,
+                    flight: Mutex::new(None),
+                    cancel_release: tokio::sync::Notify::new(),
+                    cancel_started: tokio::sync::Notify::new(),
+                    cancel_calls: AtomicUsize::new(0),
+                    cancel_completed: AtomicUsize::new(0),
+                });
+                let backend = Arc::new(LegacyStallBackend {
+                    entered: tokio::sync::Notify::new(),
+                    cancel_started: tokio::sync::Notify::new(),
+                    settled: Mutex::new(Vec::new()),
+                });
+                let graph = Arc::new(WorkflowGraph {
+                    id: WorkflowId::parse("wf-legacy-bound").unwrap(),
+                    nodes: vec![
+                        WorkflowNode {
+                            model: None,
+                            effort: None,
+                            mode: None,
+                            id: NodeId::parse("stall").unwrap(),
+                            agent: AgentId::parse("codex").unwrap(),
+                            prompt_template: "{{input}}".into(),
+                            inputs: vec![],
+                            retry: None,
+                            harvest_sanitization: None,
+                        },
+                        WorkflowNode {
+                            model: None,
+                            effort: None,
+                            mode: None,
+                            id: NodeId::parse("codex").unwrap(),
+                            agent: AgentId::parse("codex").unwrap(),
+                            prompt_template: "{{input}}".into(),
+                            inputs: vec![],
+                            retry: None,
+                            harvest_sanitization: None,
+                        },
+                        WorkflowNode {
+                            model: None,
+                            effort: None,
+                            mode: None,
+                            id: NodeId::parse("synth").unwrap(),
+                            agent: AgentId::parse("codex").unwrap(),
+                            prompt_template: "{{stall}}{{codex}}".into(),
+                            inputs: vec![
+                                NodeId::parse("stall").unwrap(),
+                                NodeId::parse("codex").unwrap(),
+                            ],
+                            retry: None,
+                            harvest_sanitization: None,
+                        },
+                    ],
+                    panel: None,
+                    controls: None,
+                });
+                let ready = Arc::new(tokio::sync::Notify::new());
+                let accounting = WorkflowAccountingInvocationV1::new(
+                    AccountingV1::new(Arc::new(FailCodexWhenReady {
+                        ready: ready.clone(),
+                    })),
+                    AttemptIdentity::initial().unwrap(),
+                    graph.id.clone(),
+                );
+                let context = WorkflowDiagnosticContext::in_memory(WorkflowRunContext {
+                    make_rich_sink: Some(harness),
+                    ..Default::default()
+                })
+                .with_accounting(accounting);
+                let backend_ref = backend.clone();
+                let task = tokio::spawn(async move {
+                    WorkflowExecutor::new(Arc::new(LegacyStallRegistry(backend_ref)))
+                        .run_with_diagnostic_context(
+                            graph,
+                            "input".into(),
+                            "legacy-bound-run".into(),
+                            CancellationToken::new(),
+                            context,
+                        )
+                        .collect::<Vec<_>>()
+                        .await
+                });
+
+                soon(backend.entered.notified()).await;
+                ready.notify_waiters();
+                soon(backend.cancel_started.notified()).await;
+
+                tokio::time::advance(std::time::Duration::from_millis(59_999)).await;
+                tokio::task::yield_now().await;
+                assert!(
+                    !task.is_finished(),
+                    "legacy error drain must wait up to CLEANUP_TAIL_MS for sibling cleanup"
+                );
+
+                tokio::time::advance(std::time::Duration::from_millis(1)).await;
+                let events = soon(task).await.unwrap();
+                assert!(
+                    matches!(events.last(), Some(Err(BridgeError::StoreFailure))),
+                    "legacy error drain must bound wedged sibling and emit StoreFailure: {events:?}"
+                );
+                assert!(
+                    backend
+                        .settled
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|s| s.contains("-stall-")),
+                    "wedged legacy sibling checkout must settle after deadline"
                 );
             }
         }

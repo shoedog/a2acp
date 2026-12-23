@@ -4313,7 +4313,10 @@ fn spawn_local_producer(
             .transcript(routed.auth.caller_id(), turn_meta.as_ref())
             .await;
         stage_served_turn(backend.as_ref(), &session, turn_meta, liveness).await;
-        let disconnect = bridge_core::translator::DisconnectDrainSignal::new();
+        let weak_tx = tx.downgrade();
+        let disconnect = bridge_core::translator::DisconnectDrainSignal::with_closed_check(
+            Arc::new(move || weak_tx.upgrade().is_none_or(|sender| sender.is_closed())),
+        );
         let translator = match dispatch.usage {
             Some(usage) => Translator::for_turn(backend.clone(), Some(usage)),
             None => Translator::new(), // Explicit compatibility path without installed accounting.
@@ -4421,7 +4424,12 @@ fn spawn_local_producer(
                 // must never poll a session that has already been released.
                 maybe = events.next() => match maybe {
                     Some(ev) => ev,
-                    None => break,
+                    None => {
+                        if disconnect.stopped_on_pending() {
+                            disconnected = true;
+                        }
+                        break;
+                    }
                 },
                 _ = tx.closed() => {
                     disconnected = true;
@@ -4490,7 +4498,12 @@ fn spawn_local_producer(
             // queued fatal error still marks the turn failed and expires the exact warm
             // session, while a pending provider stops immediately and runaway ready bursts
             // stay bounded.
-            if !switching && !abort.is_cancelled() && !errored && disconnect.is_prompt_opened() {
+            if !switching
+                && !abort.is_cancelled()
+                && !errored
+                && disconnect.is_prompt_opened()
+                && !disconnect.stopped_on_pending()
+            {
                 loop {
                     let next = tokio::select! {
                         biased;
@@ -23293,6 +23306,7 @@ mod tests {
             LargeTextExpansionFatal,
             PendingControl,
             EmptyTextBurstControl,
+            EmptyTextBurstFirstOutputControl,
         }
         struct BufferedBackend {
             mode: Mode,
@@ -23337,8 +23351,27 @@ mod tests {
                 };
                 // Gate the returned stream (after `prompt()` opens and marks prompt ownership)
                 // so the test is scheduler-independent even on multi-threaded runtimes.
+                if matches!(mode, Mode::EmptyTextBurstFirstOutputControl) {
+                    let gated = futures::stream::once(async move {
+                        stream_ready.notify_one();
+                        if let Some(gate) = gate {
+                            let _ = gate.await;
+                        }
+                        empty_polls.fetch_add(1, Ordering::SeqCst);
+                        Ok(Update::Text(String::new()))
+                    });
+                    let empty_polls_tail = self.empty_polls.clone();
+                    let rest = futures::stream::iter((0..255).map(move |_| {
+                        empty_polls_tail.fetch_add(1, Ordering::SeqCst);
+                        Ok(Update::Text(String::new()))
+                    }));
+                    return Ok(Box::pin(futures::StreamExt::chain(
+                        futures::StreamExt::chain(gated, rest),
+                        futures::stream::pending(),
+                    )));
+                }
                 let head = futures::stream::once(async move {
-                    stream_ready.notify_waiters();
+                    stream_ready.notify_one();
                     if let Some(gate) = gate {
                         let _ = gate.await;
                     }
@@ -23375,6 +23408,7 @@ mod tests {
                         })),
                         futures::stream::pending(),
                     )),
+                    Mode::EmptyTextBurstFirstOutputControl => unreachable!(),
                 };
                 Ok(Box::pin(futures::StreamExt::chain(head, tail)))
             }
@@ -23397,6 +23431,7 @@ mod tests {
             Mode::LargeTextExpansionFatal,
             Mode::PendingControl,
             Mode::EmptyTextBurstControl,
+            Mode::EmptyTextBurstFirstOutputControl,
         ] {
             let observer = Arc::new(RecordingObserver::default());
             let (release_stream, gate) = tokio::sync::oneshot::channel();
@@ -23437,9 +23472,16 @@ mod tests {
                 .expect("dispatched warm turn records session mapping");
 
             // Release the queued stream items first so the initial item + tail are ready,
-            // then close the SSE receiver immediately.
-            let _ = release_stream.send(());
-            drop(resp);
+            // then close the SSE receiver immediately. For `EmptyTextBurstFirstOutputControl`,
+            // close the receiver FIRST so the empty-text burst arrives as the very first output
+            // while the receiver is already closed (before `spawn_local_producer` ever sees an event).
+            if matches!(mode, Mode::EmptyTextBurstFirstOutputControl) {
+                drop(resp);
+                let _ = release_stream.send(());
+            } else {
+                let _ = release_stream.send(());
+                drop(resp);
+            }
 
             wait_until(|| {
                 observer
@@ -23473,15 +23515,21 @@ mod tests {
                         "exact warm session {expected_session:?} must expire on fatal error"
                     );
                 }
-                Mode::PendingControl | Mode::EmptyTextBurstControl => {
+                Mode::PendingControl
+                | Mode::EmptyTextBurstControl
+                | Mode::EmptyTextBurstFirstOutputControl => {
                     assert!(
                         matches!(finish, bridge_core::ports::TurnOutcome::Canceled),
                         "pending/runaway control must yield Canceled outcome, got {finish:?}"
                     );
-                    if matches!(mode, Mode::EmptyTextBurstControl) {
+                    if matches!(
+                        mode,
+                        Mode::EmptyTextBurstControl | Mode::EmptyTextBurstFirstOutputControl
+                    ) {
                         let polled = empty_polls.load(Ordering::SeqCst);
                         assert!(
-                            polled <= bridge_core::translator::MAX_POST_DISCONNECT_READY_UPDATES,
+                            polled
+                                <= 1 + bridge_core::translator::MAX_POST_DISCONNECT_READY_UPDATES,
                             "empty-text burst must stay within raw post-disconnect budget (polled {polled})"
                         );
                     }

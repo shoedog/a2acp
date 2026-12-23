@@ -385,6 +385,7 @@ pub struct DisconnectDrainSignal {
     stopped_on_pending: Arc<AtomicBool>,
     remaining_ready_budget: Arc<AtomicUsize>,
     notify: Arc<tokio::sync::Notify>,
+    closed_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl Default for DisconnectDrainSignal {
@@ -407,7 +408,26 @@ impl DisconnectDrainSignal {
             stopped_on_pending: Arc::new(AtomicBool::new(false)),
             remaining_ready_budget: Arc::new(AtomicUsize::new(MAX_POST_DISCONNECT_READY_UPDATES)),
             notify: Arc::new(tokio::sync::Notify::new()),
+            closed_check: None,
         }
+    }
+
+    pub fn with_closed_check(closed_check: Arc<dyn Fn() -> bool + Send + Sync>) -> Self {
+        Self {
+            closed_check: Some(closed_check),
+            ..Self::new()
+        }
+    }
+
+    fn is_disconnected(&self) -> bool {
+        if self.disconnected.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.closed_check.as_ref().is_some_and(|check| check()) {
+            self.disconnected.store(true, Ordering::Release);
+            return true;
+        }
+        false
     }
 
     pub fn mark_disconnected(&self) {
@@ -427,7 +447,7 @@ impl DisconnectDrainSignal {
         self.stopped_on_pending.store(true, Ordering::Release);
     }
 
-    pub(crate) fn stopped_on_pending(&self) -> bool {
+    pub fn stopped_on_pending(&self) -> bool {
         self.stopped_on_pending.load(Ordering::Acquire)
     }
 
@@ -455,13 +475,13 @@ impl DisconnectDrainSignal {
                 }
             }
         };
-        if self.disconnected.load(Ordering::Acquire) {
+        if self.is_disconnected() {
             return poll_ready(stream);
         }
         let notified = self.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if self.disconnected.load(Ordering::Acquire) {
+        if self.is_disconnected() {
             return poll_ready(stream);
         }
         tokio::select! {
