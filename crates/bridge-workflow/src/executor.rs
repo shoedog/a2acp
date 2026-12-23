@@ -3586,7 +3586,24 @@ impl WorkflowExecutor {
             .collect()
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// If a bound slot was retired by a same-generation retry invalidation (no `Registry::apply`
+    /// reload occurred), adopt the fresh replacement slot for the exact same generation and entry.
+    /// If a concurrent config reload bumped `registry_generation` or replaced `entry`, refuse to
+    /// switch generations and keep `current` (Issue #212).
+    fn rebind_same_generation(&self, current: &Arc<BoundEntryUseV1>) -> Arc<BoundEntryUseV1> {
+        if !current.lease.is_retired() {
+            return Arc::clone(current);
+        }
+        if let Some(fresh) = self.registry.bind_entry_use(&current.entry.id) {
+            if fresh.registry_generation() == current.registry_generation()
+                && Arc::ptr_eq(&fresh.entry, &current.entry)
+            {
+                return Arc::new(fresh);
+            }
+        }
+        Arc::clone(current)
+    }
+
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     async fn ensure_agent_preflight(
@@ -3784,6 +3801,10 @@ impl WorkflowExecutor {
         let primary_model = source.primary_model();
         let mut attempts = Vec::new();
         let mut retain_exhausted_failure = false;
+        let mut active_legacy_bound = match &source {
+            PreflightSource::Legacy { bound, .. } => bound.clone(),
+            PreflightSource::Bound { .. } => None,
+        };
         for (idx, model) in candidates.iter().enumerate() {
             if cancel.is_cancelled() {
                 return Err(PreflightFailure::Canceled);
@@ -3875,10 +3896,15 @@ impl WorkflowExecutor {
                 Bound(FrozenBoundEntryUse),
             }
             let preflight_target = match &source {
-                PreflightSource::Legacy { bound, .. } => {
-                    let bound = bound
-                        .clone()
-                        .or_else(|| self.registry.bind_entry_use(&agent).map(Arc::new));
+                PreflightSource::Legacy { .. } => {
+                    let bound = match &mut active_legacy_bound {
+                        Some(bound) => {
+                            *bound = self.rebind_same_generation(bound);
+                            Some(Arc::clone(bound))
+                        }
+                        None if !self.registry.supports_admitted_resolution() => None,
+                        None => None,
+                    };
                     PreflightPrepared::Legacy { bound }
                 }
                 PreflightSource::Bound { authority, .. } => {
@@ -4005,6 +4031,9 @@ impl WorkflowExecutor {
                     });
                     if idx + 1 < candidates.len() {
                         invalidation.apply(self.registry.as_ref()).await;
+                        if let Some(bound) = &mut active_legacy_bound {
+                            *bound = self.rebind_same_generation(bound);
+                        }
                         tracing::warn!(
                             agent = agent.as_str(),
                             model = %model_label(model.as_deref()),
@@ -4086,6 +4115,9 @@ impl WorkflowExecutor {
                         .into_retry_invalidation(&agent)
                         .apply(self.registry.as_ref())
                         .await;
+                    if let Some(bound) = &mut active_legacy_bound {
+                        *bound = self.rebind_same_generation(bound);
+                    }
                     tracing::warn!(
                         agent = agent.as_str(),
                         model = %model_label(model.as_deref()),
@@ -4276,6 +4308,9 @@ impl WorkflowExecutor {
                             .into_retry_invalidation(&agent)
                             .apply(self.registry.as_ref())
                             .await;
+                        if let Some(bound) = &mut active_legacy_bound {
+                            *bound = self.rebind_same_generation(bound);
+                        }
                         tracing::warn!(
                             agent = agent.as_str(),
                             model = %model_label(model.as_deref()),
@@ -4731,7 +4766,7 @@ impl WorkflowExecutor {
             let node_obs_ctx = node_turn_context(wf_id, node, run_id, ctx, None, None, None, 0)?;
             ctx.observer
                 .record(&ObsEvent::NodeStarted { ctx: &node_obs_ctx });
-            let warm_bound = self.registry.bind_entry_use(&node.agent).map(Arc::new);
+            let mut warm_bound = self.registry.bind_entry_use(&node.agent).map(Arc::new);
             let entry_snapshot = warm_bound
                 .as_ref()
                 .map(|b| Arc::clone(&b.entry))
@@ -4758,7 +4793,12 @@ impl WorkflowExecutor {
                         )
                         .await
                     {
-                        Ok(decision) => decision,
+                        Ok(decision) => {
+                            if let Some(bound) = &mut warm_bound {
+                                *bound = self.rebind_same_generation(bound);
+                            }
+                            decision
+                        }
                         Err(PreflightFailure::Accounting(failure)) => return Err(failure),
                         Err(PreflightFailure::Canceled) => {
                             let outcome = TurnOutcome::Canceled;
@@ -5978,7 +6018,8 @@ impl WorkflowExecutor {
                         // Bind the exact registry generation BEFORE preflight and accounting so
                         // preflight, billing, and node execution all target the same incarnation
                         // (Issue #212).
-                        let legacy_bound = self.registry.bind_entry_use(&node.agent).map(Arc::new);
+                        let mut legacy_bound =
+                            self.registry.bind_entry_use(&node.agent).map(Arc::new);
                         let missing_bound_agent =
                             legacy_bound.is_none() && self.registry.supports_admitted_resolution();
                         if self.accounting.is_some() {
@@ -6011,7 +6052,12 @@ impl WorkflowExecutor {
                                     )
                                     .await
                                 {
-                                    Ok(decision) => decision,
+                                    Ok(decision) => {
+                                        if let Some(bound) = &mut legacy_bound {
+                                            *bound = self.rebind_same_generation(bound);
+                                        }
+                                        decision
+                                    }
                                     Err(PreflightFailure::Accounting(failure)) => {
                                         return Err(failure)
                                     }
@@ -6147,7 +6193,12 @@ impl WorkflowExecutor {
                                 )
                                 .await
                             {
-                                Ok(decision) => decision,
+                                Ok(decision) => {
+                                    if let Some(bound) = &mut legacy_bound {
+                                        *bound = self.rebind_same_generation(bound);
+                                    }
+                                    decision
+                                }
                                 Err(PreflightFailure::Accounting(failure)) => return Err(failure),
                                 Err(PreflightFailure::Canceled) => {
                                     attempt_harvest = node_harvest_meta(

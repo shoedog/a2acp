@@ -3268,3 +3268,197 @@ async fn legacy_workflow_preflight_binds_slot_and_cache_key_across_reload() {
         Some("acct-b")
     );
 }
+
+#[tokio::test]
+async fn legacy_workflow_preflight_fallback_rebinds_fresh_same_generation_slot() {
+    use bridge_core::accounting::{AccountingV1, BillingIdentityProviderV1};
+    use bridge_core::domain::{AgentEntry, AgentKind, Part, RegistrySnapshot, SessionSpec};
+    use bridge_core::ports::{
+        AgentBackend, AgentRegistry, BackendResourceFlightV1, BackendStream, Update,
+    };
+    use bridge_core::routing::{BillingIdentityV1, BillingModeV1};
+    use bridge_registry::registry::Registry;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
+
+    type PromptLog = Arc<Mutex<Vec<(usize, Option<String>)>>>;
+
+    struct InstanceBackend {
+        instance: usize,
+        prompts: PromptLog,
+        stashed: Mutex<std::collections::HashMap<SessionId, Option<String>>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentBackend for InstanceBackend {
+        async fn configure_session(
+            &self,
+            session: &SessionId,
+            spec: &SessionSpec,
+        ) -> Result<(), BridgeError> {
+            // Instance 0 is poisoned/broken for ALL models; only the freshly spawned same-gen
+            // replacement instance 1 accepts `"fallback"`.
+            if self.instance == 0 || spec.config.model.as_deref() == Some("primary") {
+                return Err(BridgeError::ModelNotAvailable);
+            }
+            self.stashed
+                .lock()
+                .unwrap()
+                .insert(session.clone(), spec.config.model.clone());
+            Ok(())
+        }
+        async fn prompt(
+            &self,
+            session: &SessionId,
+            _: Vec<Part>,
+        ) -> Result<BackendStream, BridgeError> {
+            let model = self.stashed.lock().unwrap().get(session).cloned().flatten();
+            self.prompts.lock().unwrap().push((self.instance, model));
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(Update::Text("PONG".into())),
+                Ok(Update::done("end_turn")),
+            ])))
+        }
+        async fn cancel(&self, _: &SessionId) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        fn resource_flight_v1(&self) -> Result<BackendResourceFlightV1, BridgeError> {
+            Ok(BackendResourceFlightV1::LegacyV2)
+        }
+        async fn retire(&self) -> Result<(), BridgeError> {
+            Ok(())
+        }
+    }
+
+    struct RegistryBilling(Arc<Registry>);
+    impl BillingIdentityProviderV1 for RegistryBilling {
+        fn identity(
+            &self,
+            agent: &str,
+            model: Option<&str>,
+        ) -> Option<bridge_core::accounting::BillingIdentityV1> {
+            self.0
+                .billing_snapshot()
+                .and_then(|snap| snap.identity(agent, model))
+        }
+        fn accepts_registry_snapshot(&self) -> bool {
+            true
+        }
+    }
+
+    let agent_id = AgentId::parse("agent").unwrap();
+    let entry = AgentEntry {
+        id: agent_id.clone(),
+        cmd: Some("bin".into()),
+        base_url: None,
+        api_key_env: None,
+        args: vec![],
+        kind: AgentKind::Acp,
+        model_provider: None,
+        model: Some("primary".into()),
+        effort: None,
+        mode: None,
+        preflight: true,
+        fallback_models: vec!["fallback".into()],
+        cwd: None,
+        session_cwd: None,
+        sandbox: None,
+        watchdog: None,
+        liveness: None,
+        auth_method: Some("auth-a".into()),
+        pre_authenticated: false,
+        host_fallback_eligible: false,
+        rename_new_sessions: false,
+        name: Some("agent".into()),
+        description: None,
+        tags: vec![],
+        version: None,
+        mcp: vec![],
+        mcp_delivery: Default::default(),
+        extensions: Default::default(),
+    };
+    let snap = RegistrySnapshot {
+        default: agent_id.clone(),
+        entries: vec![entry],
+        allowed_cmds: vec!["bin".into()],
+        billing_identities: vec![
+            BillingIdentityV1 {
+                agent: agent_id.clone(),
+                effective_model: "primary".into(),
+                billing_mode: BillingModeV1::Metered,
+                account_group: "acct-a".into(),
+            },
+            BillingIdentityV1 {
+                agent: agent_id,
+                effective_model: "fallback".into(),
+                billing_mode: BillingModeV1::Metered,
+                account_group: "acct-a".into(),
+            },
+        ],
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("tasks.sqlite");
+    let sqlite = Arc::new(bridge_store::sqlite::SqliteStore::open(&db_path).unwrap());
+    let next_instance = Arc::new(AtomicUsize::new(0));
+    let prompts = Arc::new(Mutex::new(Vec::<(usize, Option<String>)>::new()));
+    let spawn: bridge_registry::registry::ObservedSpawnFn = {
+        let next_instance = Arc::clone(&next_instance);
+        let prompts = Arc::clone(&prompts);
+        Arc::new(move |_, _| {
+            let instance = next_instance.fetch_add(1, Ordering::SeqCst);
+            let prompts = Arc::clone(&prompts);
+            Box::pin(async move {
+                Ok(Arc::new(InstanceBackend {
+                    instance,
+                    prompts,
+                    stashed: Mutex::new(std::collections::HashMap::new()),
+                }) as Arc<dyn AgentBackend>)
+            })
+        })
+    };
+    let registry = Arc::new(Registry::new_observed(snap, spawn).unwrap());
+    let mut accounting = AccountingV1::new(sqlite as Arc<dyn bridge_core::task_store::TaskStore>);
+    accounting.billing = Some(Arc::new(RegistryBilling(Arc::clone(&registry))));
+
+    let graph: Arc<WorkflowGraph> = Arc::new(
+        serde_json::from_value(serde_json::json!({
+            "id": "wf_preflight_rebind",
+            "nodes": [
+                {"id":"step1", "agent":"agent", "prompt_template":"go {{input}}", "inputs":[]}
+            ]
+        }))
+        .unwrap(),
+    );
+    let owner = AttemptIdentity::initial().unwrap();
+    let diag_ctx = WorkflowDiagnosticContext::in_memory(WorkflowRunContext::default())
+        .with_accounting(WorkflowAccountingInvocationV1::new(
+            accounting,
+            owner,
+            WorkflowId::parse("wf_preflight_rebind").unwrap(),
+        ));
+    let events = WorkflowExecutor::new(registry.clone() as Arc<dyn AgentRegistry>)
+        .run_with_diagnostic_context(
+            graph,
+            "hello".into(),
+            "run-1".into(),
+            CancellationToken::new(),
+            diag_ctx,
+        )
+        .collect::<Vec<_>>()
+        .await;
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            Ok(bridge_workflow::executor::WorkflowEvent::Terminal {
+                outcome: bridge_workflow::executor::WorkflowOutcome::Completed,
+                ..
+            })
+        )),
+        "fallback after same-generation invalidation must succeed on fresh replacement instance: {events:?}"
+    );
+    assert_eq!(
+        *prompts.lock().unwrap(),
+        vec![(1, Some("fallback".into())), (1, Some("fallback".into()))],
+        "both fallback preflight and node execution must use the fresh same-generation instance 1"
+    );
+}

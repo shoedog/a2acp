@@ -1103,11 +1103,14 @@ struct ForkSourceRef {
     ctx: ContextId,
     handle: SessionHandleId,
     generation: SessionGeneration,
+    fingerprint: SessionSpecFingerprint,
 }
 
 impl ForkSourceRef {
     fn same_handle(&self, other: &ForkSourceRef) -> bool {
-        self.handle == other.handle && self.generation == other.generation
+        self.handle == other.handle
+            && self.generation == other.generation
+            && self.fingerprint == other.fingerprint
     }
 }
 
@@ -1661,6 +1664,11 @@ impl SessionManager {
         overrides: Option<&AgentOverride>,
     ) -> Result<Option<ForkSelection>, BridgeError> {
         let tab = self.by_context.lock().await;
+        if tab.tombstone(source).is_some() {
+            return Err(BridgeError::ForkRefused {
+                reason: ForkRefusal::SourceExpired,
+            });
+        }
         let Some(h) = tab.get(source) else {
             return Ok(None);
         };
@@ -2221,16 +2229,20 @@ impl SessionManager {
                 ctx: source.clone(),
                 handle: h.id.clone(),
                 generation: h.generation,
+                fingerprint: h.fingerprint.clone(),
             },
             backend: h.backend.clone(),
             fingerprint,
         })
     }
 
-    /// Whether `source` is still owned by the handle a fork was admitted against.
+    /// Whether `source` is still owned by the handle and fingerprint a fork was admitted against.
     fn fork_source_unchanged_locked(tab: &SessionTable, source: &ForkSourceRef) -> bool {
-        tab.get(&source.ctx)
-            .is_some_and(|h| h.id == source.handle && h.generation == source.generation)
+        tab.get(&source.ctx).is_some_and(|h| {
+            h.id == source.handle
+                && h.generation == source.generation
+                && h.fingerprint == source.fingerprint
+        })
     }
 
     /// [`Self::fork_source_unchanged_locked`] for a fork's re-plan under a new hold of the table.

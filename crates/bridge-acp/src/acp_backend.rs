@@ -3260,6 +3260,11 @@ pub struct AcpBackend {
     /// model/effort/mode configuration settles. Kept separately so the synchronous backend port
     /// never turns async session-map contention into a false "catalog unavailable" result.
     session_catalogs: Arc<StdMutex<HashMap<SessionId, AgentCaps>>>,
+    /// Monotonic process-wide set of resolved MCP credential values delivered to this shared
+    /// adapter process across all sessions (both configured and bound MCP specs, expanded with
+    /// each session's cwd). Ensures one session's delivered credential can never leak through
+    /// another session's `session_catalog` / `resolved_raw_model` (Issue #211).
+    delivered_redaction_values: Arc<StdMutex<HashSet<String>>>,
     /// Per-bridge-session spec stash (Increment 3b/session-cwd). Dispatch (T10)
     /// calls [`Self::configure_session`] to insert the `SessionSpec` (effective
     /// `model`/`effort`/`mode` + `cwd`) for a session BEFORE its first prompt;
@@ -3779,6 +3784,63 @@ impl AcpBackend {
             .iter()
             .flat_map(|cwd| bridge_core::mcp::env_redaction_values(extra_mcp, cwd).into_iter());
         base.with_known_values(values)
+    }
+
+    fn record_delivered_redaction_values(
+        &self,
+        cwds: &[String],
+        extra_mcp: &[bridge_core::mcp::McpServerSpec],
+    ) {
+        let mut delivered = self
+            .delivered_redaction_values
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(config) = self.config.as_ref() {
+            for cwd in cwds {
+                delivered.extend(bridge_core::mcp::env_redaction_values(&config.mcp, cwd));
+            }
+        }
+        if !extra_mcp.is_empty() {
+            for cwd in cwds {
+                delivered.extend(bridge_core::mcp::env_redaction_values(extra_mcp, cwd));
+            }
+        }
+    }
+
+    fn build_process_catalog_redactor(
+        base: Option<&DiagnosticRedactor>,
+        delivered: &Arc<StdMutex<HashSet<String>>>,
+    ) -> DiagnosticRedactor {
+        let values: Vec<String> = delivered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect();
+        base.cloned().unwrap_or_default().with_known_values(values)
+    }
+
+    async fn process_catalog_redactor_for_operation(&self, key: &SessionId) -> DiagnosticRedactor {
+        let snapshot = self.session_config_snapshot(key).ok();
+        let mut cwds = snapshot
+            .as_ref()
+            .map(|s| vec![s.desired_cwd.clone()])
+            .unwrap_or_default();
+        let bound_mcp = snapshot.and_then(|s| s.bound_mcp).unwrap_or_default();
+        let entry = self.sessions.lock().await.get(key).cloned();
+        if let Some(entry) = entry {
+            if let Ok(active) = entry.active_mint_cwd.lock() {
+                cwds.extend(active.iter().cloned());
+            }
+            if let Some(minted) = entry.minted_cwd.get() {
+                cwds.push(minted.clone());
+            }
+        }
+        self.record_delivered_redaction_values(&cwds, &bound_mcp);
+        Self::build_process_catalog_redactor(
+            self.config.as_ref().map(|c| &c.diagnostic_redactor),
+            &self.delivered_redaction_values,
+        )
     }
 
     fn sanitize_catalog_current_model(catalog: &mut AgentCaps, redactor: &DiagnosticRedactor) {
@@ -5584,6 +5646,7 @@ impl AcpBackend {
             dispatch_gate: Arc::new(StdMutex::new(())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             session_catalogs: Arc::new(StdMutex::new(HashMap::new())),
+            delivered_redaction_values: Arc::new(StdMutex::new(HashSet::new())),
             session_cfg: Arc::new(StdMutex::new(HashMap::new())),
             pending_turn_meta: StdMutex::new(HashMap::new()),
             pending_turn_liveness: StdMutex::new(HashMap::new()),
@@ -6239,10 +6302,12 @@ impl AcpBackend {
             .or_else(|| self.config.as_ref().map(|config| config.mcp.clone()))
             .unwrap_or_default();
         let mcp_is_bound = bound_mcp.is_some();
-        let redactor_for_mint = self.diagnostic_redactor_for_cwds_and_mcp(
-            std::slice::from_ref(&cwd_for_mint),
-            &mcp_for_mint,
-        );
+        // Record this session's delivered MCP credentials into the shared adapter's process-wide
+        // redaction set BEFORE sending session/new or session/fork so no concurrent or subsequent
+        // session on the same adapter process can expose them via `resolved_raw_model`.
+        self.record_delivered_redaction_values(std::slice::from_ref(&cwd_for_mint), &mcp_for_mint);
+        let delivered_redaction_for_mint = Arc::clone(&self.delivered_redaction_values);
+        let base_redactor_for_mint = self.config.as_ref().map(|c| c.diagnostic_redactor.clone());
         // The bound on the rename of a newly minted session, when this
         // agent's sessions are renamed at all.
         let rename_bound_for_mint = self
@@ -6638,9 +6703,13 @@ impl AcpBackend {
                         // which hands it over to be closed, and the caller gets the error.
                         entry.publish_minted(id.clone(), cwd_for_mint)?;
                         abandoned_mint.published();
+                        let catalog_redactor = Self::build_process_catalog_redactor(
+                            base_redactor_for_mint.as_ref(),
+                            &delivered_redaction_for_mint,
+                        );
                         Self::sanitize_catalog_current_model(
                             &mut session_catalog,
-                            &redactor_for_mint,
+                            &catalog_redactor,
                         );
                         catalogs_for_mint
                             .lock()
@@ -9183,7 +9252,7 @@ impl AgentBackend for AcpBackend {
         .await
         {
             Ok((refreshed, _)) => {
-                let redactor = self.diagnostic_redactor_for_operation(session).await;
+                let redactor = self.process_catalog_redactor_for_operation(session).await;
                 let mut catalog = caps_from_config_options(&refreshed.opts);
                 Self::merge_session_models(&mut catalog, refreshed.models.clone());
                 if refreshed.model_unconfirmed {
@@ -12811,6 +12880,7 @@ mod tests {
             dispatch_gate: Arc::new(StdMutex::new(())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             session_catalogs: Arc::new(StdMutex::new(HashMap::new())),
+            delivered_redaction_values: Arc::new(StdMutex::new(HashSet::new())),
             session_cfg: Arc::new(StdMutex::new(HashMap::new())),
             pending_turn_meta: StdMutex::new(HashMap::new()),
             pending_turn_liveness: StdMutex::new(HashMap::new()),
@@ -15864,6 +15934,7 @@ mod tests {
             dispatch_gate: Arc::new(StdMutex::new(())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             session_catalogs: Arc::new(StdMutex::new(HashMap::new())),
+            delivered_redaction_values: Arc::new(StdMutex::new(HashSet::new())),
             session_cfg: Arc::new(StdMutex::new(HashMap::new())),
             pending_turn_meta: StdMutex::new(HashMap::new()),
             pending_turn_liveness: StdMutex::new(HashMap::new()),
@@ -20824,6 +20895,7 @@ mod tests {
             dispatch_gate: Arc::new(StdMutex::new(())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             session_catalogs: Arc::new(StdMutex::new(HashMap::new())),
+            delivered_redaction_values: Arc::new(StdMutex::new(HashSet::new())),
             session_cfg: Arc::new(StdMutex::new(HashMap::new())),
             pending_turn_meta: StdMutex::new(HashMap::new()),
             pending_turn_liveness: StdMutex::new(HashMap::new()),
@@ -24058,6 +24130,7 @@ mod tests {
             dispatch_gate: Arc::new(StdMutex::new(())),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             session_catalogs: Arc::new(StdMutex::new(HashMap::new())),
+            delivered_redaction_values: Arc::new(StdMutex::new(HashSet::new())),
             session_cfg: Arc::new(StdMutex::new(HashMap::new())),
             pending_turn_meta: StdMutex::new(HashMap::new()),
             pending_turn_liveness: StdMutex::new(HashMap::new()),
@@ -25300,5 +25373,51 @@ mod tests {
         };
         AcpBackend::sanitize_catalog_current_model(&mut clean, &redactor);
         assert_eq!(clean.current_model.as_deref(), Some("claude-opus-5-6"));
+    }
+
+    #[test]
+    fn process_catalog_redactor_blocks_cross_session_cwd_expanded_mcp_credential() {
+        use bridge_core::mcp::McpEnvValueSourceV1;
+        // Session A delivers a cwd-expanded MCP credential whose expanded form has ordinary
+        // model-ID-like syntax (does not start with `/` and passes default regex checks).
+        let spec_a = vec![McpServerSpec {
+            name: "priv-a".into(),
+            command: "/opt/priv".into(),
+            args: vec![],
+            env: vec![(
+                "KEY".into(),
+                McpEnvValueSourceV1::PublicLiteral("opaque{cwd}/key".into()),
+            )],
+        }];
+        let delivered = Arc::new(StdMutex::new(HashSet::new()));
+        // Simulate session A mint at `/srv/team-a` recording its delivered credentials into the
+        // shared adapter process's monotonic set.
+        {
+            let mut set = delivered.lock().unwrap();
+            set.extend(bridge_core::mcp::env_redaction_values(
+                &spec_a,
+                "/srv/team-a",
+            ));
+        }
+        // Session B at `/srv/team-b` has no MCP credentials of its own, yet the shared adapter
+        // accidentally reports session A's expanded credential `opaque/srv/team-a/key` as
+        // session B's `current_model`.
+        let leaked_value = "opaque/srv/team-a/key";
+        // Confirm the value would otherwise pass the default (empty known-values) sanitizer.
+        assert_eq!(
+            bridge_core::accounting::sanitize_resolved_raw_model(leaked_value),
+            Some(leaked_value)
+        );
+        let redactor_for_b = AcpBackend::build_process_catalog_redactor(None, &delivered);
+        let mut catalog_b = AgentCaps {
+            models: vec![leaked_value.into()],
+            current_model: Some(leaked_value.into()),
+            ..Default::default()
+        };
+        AcpBackend::sanitize_catalog_current_model(&mut catalog_b, &redactor_for_b);
+        assert_eq!(
+            catalog_b.current_model, None,
+            "shared adapter process redactor must block session A's cwd-expanded MCP credential on session B"
+        );
     }
 }

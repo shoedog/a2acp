@@ -933,6 +933,7 @@ async fn accounted_local_dispatch(
     let mut fresh_bound = None;
     let mut pinned_fork = None;
     let mut missing_bound_agent = false;
+    let mut missing_fork_source = false;
     let usage = if let Some(entry) = admitted {
         srv.coordinator()
             .prepare_usage_selection_with_billing(
@@ -975,6 +976,22 @@ async fn accounted_local_dispatch(
                     pinned_fork = Some(selection);
                     usage
                 }
+                None if routed.fork_from.is_some() => {
+                    // The requested fork source did not exist when accounting prepared.
+                    // Never fall through to unpinned fork checkout (a concurrent mint during
+                    // accounting could copy an unpinned source before the translator rejects it).
+                    missing_fork_source = true;
+                    srv.coordinator()
+                        .prepare_usage_selection_with_billing(
+                            owner,
+                            agent.as_str().into(),
+                            None,
+                            "direct",
+                            None,
+                            None,
+                        )
+                        .await?
+                }
                 None => {
                     fresh_bound = srv.registry().bind_entry_use(agent);
                     match &fresh_bound {
@@ -990,9 +1007,7 @@ async fn accounted_local_dispatch(
                                 )
                                 .await?
                         }
-                        None if routed.fork_from.is_none()
-                            && srv.registry().supports_admitted_resolution() =>
-                        {
+                        None if srv.registry().supports_admitted_resolution() => {
                             // Do not re-bind inside `prepare_usage` after a missing-agent bind
                             // miss: a reload adding A and replacing it with B would bill A and
                             // execute B. Record an unbound preparation and refuse UnknownAgent.
@@ -1025,7 +1040,11 @@ async fn accounted_local_dispatch(
             },
         }
     };
-    let result = if missing_bound_agent {
+    let result = if missing_fork_source {
+        Err(BridgeError::ForkRefused {
+            reason: bridge_core::error::ForkRefusal::SourceNotFound,
+        })
+    } else if missing_bound_agent {
         Err(BridgeError::UnknownAgent {
             id: agent.as_str().into(),
         })

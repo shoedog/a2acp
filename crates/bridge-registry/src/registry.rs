@@ -1030,6 +1030,16 @@ impl AgentRegistry for Registry {
         self.start_idle_watch(&slot);
         let code = (!initialized_here.load(SeqCst)).then_some("backend.reused");
         Self::observe_resolve(&observer, PhaseStatus::Completed, code).await?;
+        // Recheck after the final observer await: if retirement grace expired while the
+        // completion observer was pending, retire exactly once and refuse instead of returning
+        // a drained backend.
+        if slot.retirement_finished.load(SeqCst) {
+            drop(lease);
+            if !slot.backend_retire_claimed.swap(true, SeqCst) {
+                let _ = Self::retire_join_or_refuse(&bound.entry.id, &backend).await;
+            }
+            return Err(BridgeError::SessionExpired);
+        }
         Ok(Resolved {
             entry: Arc::clone(&bound.entry),
             backend,
@@ -1224,6 +1234,23 @@ impl AgentRegistry for Registry {
         self.start_idle_watch(&slot);
         let code = (!initialized_here.load(SeqCst)).then_some("backend.reused");
         Self::observe_resolve(&observer, PhaseStatus::Completed, code).await?;
+        // Recheck after the final observer await so a slot or keyed cell that finished draining
+        // while `observe_resolve(Completed)` was paused can never return an already-drained
+        // backend.
+        let cell_retired = keyed_cell
+            .as_ref()
+            .is_some_and(|cell| cell.retirement_finished.load(SeqCst));
+        if slot.retirement_finished.load(SeqCst) || cell_retired {
+            let claim = keyed_cell
+                .as_ref()
+                .map_or(slot.backend_retire_claimed.as_ref(), |cell| {
+                    &cell.retire_claimed
+                });
+            if !claim.swap(true, SeqCst) {
+                let _ = Self::retire_join_or_refuse(&bound.entry.id, &backend).await;
+            }
+            return Err(BridgeError::SessionExpired);
+        }
         Ok(backend)
     }
 
@@ -4072,6 +4099,105 @@ mod tests {
                 1,
                 "late spawn on drained slot must be retired exactly once ({delivery:?})"
             );
+
+            // Case C: slot drains while `observe_resolve(Completed)` is paused -> both V1
+            // `resolve_bound_entry` and V2 `resolve_bound` must refuse `SessionExpired` with
+            // exactly one retirement.
+            struct PauseOnCompletedObserver {
+                entered: Arc<tokio::sync::Notify>,
+                release: Arc<tokio::sync::Notify>,
+            }
+            #[async_trait::async_trait]
+            impl DiagnosticObserver for PauseOnCompletedObserver {
+                async fn record(
+                    &self,
+                    event: bridge_core::diagnostics::DiagnosticEvent,
+                ) -> Result<(), BridgeError> {
+                    if event.transition().status() == PhaseStatus::Completed {
+                        self.entered.notify_one();
+                        self.release.notified().await;
+                    }
+                    Ok(())
+                }
+            }
+
+            for use_v1 in [false, true] {
+                if use_v1 && matches!(delivery, McpDelivery::CodexNative) {
+                    continue;
+                }
+                let retired_obs = Arc::new(AtomicUsize::new(0));
+                let spawn_obs: BoundObservedSpawnFn = {
+                    let retired_obs = Arc::clone(&retired_obs);
+                    Arc::new(move |_entry, _effect, _obs| {
+                        let retired_obs = Arc::clone(&retired_obs);
+                        Box::pin(async move {
+                            Ok(Arc::new(FakeBackend {
+                                retired: retired_obs,
+                            }) as Arc<dyn AgentBackend>)
+                        })
+                    })
+                };
+                let registry = Arc::new(
+                    Registry::with_grace_bound_observed(
+                        make_snap("auth-a"),
+                        spawn_obs,
+                        Duration::from_millis(10),
+                    )
+                    .unwrap(),
+                );
+                let old_slot = registry.slot_arc(&id).unwrap();
+                let bound_a = registry.bind_entry_use(&id).expect("bind gen A");
+                let frozen = freeze_provider_attempt_v1(&ProviderFreezeInputV1 {
+                    entry: &bound_a.entry,
+                    overrides: None,
+                    node: PolicyNodeRefV1::from_node_id(0, "node"),
+                    logical_session: FrozenProviderLogicalSessionV1::Execute {
+                        candidate_ordinal: 0,
+                    },
+                    checkout: freeze_direct_checkout_v1(
+                        bridge_core::SessionCwd::parse("/repo-a").unwrap(),
+                    ),
+                    provider_effect_key: None,
+                })
+                .unwrap();
+                let obs_entered = Arc::new(tokio::sync::Notify::new());
+                let obs_release = Arc::new(tokio::sync::Notify::new());
+                let observer: Arc<dyn DiagnosticObserver> = Arc::new(PauseOnCompletedObserver {
+                    entered: Arc::clone(&obs_entered),
+                    release: Arc::clone(&obs_release),
+                });
+                let reg_task = Arc::clone(&registry);
+                let task = tokio::spawn(async move {
+                    let err = if use_v1 {
+                        reg_task.resolve_bound_entry(&bound_a, observer).await.err()
+                    } else {
+                        reg_task
+                            .resolve_bound(&bound_a, &frozen.bound, observer)
+                            .await
+                            .err()
+                    };
+                    (bound_a, err)
+                });
+                obs_entered.notified().await;
+                registry.apply(make_snap("auth-b")).await.unwrap();
+                yield_until(
+                    "slot A retirement finished during Completed observer",
+                    || old_slot.retirement_finished.load(SeqCst),
+                )
+                .await;
+                await_retired(&retired_obs, 1).await;
+                obs_release.notify_one();
+                let (_bound_a, err) = task.await.unwrap();
+                assert!(
+                    matches!(err, Some(BridgeError::SessionExpired)),
+                    "resolver must refuse SessionExpired after Completed observer drain (use_v1={use_v1}, {delivery:?}), got {err:?}"
+                );
+                assert_eq!(
+                    retired_obs.load(SeqCst),
+                    1,
+                    "backend must be retired exactly once (use_v1={use_v1}, {delivery:?})"
+                );
+            }
         }
     }
 }
