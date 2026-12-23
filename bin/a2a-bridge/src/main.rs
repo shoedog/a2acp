@@ -7764,7 +7764,14 @@ async fn task_cmd(args: &[String]) -> Result<(), BoxError> {
                 serde_json::json!({ "limit": limit }),
             )
             .await?;
-            for t in v["result"]["tasks"].as_array().cloned().unwrap_or_default() {
+            if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                return Err(format!("task list failed: {err}").into());
+            }
+            let tasks = v
+                .pointer("/result/tasks")
+                .and_then(|t| t.as_array())
+                .ok_or("task list failed: response missing result.tasks array")?;
+            for t in tasks {
                 println!(
                     "{}\t{}\t{}",
                     t["id"].as_str().unwrap_or("?"),
@@ -12003,19 +12010,25 @@ async fn main() -> Result<(), BoxError> {
         }
     }
 
-    // Release any remaining idle warm sessions cleanly before process exit (bounded so a wedged
-    // child adapter cannot hang shutdown indefinitely).
-    if tokio::time::timeout(
-        Duration::from_secs(15),
-        coordinator.session_manager.release_all(),
-    )
-    .await
-    .is_err()
-    {
-        tracing::warn!("timed out releasing warm sessions during serve shutdown");
-    }
-    if forced_exit {
+    // On an explicit forced shutdown (second signal or HTTP grace expiry), return immediately
+    // without blocking on warm-session teardown. On a normal drain exit, race bounded release_all()
+    // against a late second signal so shutdown remains interruptible through every phase.
+    if forced_exit || force_shutdown.is_cancelled() {
         return Err("serve exited via forced shutdown before all connections drained".into());
+    }
+    tokio::select! {
+        res = tokio::time::timeout(
+            Duration::from_secs(15),
+            coordinator.session_manager.release_all(),
+        ) => {
+            if res.is_err() {
+                tracing::warn!("timed out releasing warm sessions during serve shutdown");
+            }
+        }
+        _ = force_shutdown.cancelled() => {
+            tracing::warn!("second shutdown signal received during warm-session release; forcing exit");
+            return Err("serve exited via forced shutdown during warm-session release".into());
+        }
     }
     tracing::info!("a2a-bridge shut down cleanly");
 
@@ -12063,25 +12076,37 @@ fn spawn_serve_signal_drain(
         server.start_drain(true);
 
         let shutdown_tok = server.drain_shutdown_token();
-        let second = async {
+        let deadline = tokio::time::sleep(Duration::from_secs(30));
+        tokio::pin!(deadline);
+
+        // Phase 1: wait for drain completion, a second signal, or the 30s signal-drain grace.
+        let mut drain_completed = false;
+        tokio::select! {
+            _ = shutdown_tok.cancelled() => {
+                drain_completed = true;
+            }
+            sig = wait_shutdown_signal(&mut sigterm) => {
+                tracing::warn!(
+                    signal = sig,
+                    "received second shutdown signal; forcing immediate exit"
+                );
+                force_shutdown.cancel();
+            }
+            _ = &mut deadline => {
+                tracing::warn!("signal drain grace (30s) expired; forcing shutdown");
+                force_shutdown.cancel();
+            }
+        }
+
+        // Phase 2: if drain completed normally, keep listening for a second signal throughout
+        // HTTP connection teardown and warm-session release.
+        if drain_completed {
             let sig = wait_shutdown_signal(&mut sigterm).await;
             tracing::warn!(
                 signal = sig,
-                "received second shutdown signal; forcing immediate exit"
+                "received second shutdown signal during teardown; forcing immediate exit"
             );
-        };
-        let deadline = async {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            tracing::warn!("signal drain grace (30s) expired; forcing shutdown");
-        };
-        tokio::select! {
-            _ = shutdown_tok.cancelled() => {}
-            _ = second => {
-                force_shutdown.cancel();
-            }
-            _ = deadline => {
-                force_shutdown.cancel();
-            }
+            force_shutdown.cancel();
         }
     });
 }

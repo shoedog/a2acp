@@ -171,10 +171,19 @@ pub struct InboundServer {
     liveness_board: Arc<TurnLivenessBoard>,
     /// Graceful admission drain gate shared with `POST /admin/drain` and `serve`'s shutdown loop.
     drain: Arc<crate::drain::DrainController>,
-    /// Optional dedicated admin bearer token (configured via `[server] admin_token_env`). When
-    /// set, `/admin/sessions`, `/admin/drain`, and `SessionList` require a constant-time match
-    /// against this token instead of falling through to `self.auth`.
-    admin_token: Option<String>,
+    /// Dedicated admin bearer token policy (configured via `[server] admin_token_env`).
+    admin_token: AdminTokenPolicy,
+}
+
+#[derive(Clone, Debug, Default)]
+enum AdminTokenPolicy {
+    /// No dedicated admin token configured; fall back to `self.auth`.
+    #[default]
+    None,
+    /// Dedicated token configured and non-empty; require constant-time bearer match.
+    Required(String),
+    /// Dedicated token was explicitly configured as empty/invalid; deny all admin requests.
+    DenyAll,
 }
 
 impl InboundServer {
@@ -216,16 +225,21 @@ impl InboundServer {
             coordinator,
             liveness_board: Arc::new(TurnLivenessBoard::default()),
             drain: Arc::new(crate::drain::DrainController::new()),
-            admin_token: None,
+            admin_token: AdminTokenPolicy::None,
         }
     }
 
     /// Configure a dedicated fail-closed admin bearer token for `/admin/sessions`, `/admin/drain`,
     /// and `SessionList`. When `Some`, `self.auth` (including `AlwaysGrant`) is never consulted
-    /// for admin surfaces.
+    /// for admin surfaces; an explicitly supplied empty token (`Some("")`) denies all admin
+    /// requests rather than falling back to `self.auth`.
     #[must_use]
     pub fn with_admin_token(mut self, token: Option<String>) -> Self {
-        self.admin_token = token.filter(|t| !t.is_empty());
+        self.admin_token = match token {
+            None => AdminTokenPolicy::None,
+            Some(t) if t.is_empty() => AdminTokenPolicy::DenyAll,
+            Some(t) => AdminTokenPolicy::Required(t),
+        };
         self
     }
 
@@ -2738,35 +2752,44 @@ fn authorize_admin_http(srv: &InboundServer, headers: &HeaderMap) -> Result<(), 
     let Some(token) = bearer_token(headers) else {
         return Err(StatusCode::UNAUTHORIZED);
     };
-    if let Some(expected) = srv.admin_token.as_deref() {
-        return if constant_time_eq(token.as_bytes(), expected.as_bytes()) {
-            Ok(())
-        } else {
-            Err(StatusCode::UNAUTHORIZED)
-        };
+    match &srv.admin_token {
+        AdminTokenPolicy::DenyAll => Err(StatusCode::UNAUTHORIZED),
+        AdminTokenPolicy::Required(expected) => {
+            if constant_time_eq(token.as_bytes(), expected.as_bytes()) {
+                Ok(())
+            } else {
+                Err(StatusCode::UNAUTHORIZED)
+            }
+        }
+        AdminTokenPolicy::None => srv
+            .auth
+            .authorize(&InboundRequest::with_token(&token))
+            .map(|_| ())
+            .map_err(|_| StatusCode::UNAUTHORIZED),
     }
-    srv.auth
-        .authorize(&InboundRequest::with_token(&token))
-        .map_err(|_| StatusCode::UNAUTHORIZED)?;
-    Ok(())
 }
 
 fn authorize_admin_rpc(srv: &InboundServer, headers: &HeaderMap) -> Result<(), BridgeError> {
-    if let Some(expected) = srv.admin_token.as_deref() {
-        let Some(token) = bearer_token(headers) else {
-            return Err(BridgeError::AuthRequired {
-                request_id: "admin-auth".into(),
-            });
-        };
-        return if constant_time_eq(token.as_bytes(), expected.as_bytes()) {
-            Ok(())
-        } else {
-            Err(BridgeError::AuthRequired {
-                request_id: "admin-auth".into(),
-            })
-        };
+    match &srv.admin_token {
+        AdminTokenPolicy::DenyAll => Err(BridgeError::AuthRequired {
+            request_id: "admin-auth".into(),
+        }),
+        AdminTokenPolicy::Required(expected) => {
+            let Some(token) = bearer_token(headers) else {
+                return Err(BridgeError::AuthRequired {
+                    request_id: "admin-auth".into(),
+                });
+            };
+            if constant_time_eq(token.as_bytes(), expected.as_bytes()) {
+                Ok(())
+            } else {
+                Err(BridgeError::AuthRequired {
+                    request_id: "admin-auth".into(),
+                })
+            }
+        }
+        AdminTokenPolicy::None => authorize_headers(srv, headers),
     }
-    authorize_headers(srv, headers)
 }
 
 async fn session_list_payload(srv: &InboundServer) -> Value {

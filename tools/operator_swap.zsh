@@ -93,6 +93,37 @@ live_cfg="$operator_dir/a2a-bridge.toml"
 # Validate candidate config with the candidate binary before touching anything.
 "$release_bin" validate --config "$candidate_cfg"
 
+# If the candidate config configures [server].admin_token_env, verify that variable is set and
+# non-empty in the actual launch environment (`zsh -lic`, matching start-serve.sh) BEFORE draining
+# or stopping the running service. Never print or write the token value.
+cand_admin_env="$(
+  python3 - "$candidate_cfg" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+in_server = False
+for raw in text.splitlines():
+    line = raw.split("#", 1)[0].strip()
+    if not line:
+        continue
+    if line.startswith("["):
+        in_server = (line == "[server]")
+        continue
+    if in_server and "=" in line:
+        k, v = [p.strip() for p in line.split("=", 1)]
+        if k in ("admin_token_env", '"admin_token_env"', "'admin_token_env'"):
+            m = re.fullmatch(r'"([^"]*)"|\'([^\']*)\'', v)
+            if m:
+                print(m.group(1) if m.group(1) is not None else m.group(2))
+            break
+PY
+)"
+if [[ -n "$cand_admin_env" ]]; then
+  if ! zsh -lic '[[ -n "${(P)1:-}" ]]' _ "$cand_admin_env" 2>/dev/null; then
+    echo "Candidate config requires [server].admin_token_env=$cand_admin_env, but that variable is unset or empty in the launch environment (zsh -lic); refusing swap before stopping operator." >&2
+    exit 1
+  fi
+fi
+
 mkdir -p "$swap_dir"
 chmod 700 "$swap_dir"
 
@@ -191,26 +222,42 @@ if [[ -n "$live_pid" ]]; then
   if (( auto_drain == 1 )); then
     # Phase 1: Close admission WITHOUT exiting yet so backups are verified before process stop.
     echo "Closing admission via POST $url/admin/drain (exitWhenDrained=false) ..."
-    curl -fsS -X POST -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' \
+    curl -fsS --connect-timeout 5 --max-time 10 -X POST -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' \
       -d '{"exitWhenDrained":false}' "$url/admin/drain" > "$swap_dir/drain-request.json"
+    jq -e '(.draining == true) and (.exitWhenDrained == false) and (.taskStoreError == false) and ((.idleSessions | type) == "number") and (.idleSessions >= 0) and ((.idleSessions | floor) == .idleSessions)' \
+      "$swap_dir/drain-request.json" >/dev/null || {
+      echo "Refusing auto-drain: POST /admin/drain did not confirm draining=true, exitWhenDrained=false, taskStoreError=false, and valid integer idleSessions: $(cat "$swap_dir/drain-request.json")" >&2
+      exit 1
+    }
+
     quiescent=0
-    for (( i = 1; i <= drain_timeout_secs; i++ )); do
-      curl -fsS -H "Authorization: Bearer $admin_token" "$url/admin/drain" > "$swap_dir/drain-poll.json"
+    deadline=$(( SECONDS + drain_timeout_secs ))
+    while true; do
+      rem=$(( deadline - SECONDS ))
+      (( rem > 0 )) || break
+      req_timeout=$(( rem < 10 ? rem : 10 ))
+      curl -fsS --connect-timeout 5 --max-time "$req_timeout" -H "Authorization: Bearer $admin_token" "$url/admin/drain" > "$swap_dir/drain-poll.json"
+      jq -e '(.draining == true) and (.exitWhenDrained == false) and (.taskStoreError == false) and ((.idleSessions | type) == "number") and (.idleSessions >= 0) and ((.idleSessions | floor) == .idleSessions)' \
+        "$swap_dir/drain-poll.json" >/dev/null || {
+        echo "Malformed or unexpected /admin/drain state during poll (expected exitWhenDrained=false and valid idleSessions): $(cat "$swap_dir/drain-poll.json")" >&2
+        exit 1
+      }
       if jq -e '.drained == true' "$swap_dir/drain-poll.json" >/dev/null; then
         quiescent=1
         break
       fi
+      (( SECONDS < deadline )) || break
       sleep 1
     done
     if (( quiescent != 1 )); then
-      echo "Timed out after ${drain_timeout_secs}s waiting for active work to drain (PID $live_pid remains running in draining=true, exitWhenDrained=false mode): $(cat "$swap_dir/drain-poll.json")" >&2
+      echo "Timed out after ${drain_timeout_secs}s waiting for active work to drain (PID $live_pid remains running in draining=true, exitWhenDrained=false mode): $(cat "$swap_dir/drain-poll.json" 2>/dev/null || echo unavailable)" >&2
       exit 2
     fi
 
     # Guard owned idle warm sessions unless explicitly authorized to drop them.
-    idle_count="$(jq -r '.idleSessions // 0' "$swap_dir/drain-poll.json")"
+    idle_count="$(jq -er '.idleSessions' "$swap_dir/drain-poll.json")"
     if (( idle_count > 0 && allow_drop_idle != 1 )); then
-      curl -sS -H "Authorization: Bearer $admin_token" "$url/admin/sessions" > "$swap_dir/drain-idle-sessions.json" || true
+      curl -sS --connect-timeout 5 --max-time 10 -H "Authorization: Bearer $admin_token" "$url/admin/sessions" > "$swap_dir/drain-idle-sessions.json" || true
       echo "Refusing to drop $idle_count idle warm session(s) (PID $live_pid remains in draining=true mode). Release them or rerun with --allow-drop-idle-sessions. Snapshot: $swap_dir/drain-idle-sessions.json" >&2
       exit 1
     fi
@@ -220,7 +267,7 @@ if [[ -n "$live_pid" ]]; then
 
     # Phase 3: Now request clean exit and wait for process termination.
     echo "Backups verified; requesting clean exit via POST $url/admin/drain (exitWhenDrained=true) ..."
-    curl -fsS -X POST -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' \
+    curl -fsS --connect-timeout 5 --max-time 10 -X POST -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' \
       -d '{"exitWhenDrained":true}' "$url/admin/drain" > "$swap_dir/drain-exit.json"
     for (( i = 1; i <= 60; i++ )); do
       if ! kill -0 "$live_pid" 2>/dev/null && [[ "$(tmux list-panes -t "$tmux_session" -F '#{pane_current_command}')" == "zsh" ]]; then

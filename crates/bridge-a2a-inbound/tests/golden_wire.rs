@@ -1742,6 +1742,55 @@ async fn admin_token_is_fail_closed_across_http_and_rpc_and_body_validation_foll
     assert_eq!(ok_rpc.status(), axum::http::StatusCode::OK);
     let ok_rpc_body = json_response(ok_rpc).await;
     assert_eq!(ok_rpc_body["result"]["count"], 0);
+
+    // 4. An explicitly supplied empty token (`Some("")`) fails closed on both HTTP and RPC even
+    //    when `AlwaysGrant` is installed (never silently falls back to ordinary auth).
+    let deny_all = Arc::new(
+        InboundServer::from_coordinator(
+            Arc::clone(base.coordinator()),
+            Arc::new(AgentOrWorkflowRoute {
+                default: AgentId::parse("codex").unwrap(),
+            }),
+            Arc::new(AlwaysGrant),
+            "http://localhost:8080",
+            Arc::new(NoDelegation),
+            "codex",
+        )
+        .with_admin_token(Some(String::new())),
+    );
+    let empty_http = deny_all
+        .clone()
+        .router()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("GET")
+                .uri("/admin/sessions")
+                .header("Authorization", "Bearer local-readiness")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_http.status(), axum::http::StatusCode::UNAUTHORIZED);
+    let empty_rpc = deny_all
+        .router()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/")
+                .header("content-type", "application/json")
+                .header(SVC_PARAM_VERSION, VERSION)
+                .header("Authorization", "Bearer local-readiness")
+                .body(jsonrpc_body("SessionList", 1, json!({})))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let empty_rpc_body = json_response(empty_rpc).await;
+    assert!(
+        empty_rpc_body.get("error").is_some(),
+        "empty admin token must fail closed on SessionList RPC: {empty_rpc_body}"
+    );
 }
 
 #[tokio::test]
