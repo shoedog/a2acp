@@ -207,7 +207,7 @@ addr = "127.0.0.1:8080"
 [[agents]]
 id  = "claude"
 cmd = "claude-agent-acp"
-model = "sonnet"   # alias; resolves to claude-sonnet-5-5 on claude-agent-acp 0.93.0 and 0.97.0 (docs/compatibility.md)
+model = "sonnet"   # alias; resolves to claude-sonnet-5-6 on claude-agent-acp 0.119.2 (docs/compatibility.md)
 [[agents.mcp]]
 name = "prism"
 command = "/Users/wesleyjinks/code/slicing/target/release/prism-mcp"
@@ -303,9 +303,10 @@ volumes = ["/Users/wesleyjinks/.config/a2a-creds/opencode/auth.json:/root/.local
 #    DEFAULT IMPLEMENTOR = codex (gpt-5.5, effort=high). `sandbox_mode=danger-full-access` disables codex's
 #    OWN bubblewrap sandbox (absent from the image) so it can edit the :rw clone — the Docker container IS
 #    the sandbox. effort=high is now honored by the warm session (the ADR-0024 effective_config fold).
-#    To use claude instead: cmd="claude-agent-acp", drop the codex args, set model="sonnet" and
+#    To use claude instead: cmd="claude-agent-acp", drop the codex args, set model="sonnet" (or "opus") and
 #    mode="acceptEdits", and mount the claude creds plus deploy/containers/claude-sonnet-impl-settings.json
-#    at /root/.claude/settings.json:ro (pins sonnet -> claude-sonnet-5-5; docs/compatibility.md 2026-10-17).
+#    (or claude-opus-impl-settings.json) at /root/.claude/settings.json:ro (pins sonnet -> claude-sonnet-5-6
+#    or opus -> claude-opus-5-6; docs/compatibility.md 2026-12-22).
 # Tier 3 — container_rw (Docker is the boundary; codex bwrap absent in-container)
 [[agents]]
 id     = "impl"

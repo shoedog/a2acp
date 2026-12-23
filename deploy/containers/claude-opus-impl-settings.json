@@ -1,0 +1,10 @@
+{
+  "model": "opus",
+  "availableModels": ["opus"],
+  "env": {
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-6"
+  },
+  "permissions": {
+    "deny": ["ScheduleWakeup", "CronCreate", "CronDelete", "RemoteTrigger", "Monitor"]
+  }
+}

@@ -2,7 +2,9 @@
 
 Use this runbook to refresh the bridge's agent adapters, nested CLIs, direct CLIs, and model defaults as
 one controlled change. A refresh is a compatibility slice: resolving a newer version is not promotion,
-and a catalog probe is not a live model test.
+and a catalog probe is not a live model test. For the scripted end-to-end routine release and operator
+swap workflow (`tools/provider_refresh.py` and `tools/operator_swap.zsh`), see
+[`release-and-operator-swap-runbook.md`](release-and-operator-swap-runbook.md).
 
 ## Surfaces and owners
 

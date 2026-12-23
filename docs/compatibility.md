@@ -69,6 +69,54 @@ fake adapter. With the option on, one served fixed-`PONG` turn passed on codex-a
 serve; one `prism-mcp` instead of two, freed about 60 s after release), and the codex host lane of the
 2026-10-13 provider refresh below passed on codex-acp 2.2.2 with the option on.
 
+## Provider refresh — 2026-12-22 (bridge 0.5.1, Opus 5.6 / Sonnet 5.6)
+
+The reader (`a2a-agent-reader:refresh-20261222`, Linux arm64
+`sha256:c3ae48f662cbee13c7f24999d54db8a321b43ab0110d78ea53090ad30fb1364a`) and its derived
+toolchain (`a2a-toolchain:refresh-20261222`, Linux arm64
+`sha256:5184ded79dc9b580af6557a1960da21ea3d62c86e078266cb49acfee9db8b970`) pin:
+
+- Claude ACP `0.119.2` with its declared Agent SDK `0.3.355` (bundled Claude Code `2.1.355`);
+- Codex ACP `2.17.0` with nested `@openai/codex` `0.179.0` (matches declared `^0.179.0`);
+- OpenCode `1.19.6` (unchanged);
+- Kiro CLI `3.14.0` (archive digests from the
+  [stable manifest](https://prod.download.cli.kiro.dev/stable/latest/manifest.json)).
+
+Host native CLIs observed on macOS arm64: `claude` `2.1.356`, `agy` `1.6.2` (was `1.5.31`), and
+`kiro-cli` updated to `3.14.0` (verified against the manifest's `universal-apple-darwin` zip
+SHA-256). Container settings profiles pin `sonnet` → `claude-sonnet-5-6`
+([`claude-sonnet-impl-settings.json`](../deploy/containers/claude-sonnet-impl-settings.json)) and
+`opus` → `claude-opus-5-6`
+([`claude-opus-impl-settings.json`](../deploy/containers/claude-opus-impl-settings.json)).
+
+**Provider-free catalogs.** Staged host `claude-agent-acp` `0.119.2` advertises `default` / `opus`
+as Opus 5.6 and `sonnet` as Sonnet 5.6 (moving `claude-opus-5-5` and `claude-sonnet-5-5` to the
+explicit older-model list), with effort `low|medium|high|xhigh|max` and `"fork": true`. Staged
+host `codex-acp` `2.17.0` advertises 54 entries (`gpt-6.3-astra` through `gpt-5.6-luna`,
+`model_configurable: true`, `"fork": true`). Native `agy` `1.6.2` advertises 23 models with
+`"fork": true`. Both immutable reader doctors passed with exact image-label provenance and
+`models` succeeded for both readers.
+
+**Bounded fixed-`PONG` candidate smokes.** Candidate release binary `a2a-bridge` `0.5.1`
+(SHA-256 `75a40f4cea040ac1a47fefb5ecf05dc48ce10ce0ddad0de863e5e3064e84cf15`) ran four authorized
+fixed-`PONG` probes (one prompt each, zero retries, `--timeout-secs 120`, session cwd
+`/Users/wesleyjinks/code/a2a-bridge`). All four completed with `completed`, `end_turn`, zero tool
+or permission events, and completed release/retirement; only byte-exact 4-byte `PONG` counts as
+**PASS**:
+
+| Lane | Model and effort | Status | Attempt and evidence |
+|---|---|---|---|
+| macOS Claude host (ACP `0.119.2` / SDK `0.3.355`) | `opus` / `low` | **FAIL** 204 bytes (`smoke.not_exact_pong`) | `smoke-83433-fnpv5c50`; 7.99 s; 56,018 tokens (5 output tokens); USD 0.3504. Host transcript records `claude-opus-5-6` replying `PONG`. |
+| Reader Claude (image `c3ae48f6…`, `claude-sonnet-impl-settings.json`) | `sonnet` / `low` | **PASS** | `smoke-91623-5exbb280`; 27.69 s; 34,907 tokens; USD 0.0996. Container transcript records `claude-sonnet-5-6`. |
+| macOS Codex host (ACP `2.17.0` / Codex `0.179.0`, `read-only`) | `gpt-6.1-terra` / `low` | **FAIL** 204 bytes (`smoke.not_exact_pong`) | `smoke-13349-f24zotl1`; 8.55 s; 28,644 tokens (6 output tokens). |
+| Reader Codex (image `c3ae48f6…`) | `gpt-6.1-terra` / `low` | **PASS** | `smoke-23071-9rc1nsp1`; 21.43 s; 19,845 tokens. |
+
+No retries. Both host lanes reproduce the exact 204-byte `smoke.not_exact_pong` behavior previously
+observed on 2026-12-12 while the models themselves emitted only 5–6 output tokens. OpenCode, Kiro,
+Antigravity `1.6.2`, and `container_rw` live turns remain **UNKNOWN** for this release. No pinned
+compatibility baseline was promoted; retain `refresh-20261211` images and host package archives for
+rollback.
+
 ## Antigravity host verification — 2026-12-16 (bridge 0.5.0)
 
 **PASS** on macOS arm64 with native `agy acp` 1.5.31, cached sign-in and CLI defaults.

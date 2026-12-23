@@ -196,7 +196,7 @@ addr = "127.0.0.1:8080"
 [[agents]]
 id  = "claude"
 cmd = "claude-agent-acp"
-model = "sonnet"   # alias; resolves to claude-sonnet-5-5 on claude-agent-acp 0.93.0 (docs/compatibility.md 2026-10-17)
+model = "sonnet"   # alias; resolves to claude-sonnet-5-6 on claude-agent-acp 0.119.2 (docs/compatibility.md 2026-12-22)
 [[agents.mcp]]
 name = "prism"
 command = "/Users/wesleyjinks/code/slicing/target/release/prism-mcp"

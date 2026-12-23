@@ -506,7 +506,7 @@ a2a-bridge submit --input claim-2.md --fork-from packet                    # the
 - `[worktrees]` agents and containerized agents do not fork; their catalog entries carry no `fork` key.
 - **Discover support first.** `a2a-bridge models --json` (and the Agent Card's `agent-models` extension) carries
   `"fork": true` for a host agent whose adapter advertised `session/fork`; the key is absent otherwise.
-  claude-agent-acp 0.117.1, codex-acp 2.14.0 and OpenCode 1.19.6 advertise it.
+  claude-agent-acp 0.119.2, codex-acp 2.17.0, OpenCode 1.19.6 and Antigravity (`agy`) 1.6.2 advertise it.
 - The key names a local session, so it is never forwarded: delegation sends no request metadata to a peer, and a
   request that would route to a peer is refused (`fork_backend_unsupported`) before anything is sent.
 - Not covered: forking from the MCP surface (a follow-up), forking inside a workflow node, and lineage across a
@@ -545,7 +545,7 @@ agent's lowest advertised level is skipped (with a warn), leaving the default.
 
 | model | supported effort levels |
 |-------|--------------------------|
-| Opus 4.8, Opus 4.7          | low, medium, high, xhigh, max |
+| Opus 5.6, Sonnet 5.6, Opus 4.8, Opus 4.7 | low, medium, high, xhigh, max |
 | Opus 4.6, Sonnet 4.6        | low, medium, high, max |
 | codex (gpt-5.x)             | low, medium, high, xhigh |
 

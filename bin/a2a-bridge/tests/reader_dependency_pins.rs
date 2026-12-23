@@ -2,22 +2,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const REQUIRED_READER_PINS: &[&str] = &[
-    "@agentclientprotocol/codex-acp@2.14.0",
-    "@openai/codex@0.177.3",
-    "@agentclientprotocol/claude-agent-acp@0.117.1",
-    "@anthropic-ai/claude-agent-sdk@0.3.341",
+    "@agentclientprotocol/codex-acp@2.17.0",
+    "@openai/codex@0.179.0",
+    "@agentclientprotocol/claude-agent-acp@0.119.2",
+    "@anthropic-ai/claude-agent-sdk@0.3.355",
     "opencode-ai@1.19.6",
     "test \"$(opencode --version)\" = \"1.19.6\"",
-    "claudeCodeVersion\")\" = \"2.1.341\"",
-    "io.a2a-bridge.provenance.codex.adapter=\"@agentclientprotocol/codex-acp=2.14.0\"",
-    "io.a2a-bridge.provenance.codex.agent-cli=\"@openai/codex=0.177.3\"",
-    "io.a2a-bridge.provenance.claude.adapter=\"@agentclientprotocol/claude-agent-acp=0.117.1\"",
-    "io.a2a-bridge.provenance.claude.agent-cli=\"@anthropic-ai/claude-agent-sdk=0.3.341\"",
+    "claudeCodeVersion\")\" = \"2.1.355\"",
+    "io.a2a-bridge.provenance.codex.adapter=\"@agentclientprotocol/codex-acp=2.17.0\"",
+    "io.a2a-bridge.provenance.codex.agent-cli=\"@openai/codex=0.179.0\"",
+    "io.a2a-bridge.provenance.claude.adapter=\"@agentclientprotocol/claude-agent-acp=0.119.2\"",
+    "io.a2a-bridge.provenance.claude.agent-cli=\"@anthropic-ai/claude-agent-sdk=0.3.355\"",
     "io.a2a-bridge.provenance.opencode.agent-cli=\"opencode-ai=1.19.6\"",
-    "io.a2a-bridge.provenance.kiro.agent-cli=\"kiro-cli=3.10.2\"",
-    "ARG KIRO_CLI_VERSION=3.10.2",
-    "ARG KIRO_CLI_AMD64_SHA256=02242de0b20da65caa1daec3ddc5f550daf86a0dc4a84f9254ae9a96406b6ca5",
-    "ARG KIRO_CLI_ARM64_SHA256=1d6f51c73d53923ba79244f9deade5331fddcd481de794c04b9d4505c0365b33",
+    "io.a2a-bridge.provenance.kiro.agent-cli=\"kiro-cli=3.14.0\"",
+    "ARG KIRO_CLI_VERSION=3.14.0",
+    "ARG KIRO_CLI_AMD64_SHA256=73e3622c4f0b6b5c8271029b3b801acc6a7fab6c5934050ece83ee01bd41f624",
+    "ARG KIRO_CLI_ARM64_SHA256=0888cb091d73c16e2a101c31190a9d81ac2ee9003c7e5a467c7de42ef54a8d9e",
 ];
 
 const FORBIDDEN_READER_SELECTORS: &[(&str, &str)] =
@@ -128,10 +128,10 @@ fn reader_pin_guard_rejects_floating_or_mismatched_nested_versions() {
     let valid = REQUIRED_READER_PINS.join("\n");
     assert!(validate_reader_pins(&valid).is_ok());
 
-    let floating_codex = valid.replace("@openai/codex@0.177.3", "@openai/codex@latest");
+    let floating_codex = valid.replace("@openai/codex@0.179.0", "@openai/codex@latest");
     assert!(validate_reader_pins(&floating_codex).is_err());
 
-    let mismatched_claude = valid.replace("2.1.341", "2.1.325");
+    let mismatched_claude = valid.replace("2.1.355", "2.1.341");
     assert!(validate_reader_pins(&mismatched_claude).is_err());
 
     let floating_opencode = valid.replace("opencode-ai@1.19.6", "opencode-ai@latest");
@@ -240,4 +240,27 @@ fn pinned_support_manifest_targets_the_promoted_release_generation() {
             "{id} must remain historical rather than gate the current release"
         );
     }
+}
+
+#[test]
+fn claude_container_settings_pin_opus_and_sonnet_5_6() {
+    let sonnet_path = repo_root().join("deploy/containers/claude-sonnet-impl-settings.json");
+    let sonnet: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&sonnet_path).unwrap()).unwrap();
+    assert_eq!(sonnet["model"], "sonnet");
+    assert_eq!(sonnet["availableModels"], serde_json::json!(["sonnet"]));
+    assert_eq!(
+        sonnet["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"],
+        "claude-sonnet-5-6"
+    );
+
+    let opus_path = repo_root().join("deploy/containers/claude-opus-impl-settings.json");
+    let opus: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&opus_path).unwrap()).unwrap();
+    assert_eq!(opus["model"], "opus");
+    assert_eq!(opus["availableModels"], serde_json::json!(["opus"]));
+    assert_eq!(
+        opus["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"],
+        "claude-opus-5-6"
+    );
 }
