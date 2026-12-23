@@ -76,6 +76,11 @@ pub struct ServerConfig {
     /// grace unless `permission_timeout_ms` bounds the wait.
     #[serde(default)]
     pub mcp_eof_grace_secs: Option<u64>,
+    /// Optional environment variable holding a dedicated bearer token for `/admin/sessions`,
+    /// `/admin/drain`, and `SessionList`. When set, `serve` fails closed at startup if the env
+    /// var is unset/empty and requires exact constant-time bearer matching on all admin surfaces.
+    #[serde(default)]
+    pub admin_token_env: Option<String>,
 }
 
 /// Default `a2a-bridge mcp` stdin-EOF grace, in seconds.

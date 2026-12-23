@@ -3208,6 +3208,12 @@ impl Coordinator {
         Ok(dto)
     }
 
+    /// Enumerate all live warm sessions and expiring/cleanup-failed tombstones managed by the
+    /// coordinator's [`SessionManager`].
+    pub async fn list_sessions(&self) -> Vec<crate::session_manager::SessionSummaryInfo> {
+        self.session_manager.list_sessions().await
+    }
+
     async fn task_status_dto(&self, rec: &TaskRecord) -> Result<TaskStatusDto, BridgeError> {
         let mut dto = TaskStatusDto::from(rec);
         let evidence = self.task_store.workflow_task_evidence(&rec.id).await?;
