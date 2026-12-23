@@ -4000,11 +4000,22 @@ mod tests {
             })
             .unwrap();
 
+            async fn await_flag(label: &str, flag: &AtomicBool) {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while !flag.load(SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for: {label}"));
+            }
+
             // Replace slot A and wait for the short retirement grace to expire while bound_a is paused.
             registry.apply(make_snap("auth-b")).await.unwrap();
-            yield_until("slot A retirement grace elapsed", || {
-                old_slot.retirement_finished.load(SeqCst)
-            })
+            await_flag(
+                "slot A retirement grace elapsed",
+                &old_slot.retirement_finished,
+            )
             .await;
 
             let err = registry
@@ -4083,9 +4094,10 @@ mod tests {
             });
             entered.notified().await;
             registry.apply(make_snap("auth-b")).await.unwrap();
-            yield_until("slot A retirement grace elapsed mid-spawn", || {
-                old_slot.retirement_finished.load(SeqCst)
-            })
+            await_flag(
+                "slot A retirement grace elapsed mid-spawn",
+                &old_slot.retirement_finished,
+            )
             .await;
             release.notify_one();
             let (_bound_a, res) = resolve_task.await.unwrap();
@@ -4180,9 +4192,9 @@ mod tests {
                 });
                 obs_entered.notified().await;
                 registry.apply(make_snap("auth-b")).await.unwrap();
-                yield_until(
+                await_flag(
                     "slot A retirement finished during Completed observer",
-                    || old_slot.retirement_finished.load(SeqCst),
+                    &old_slot.retirement_finished,
                 )
                 .await;
                 await_retired(&retired_obs, 1).await;
