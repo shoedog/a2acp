@@ -2,12 +2,14 @@
 # Reusable, fail-closed coordinated swap helper for the local operator a2a-bridge service.
 #
 # Authority boundary:
-# - Requires either --auto-drain (calls POST /admin/drain to reject new turns with 503 and exit
-#   cleanly once drained) or explicit --confirm-paused (for older servers without /admin/drain).
+# - Requires either --auto-drain (uses POST /admin/drain to reject new turns with 503, waits for
+#   active work to settle, verifies zero idle warm sessions unless --allow-drop-idle-sessions is
+#   explicitly passed, captures verified SQLite backups while quiescent, then requests clean exit)
+#   or explicit --confirm-paused (for older servers without /admin/drain).
 # - Runs zero billable provider prompts.
-# - Verifies drain before backup and again before shutdown, verifies immutable SQLite backups,
-#   swaps the binary and config atomically in the existing tmux pane, verifies Agent Card,
-#   live SQLite integrity, and MCP initialize/tools/list, then updates ~/.local/bin symlinks.
+# - Checks backup destinations before draining/stopping the live service, swaps binary and config
+#   atomically in the existing tmux pane, verifies Agent Card, live SQLite integrity, CLI symlinks,
+#   and MCP initialize/tools/list.
 
 set -euo pipefail
 umask 077
@@ -20,7 +22,7 @@ Usage:
     --release-bin <absolute-path-to-release-binary> \
     --candidate-config <absolute-path-to-validated-candidate-toml> \
     --expected-version <semver> \
-    (--auto-drain | --confirm-paused) \
+    (--auto-drain [--allow-drop-idle-sessions] | --confirm-paused) \
     [--operator-dir "$HOME/Library/Application Support/a2a-bridge/operator"] \
     [--url http://127.0.0.1:18080] \
     [--tmux-session a2a-bridge-operator] \
@@ -33,6 +35,7 @@ EOF
 operator_dir="$HOME/Library/Application Support/a2a-bridge/operator"
 url="http://127.0.0.1:18080"
 tmux_session="a2a-bridge-operator"
+admin_token="${A2A_BRIDGE_ADMIN_TOKEN:-local-readiness}"
 swap_dir=""
 release_bin=""
 candidate_cfg=""
@@ -40,6 +43,7 @@ expected_version=""
 sonnet_settings=""
 confirm_paused=0
 auto_drain=0
+allow_drop_idle=0
 drain_timeout_secs=120
 dry_run=0
 
@@ -56,6 +60,7 @@ while (( $# > 0 )); do
     --drain-timeout-secs) drain_timeout_secs="$2"; shift 2 ;;
     --confirm-paused) confirm_paused=1; shift ;;
     --auto-drain) auto_drain=1; shift ;;
+    --allow-drop-idle-sessions) allow_drop_idle=1; shift ;;
     --dry-run) dry_run=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
@@ -67,9 +72,17 @@ if [[ -z "$swap_dir" || -z "$release_bin" || -z "$candidate_cfg" || -z "$expecte
   usage >&2
   exit 2
 fi
+if (( confirm_paused == 1 && auto_drain == 1 )); then
+  echo "Refusing swap: pass either --auto-drain or --confirm-paused, not both." >&2
+  exit 2
+fi
 if (( confirm_paused != 1 && auto_drain != 1 )); then
   echo "Refusing swap: pass --auto-drain (uses POST /admin/drain) or --confirm-paused (after manual pause)." >&2
   exit 1
+fi
+if [[ ! "$drain_timeout_secs" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Invalid --drain-timeout-secs: must be a positive integer (got '$drain_timeout_secs')." >&2
+  exit 2
 fi
 [[ -x "$release_bin" ]] || { echo "Release binary not executable: $release_bin" >&2; exit 1; }
 [[ -f "$candidate_cfg" ]] || { echo "Candidate config missing: $candidate_cfg" >&2; exit 1; }
@@ -82,6 +95,14 @@ live_cfg="$operator_dir/a2a-bridge.toml"
 
 mkdir -p "$swap_dir"
 chmod 700 "$swap_dir"
+
+# Fail before draining or stopping the live service if any backup destination already exists.
+for db in tasks.sqlite tasks.sqlite.usage-v1.sqlite; do
+  if [[ -f "$operator_dir/state/$db" && -e "$swap_dir/$db" ]]; then
+    echo "Refusing to overwrite existing backup $swap_dir/$db; use a brand-new --swap-dir." >&2
+    exit 1
+  fi
+done
 
 # Discover live pane + shell PID + running a2a-bridge PID dynamically.
 pane_info="$(tmux list-panes -t "$tmux_session" -F '#{pane_id} #{pane_pid} #{pane_current_command}')"
@@ -96,31 +117,56 @@ echo "Swap dir:     $swap_dir"
 echo "Pane:         $pane_id (shell_pid=$shell_pid cmd=$pane_cmd live_pid=${live_pid:-none})"
 echo "Candidate:    $release_bin (version=$expected_version)"
 
+backup_databases() {
+  for db in tasks.sqlite tasks.sqlite.usage-v1.sqlite; do
+    if [[ -f "$operator_dir/state/$db" ]]; then
+      [[ ! -e "$swap_dir/$db" ]] || { echo "Refusing to overwrite existing backup $swap_dir/$db" >&2; exit 1; }
+      sqlite3 -readonly "$operator_dir/state/$db" ".backup '$swap_dir/$db'"
+      [[ "$(sqlite3 -readonly "file:$swap_dir/$db?immutable=1" 'pragma integrity_check')" == "ok" ]] || {
+        echo "Backup integrity check failed for $db" >&2
+        exit 1
+      }
+      echo "Verified backup: $db"
+    fi
+  done
+}
+
 check_drain() {
   local label="$1"
-  curl -fsS -H 'Authorization: Bearer local-readiness' "$url/metrics" > "$swap_dir/$label.metrics"
+  curl -fsS -H "Authorization: Bearer $admin_token" "$url/metrics" > "$swap_dir/$label.metrics"
   grep -qx 'bridge_queue_depth 0' "$swap_dir/$label.metrics" || { echo "Queue not empty at $label" >&2; exit 1; }
   grep -qx 'bridge_turns_in_flight 0' "$swap_dir/$label.metrics" || { echo "Turns in flight at $label" >&2; exit 1; }
-  curl -fsS -H 'Content-Type: application/json' -H 'A2A-Version: 1.0' \
-    -d '{"jsonrpc":"2.0","id":1,"method":"ListTasks","params":{"limit":50}}' \
-    "$url/" > "$swap_dir/$label.tasks.json"
-  jq -e '(.error == null) and (.result.tasks | type == "array") and ([.result.tasks[] | select((.state // "" | ascii_downcase) | IN("completed","failed","canceled","interrupted") | not)] | length == 0)' \
-    "$swap_dir/$label.tasks.json" >/dev/null || { echo "Active tasks found or ListTasks failed at $label" >&2; exit 1; }
-  local sess_status
-  sess_status="$(curl -sS -o "$swap_dir/$label.sessions.json" -w '%{http_code}' -H 'Authorization: Bearer local-readiness' "$url/admin/sessions")"
-  if [[ "$sess_status" == "200" ]]; then
-    jq -e '(.inFlightCount | type == "number") and .inFlightCount == 0' "$swap_dir/$label.sessions.json" >/dev/null || {
-      echo "In-flight warm sessions found at $label" >&2
+
+  # Prefer authoritative GET /admin/drain when supported (no 50-row ListTasks pagination limit);
+  # fall back conservatively to task list on 404 for pre-drain servers.
+  local drain_status
+  drain_status="$(curl -sS -o "$swap_dir/$label.drain.json" -w '%{http_code}' -H "Authorization: Bearer $admin_token" "$url/admin/drain")"
+  if [[ "$drain_status" == "200" ]]; then
+    jq -e '(.taskStoreError == false) and (.activeAdmissions == 0) and (.inFlightSessions == 0) and (.activeWorkflows == 0) and (.activeBatches == 0) and (.workingTasks == 0)' \
+      "$swap_dir/$label.drain.json" >/dev/null || {
+      echo "Server not quiescent at $label: $(cat "$swap_dir/$label.drain.json")" >&2
       exit 1
     }
-  elif [[ "$sess_status" != "404" ]]; then
-    echo "Unexpected /admin/sessions HTTP $sess_status at $label" >&2
+  elif [[ "$drain_status" == "404" ]]; then
+    "$release_bin" task list --url "$url" > "$swap_dir/$label.tasks"
+    [[ ! -s "$swap_dir/$label.tasks" ]] || { echo "Tasks present on legacy server at $label" >&2; exit 1; }
+  else
+    echo "Unexpected /admin/drain HTTP $drain_status at $label" >&2
     exit 1
   fi
 }
 
 if [[ -n "$live_pid" ]]; then
-  if (( auto_drain != 1 )); then
+  if (( auto_drain == 1 )); then
+    probe_status="$(curl -sS -o "$swap_dir/pre.drain.json" -w '%{http_code}' -H "Authorization: Bearer $admin_token" "$url/admin/drain")"
+    if [[ "$probe_status" == "404" ]]; then
+      echo "Live server does not support /admin/drain (HTTP 404); rerun with --confirm-paused for pre-drain servers." >&2
+      exit 1
+    elif [[ "$probe_status" != "200" ]]; then
+      echo "Failed to probe GET /admin/drain (HTTP $probe_status); verify admin token and server health." >&2
+      exit 1
+    fi
+  else
     check_drain pre
   fi
   curl -fsS "$url/.well-known/agent-card.json" > "$swap_dir/before-card.json"
@@ -128,14 +174,13 @@ fi
 
 if (( dry_run == 1 )); then
   if [[ -n "$live_pid" && $auto_drain -eq 1 ]]; then
-    curl -fsS -H 'Authorization: Bearer local-readiness' "$url/admin/drain" > "$swap_dir/dry-run.drain.json"
-    echo "[dry-run] Verified GET /admin/drain is available: $(cat "$swap_dir/dry-run.drain.json")"
+    echo "[dry-run] Verified GET /admin/drain is available: $(cat "$swap_dir/pre.drain.json")"
   fi
   echo "[dry-run] Pre-checks passed; skipping backups, stop, config swap, and restart."
   exit 0
 fi
 
-# Capture rollback copies of config, SERVICE.md, sonnet settings, and live SQLite databases.
+# Capture rollback copies of config, SERVICE.md, and sonnet settings before mutating state.
 cp -p "$live_cfg" "$swap_dir/a2a-bridge.pre-swap.toml"
 [[ -f "$operator_dir/SERVICE.md" ]] && cp -p "$operator_dir/SERVICE.md" "$swap_dir/SERVICE.pre-swap.md"
 if [[ -n "$sonnet_settings" && -f "$operator_dir/sonnet-impl/settings.json" ]]; then
@@ -144,20 +189,52 @@ fi
 
 if [[ -n "$live_pid" ]]; then
   if (( auto_drain == 1 )); then
-    echo "Requesting graceful admission drain via POST $url/admin/drain ..."
-    curl -fsS -X POST -H 'Authorization: Bearer local-readiness' -H 'Content-Type: application/json' \
-      -d '{"exitWhenDrained":true}' "$url/admin/drain" > "$swap_dir/drain-request.json"
+    # Phase 1: Close admission WITHOUT exiting yet so backups are verified before process stop.
+    echo "Closing admission via POST $url/admin/drain (exitWhenDrained=false) ..."
+    curl -fsS -X POST -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' \
+      -d '{"exitWhenDrained":false}' "$url/admin/drain" > "$swap_dir/drain-request.json"
+    quiescent=0
     for (( i = 1; i <= drain_timeout_secs; i++ )); do
+      curl -fsS -H "Authorization: Bearer $admin_token" "$url/admin/drain" > "$swap_dir/drain-poll.json"
+      if jq -e '.drained == true' "$swap_dir/drain-poll.json" >/dev/null; then
+        quiescent=1
+        break
+      fi
+      sleep 1
+    done
+    if (( quiescent != 1 )); then
+      echo "Timed out after ${drain_timeout_secs}s waiting for active work to drain (PID $live_pid remains running in draining=true, exitWhenDrained=false mode): $(cat "$swap_dir/drain-poll.json")" >&2
+      exit 2
+    fi
+
+    # Guard owned idle warm sessions unless explicitly authorized to drop them.
+    idle_count="$(jq -r '.idleSessions // 0' "$swap_dir/drain-poll.json")"
+    if (( idle_count > 0 && allow_drop_idle != 1 )); then
+      curl -sS -H "Authorization: Bearer $admin_token" "$url/admin/sessions" > "$swap_dir/drain-idle-sessions.json" || true
+      echo "Refusing to drop $idle_count idle warm session(s) (PID $live_pid remains in draining=true mode). Release them or rerun with --allow-drop-idle-sessions. Snapshot: $swap_dir/drain-idle-sessions.json" >&2
+      exit 1
+    fi
+
+    # Phase 2: Capture & verify immutable SQLite backups while the server is quiescent and alive.
+    backup_databases
+
+    # Phase 3: Now request clean exit and wait for process termination.
+    echo "Backups verified; requesting clean exit via POST $url/admin/drain (exitWhenDrained=true) ..."
+    curl -fsS -X POST -H "Authorization: Bearer $admin_token" -H 'Content-Type: application/json' \
+      -d '{"exitWhenDrained":true}' "$url/admin/drain" > "$swap_dir/drain-exit.json"
+    for (( i = 1; i <= 60; i++ )); do
       if ! kill -0 "$live_pid" 2>/dev/null && [[ "$(tmux list-panes -t "$tmux_session" -F '#{pane_current_command}')" == "zsh" ]]; then
         break
       fi
       sleep 1
     done
     if kill -0 "$live_pid" 2>/dev/null; then
-      echo "Timed out after ${drain_timeout_secs}s waiting for graceful drain of PID $live_pid" >&2
+      echo "Timed out waiting for drained PID $live_pid to exit (process remains in draining=true, exitWhenDrained=true mode)." >&2
       exit 2
     fi
   else
+    # Legacy/manual path: verify backups BEFORE sending SIGTERM.
+    backup_databases
     check_drain drained
     kill -TERM "$live_pid"
     for _ in {1..60}; do
@@ -171,19 +248,9 @@ if [[ -n "$live_pid" ]]; then
       exit 2
     fi
   fi
+else
+  backup_databases
 fi
-
-for db in tasks.sqlite tasks.sqlite.usage-v1.sqlite; do
-  if [[ -f "$operator_dir/state/$db" ]]; then
-    [[ ! -e "$swap_dir/$db" ]] || { echo "Refusing to overwrite existing backup $swap_dir/$db" >&2; exit 1; }
-    sqlite3 -readonly "$operator_dir/state/$db" ".backup '$swap_dir/$db'"
-    [[ "$(sqlite3 -readonly "file:$swap_dir/$db?immutable=1" 'pragma integrity_check')" == "ok" ]] || {
-      echo "Backup integrity check failed for $db" >&2
-      exit 1
-    }
-    echo "Verified backup: $db"
-  fi
-done
 
 # Atomically place config and optional sonnet settings.
 cp "$candidate_cfg" "$live_cfg.tmp"
@@ -218,7 +285,6 @@ jq -e --arg v "$expected_version" 'select(.version == $v) | {name, version}' "$s
 new_pid="$(pgrep -P "$shell_pid" -x a2a-bridge)"
 ps -p "$new_pid" -o pid,command | tee "$swap_dir/process"
 
-check_drain after
 for db in tasks.sqlite tasks.sqlite.usage-v1.sqlite; do
   if [[ -f "$operator_dir/state/$db" ]]; then
     [[ "$(sqlite3 -readonly "$operator_dir/state/$db" 'pragma integrity_check')" == "ok" ]]

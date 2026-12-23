@@ -7794,7 +7794,7 @@ async fn task_cmd(args: &[String]) -> Result<(), BoxError> {
 }
 
 const SESSION_USAGE: &str = "\
-usage: a2a-bridge session list [--url <url>]
+usage: a2a-bridge session list [--url <url>] [--admin-token-env <ENV>]
        a2a-bridge session status <contextId> [--url <url>]
        a2a-bridge session handoff-preview <contextId> [--url <url>]
        a2a-bridge session release <contextId> [--url <url>]
@@ -7821,12 +7821,50 @@ async fn session_cmd(args: &[String]) -> Result<(), BoxError> {
         .ok_or("session: missing subcommand (list|status|handoff-preview|release|cancel|clear|compact|inject|permit)")?;
     let url = flag(args, "--url").unwrap_or("http://127.0.0.1:8080");
     let (method, params) = build_session_rpc(args)?;
-    let v = rpc_call(url, method, params).await?;
+    let admin_token = if let Some(env_name) = flag(args, "--admin-token-env") {
+        let value = std::env::var(env_name)
+            .map_err(|_| format!("session {sub}: admin token env var {env_name:?} is not set"))?;
+        if value.is_empty() {
+            return Err(format!("session {sub}: admin token env var {env_name:?} is empty").into());
+        }
+        Some(value)
+    } else if sub == "list" {
+        std::env::var("A2A_BRIDGE_ADMIN_TOKEN")
+            .ok()
+            .filter(|v| !v.is_empty())
+    } else {
+        None
+    };
+    let v = match admin_token {
+        Some(token) => rpc_call_with_bearer(url, &token, method, params).await?,
+        None => rpc_call(url, method, params).await?,
+    };
     if let Some(err) = v.get("error") {
         return Err(format!("session {sub} failed: {err}").into());
     }
     println!("{}", serde_json::to_string_pretty(&v["result"])?);
     Ok(())
+}
+
+async fn rpc_call_with_bearer(
+    url: &str,
+    bearer: &str,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, BoxError> {
+    A2aClient::new(url, bearer, std::time::Duration::from_secs(30))
+        .rpc(method, params)
+        .await
+        .map_err(|e| -> BoxError {
+            match e {
+                ClientError::Transport(_) => {
+                    format!("cannot reach serve at {url} — is `a2a-bridge serve` running? ({e})")
+                        .into()
+                }
+                ClientError::Decode(_) => format!("bad response: {e}").into(),
+                ClientError::Status { .. } => e.to_string().into(),
+            }
+        })
 }
 
 fn build_session_rpc(args: &[String]) -> Result<(&'static str, serde_json::Value), BoxError> {
@@ -11810,6 +11848,23 @@ async fn main() -> Result<(), BoxError> {
     // model_catalog + the Option<String> cwd-gate root). Boot resume runs via
     // `coordinator.resume()` below (slice 4) — exactly ONE resume path, over the SAME
     // shared store the detached submits write to.
+    let admin_token = match cfg.server.admin_token_env.as_deref() {
+        Some(env_name) => {
+            let token = std::env::var(env_name).map_err(|_| {
+                format!(
+                    "serve: [server].admin_token_env={env_name:?} is configured but not set in environment"
+                )
+            })?;
+            if token.is_empty() {
+                return Err(format!(
+                    "serve: [server].admin_token_env={env_name:?} is set but empty"
+                )
+                .into());
+            }
+            Some(token)
+        }
+        None => None,
+    };
     let server = Arc::new(
         InboundServer::from_coordinator(
             Arc::clone(&coordinator),
@@ -11829,7 +11884,8 @@ async fn main() -> Result<(), BoxError> {
             artifact_max_bytes: traces_cfg.artifact_max_bytes,
             max_task_turns: traces_cfg.max_task_turns,
         })
-        .with_metrics_endpoint(prometheus_observer.as_ref().map(|p| p.endpoint())),
+        .with_metrics_endpoint(prometheus_observer.as_ref().map(|p| p.endpoint()))
+        .with_admin_token(admin_token),
     );
 
     // 8a. SIGHUP → re-probe the model catalog and atomically swap it (no background timer; owner decision).
@@ -11897,16 +11953,55 @@ async fn main() -> Result<(), BoxError> {
         }
     }
 
-    // 8c. Build the axum router (capture drain shutdown token before moving `server`).
+    // 8c. Build the axum router (keep a clone of `server` for signal-initiated drain).
+    let signal_server = Arc::clone(&server);
     let drain_shutdown = server.drain_shutdown_token();
+    let force_shutdown = tokio_util::sync::CancellationToken::new();
+    spawn_serve_signal_drain(signal_server, force_shutdown.clone());
     let router = server.router();
 
-    // 9. Bind and serve with graceful shutdown on POST /admin/drain, SIGINT, or SIGTERM.
+    // 9. Bind and serve. First SIGINT/SIGTERM initiates graceful admission drain (503 for new
+    //    work, lets in-flight work finish, then triggers `drain_shutdown`). A second signal or
+    //    bounded shutdown grace forces exit so a stalled SSE client cannot hang shutdown forever.
     let listener = tokio::net::TcpListener::bind(&cfg.server.addr).await?;
     tracing::info!(addr = %cfg.server.addr, agent = %default_label, "a2a-bridge listening");
-    axum::serve(listener, router)
-        .with_graceful_shutdown(serve_shutdown_signal(drain_shutdown))
-        .await?;
+    let http_shutdown_token = drain_shutdown.clone();
+    let http_force_token = force_shutdown.clone();
+    let serve_fut = std::future::IntoFuture::into_future(
+        axum::serve(listener, router).with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = http_shutdown_token.cancelled() => {
+                    tracing::info!("graceful drain complete; stopping HTTP listener");
+                }
+                _ = http_force_token.cancelled() => {
+                    tracing::warn!("forced shutdown triggered; stopping HTTP listener");
+                }
+            }
+        }),
+    );
+    let mut forced_exit = false;
+    tokio::pin!(serve_fut);
+    tokio::select! {
+        res = &mut serve_fut => {
+            res?;
+        }
+        _ = async {
+            tokio::select! {
+                _ = drain_shutdown.cancelled() => {
+                    // Once drained, cap open-connection shutdown so a stalled SSE reader cannot
+                    // hold the process open indefinitely.
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                        _ = force_shutdown.cancelled() => {}
+                    }
+                }
+                _ = force_shutdown.cancelled() => {}
+            }
+        } => {
+            forced_exit = true;
+            tracing::warn!("HTTP graceful shutdown deadline exceeded or second signal received; forcing exit");
+        }
+    }
 
     // Release any remaining idle warm sessions cleanly before process exit (bounded so a wedged
     // child adapter cannot hang shutdown indefinitely).
@@ -11919,38 +12014,76 @@ async fn main() -> Result<(), BoxError> {
     {
         tracing::warn!("timed out releasing warm sessions during serve shutdown");
     }
+    if forced_exit {
+        return Err("serve exited via forced shutdown before all connections drained".into());
+    }
     tracing::info!("a2a-bridge shut down cleanly");
 
     Ok(())
 }
 
-async fn serve_shutdown_signal(drain_shutdown: tokio_util::sync::CancellationToken) {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut sig) => {
+#[cfg(unix)]
+async fn wait_shutdown_signal(sigterm: &mut Option<tokio::signal::unix::Signal>) -> &'static str {
+    let term = async {
+        match sigterm.as_mut() {
+            Some(sig) => {
                 let _ = sig.recv().await;
             }
-            Err(_) => std::future::pending::<()>().await,
+            None => std::future::pending::<()>().await,
         }
     };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
     tokio::select! {
-        _ = drain_shutdown.cancelled() => {
-            tracing::info!("graceful drain complete; stopping HTTP listener");
-        }
-        _ = ctrl_c => {
-            tracing::info!("received SIGINT; stopping HTTP listener");
-        }
-        _ = terminate => {
-            tracing::info!("received SIGTERM; stopping HTTP listener");
-        }
+        _ = tokio::signal::ctrl_c() => "SIGINT",
+        _ = term => "SIGTERM",
     }
+}
+
+#[cfg(not(unix))]
+async fn wait_shutdown_signal(_sigterm: &mut Option<()>) -> &'static str {
+    let _ = tokio::signal::ctrl_c().await;
+    "SIGINT"
+}
+
+fn spawn_serve_signal_drain(
+    server: Arc<InboundServer>,
+    force_shutdown: tokio_util::sync::CancellationToken,
+) {
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        #[cfg(not(unix))]
+        let mut sigterm: Option<()> = None;
+
+        let first = wait_shutdown_signal(&mut sigterm).await;
+        tracing::info!(
+            signal = first,
+            "received shutdown signal; starting graceful admission drain (send a second signal to force exit)"
+        );
+        server.start_drain(true);
+
+        let shutdown_tok = server.drain_shutdown_token();
+        let second = async {
+            let sig = wait_shutdown_signal(&mut sigterm).await;
+            tracing::warn!(
+                signal = sig,
+                "received second shutdown signal; forcing immediate exit"
+            );
+        };
+        let deadline = async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            tracing::warn!("signal drain grace (30s) expired; forcing shutdown");
+        };
+        tokio::select! {
+            _ = shutdown_tok.cancelled() => {}
+            _ = second => {
+                force_shutdown.cancel();
+            }
+            _ = deadline => {
+                force_shutdown.cancel();
+            }
+        }
+    });
 }
 
 #[cfg(test)]

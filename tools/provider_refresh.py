@@ -712,9 +712,10 @@ TERMINAL_TASK_STATES = frozenset({"completed", "failed", "canceled", "interrupte
 
 def check_operator_drained(operator_url: str) -> None:
     base_url = operator_url.rstrip("/")
+    admin_token = os.environ.get("A2A_BRIDGE_ADMIN_TOKEN") or "local-readiness"
     req = urllib.request.Request(
         f"{base_url}/metrics",
-        headers={"Authorization": "Bearer local-readiness"},
+        headers={"Authorization": f"Bearer {admin_token}"},
     )
     with urllib.request.urlopen(req, timeout=10) as resp:
         metrics = resp.read().decode("utf-8")
@@ -764,7 +765,7 @@ def check_operator_drained(operator_url: str) -> None:
     # Probe GET /admin/sessions when supported (degrade cleanly on 404 for older servers).
     sess_req = urllib.request.Request(
         f"{base_url}/admin/sessions",
-        headers={"Authorization": "Bearer local-readiness"},
+        headers={"Authorization": f"Bearer {admin_token}"},
     )
     try:
         with urllib.request.urlopen(sess_req, timeout=10) as resp:
@@ -773,11 +774,12 @@ def check_operator_drained(operator_url: str) -> None:
         if exc.code == 404:
             return
         raise
-    if not isinstance(sess_payload, dict) or not isinstance(sess_payload.get("inFlightCount"), int):
+    in_flight = sess_payload.get("inFlightCount") if isinstance(sess_payload, dict) else None
+    if isinstance(in_flight, bool) or not isinstance(in_flight, int):
         raise RuntimeError("operator /admin/sessions returned malformed payload")
-    if sess_payload["inFlightCount"] != 0:
+    if in_flight != 0:
         raise RuntimeError(
-            f"operator reports {sess_payload['inFlightCount']} in-flight warm session(s); drain before upgrading host CLIs"
+            f"operator reports {in_flight} in-flight warm session(s); drain before upgrading host CLIs"
         )
 
 

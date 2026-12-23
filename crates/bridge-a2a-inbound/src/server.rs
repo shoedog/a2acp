@@ -171,6 +171,10 @@ pub struct InboundServer {
     liveness_board: Arc<TurnLivenessBoard>,
     /// Graceful admission drain gate shared with `POST /admin/drain` and `serve`'s shutdown loop.
     drain: Arc<crate::drain::DrainController>,
+    /// Optional dedicated admin bearer token (configured via `[server] admin_token_env`). When
+    /// set, `/admin/sessions`, `/admin/drain`, and `SessionList` require a constant-time match
+    /// against this token instead of falling through to `self.auth`.
+    admin_token: Option<String>,
 }
 
 impl InboundServer {
@@ -212,7 +216,17 @@ impl InboundServer {
             coordinator,
             liveness_board: Arc::new(TurnLivenessBoard::default()),
             drain: Arc::new(crate::drain::DrainController::new()),
+            admin_token: None,
         }
+    }
+
+    /// Configure a dedicated fail-closed admin bearer token for `/admin/sessions`, `/admin/drain`,
+    /// and `SessionList`. When `Some`, `self.auth` (including `AlwaysGrant`) is never consulted
+    /// for admin surfaces.
+    #[must_use]
+    pub fn with_admin_token(mut self, token: Option<String>) -> Self {
+        self.admin_token = token.filter(|t| !t.is_empty());
+        self
     }
 
     /// Graceful admission drain controller shared with `serve` shutdown.
@@ -220,39 +234,100 @@ impl InboundServer {
         &self.drain
     }
 
-    /// Cancellation token fired once `POST /admin/drain` (`exitWhenDrained: true`) observes
-    /// zero active admissions, in-flight sessions, active workflows, and working tasks.
+    /// Cancellation token fired once `POST /admin/drain` (`exitWhenDrained: true`) or a signal-
+    /// initiated drain observes zero active admissions, in-flight sessions, active workflows,
+    /// active batches, and working tasks.
     pub fn drain_shutdown_token(&self) -> tokio_util::sync::CancellationToken {
         self.drain.shutdown_token()
     }
 
+    /// Enter admission drain mode and, when `exit_when_drained` is true, spawn the single drain
+    /// watcher that fires `drain_shutdown_token()` once all active work settles.
+    pub fn start_drain(self: &Arc<Self>, exit_when_drained: bool) {
+        self.drain.begin_drain(exit_when_drained);
+        if exit_when_drained && self.drain.try_claim_watcher() {
+            let watch_srv = Arc::clone(self);
+            tokio::spawn(async move {
+                loop {
+                    let notified = watch_srv.drain.idle_notify().notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let status = watch_srv.drain_status().await;
+                    if status.drained {
+                        tokio::task::yield_now().await;
+                        watch_srv.drain.trigger_shutdown();
+                        break;
+                    }
+                    tokio::select! {
+                        _ = &mut notified => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                    }
+                }
+            });
+        }
+    }
+
     /// Compute a point-in-time snapshot of admission drain state. Fails closed (`drained = false`)
-    /// if the durable task store cannot be queried.
+    /// if the durable task store cannot be queried for working tasks or active batches.
     pub async fn drain_status(&self) -> DrainStatus {
         let draining = self.drain.is_draining();
         let exit_when_drained = self.drain.exit_when_drained();
         let active_admissions = self.drain.active_admissions();
         let sessions = self.coordinator.list_sessions().await;
-        let warm_sessions = sessions.len();
-        let in_flight_sessions = sessions.iter().filter(|s| s.in_flight).count();
-        let idle_sessions = warm_sessions.saturating_sub(in_flight_sessions);
-        let active_workflows = self
-            .workflow_cancels()
-            .lock()
-            .await
-            .len()
-            .max(self.workflow_runs().lock().await.len());
-        let (working_tasks, task_store_error) = match self.task_store().working_tasks().await {
+        let mut warm_sessions = 0usize;
+        let mut idle_sessions = 0usize;
+        let mut in_flight_sessions = 0usize;
+        let mut cleanup_failed_sessions = 0usize;
+        for s in &sessions {
+            match s.state {
+                "cleanup_failed" => cleanup_failed_sessions += 1,
+                "expiring" => {
+                    if s.in_flight {
+                        in_flight_sessions += 1;
+                    }
+                }
+                "idle" => {
+                    warm_sessions += 1;
+                    idle_sessions += 1;
+                }
+                _ => {
+                    warm_sessions += 1;
+                    if s.in_flight {
+                        in_flight_sessions += 1;
+                    }
+                }
+            }
+        }
+        // Acquire each map lock in a separate statement so locks are strictly non-nested.
+        let active_cancels = self.workflow_cancels().lock().await.len();
+        let active_runs = self.workflow_runs().lock().await.len();
+        let active_workflows = active_cancels.max(active_runs);
+        let active_batch_cancels = match self.batch() {
+            Some(runtime) => runtime.batch_cancels.lock().await.len(),
+            None => 0,
+        };
+        let (working_tasks, working_store_error) = match self.task_store().working_tasks().await {
             Ok(rows) => (rows.len(), false),
             Err(error) => {
                 tracing::warn!(error = %error, "drain status failed to read working tasks");
                 (0, true)
             }
         };
+        let (durable_active_batches, batch_store_error) =
+            match self.task_store().active_batches().await {
+                Ok(rows) => (rows.len(), false),
+                Err(error) => {
+                    tracing::warn!(error = %error, "drain status failed to read active batches");
+                    (0, true)
+                }
+            };
+        let active_batches = active_batch_cancels.max(durable_active_batches);
+        let task_store_error = working_store_error || batch_store_error;
         let drained = draining
             && active_admissions == 0
             && in_flight_sessions == 0
             && active_workflows == 0
+            && active_batches == 0
             && working_tasks == 0
             && !task_store_error;
         DrainStatus {
@@ -263,7 +338,9 @@ impl InboundServer {
             in_flight_sessions,
             idle_sessions,
             warm_sessions,
+            cleanup_failed_sessions,
             active_workflows,
+            active_batches,
             working_tasks,
             task_store_error,
         }
@@ -2628,7 +2705,9 @@ pub struct DrainStatus {
     pub in_flight_sessions: usize,
     pub idle_sessions: usize,
     pub warm_sessions: usize,
+    pub cleanup_failed_sessions: usize,
     pub active_workflows: usize,
+    pub active_batches: usize,
     pub working_tasks: usize,
     pub task_store_error: bool,
 }
@@ -2644,14 +2723,50 @@ struct AdminDrainRequest {
     exit_when_drained: bool,
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn authorize_admin_http(srv: &InboundServer, headers: &HeaderMap) -> Result<(), StatusCode> {
     let Some(token) = bearer_token(headers) else {
         return Err(StatusCode::UNAUTHORIZED);
     };
+    if let Some(expected) = srv.admin_token.as_deref() {
+        return if constant_time_eq(token.as_bytes(), expected.as_bytes()) {
+            Ok(())
+        } else {
+            Err(StatusCode::UNAUTHORIZED)
+        };
+    }
     srv.auth
         .authorize(&InboundRequest::with_token(&token))
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
     Ok(())
+}
+
+fn authorize_admin_rpc(srv: &InboundServer, headers: &HeaderMap) -> Result<(), BridgeError> {
+    if let Some(expected) = srv.admin_token.as_deref() {
+        let Some(token) = bearer_token(headers) else {
+            return Err(BridgeError::AuthRequired {
+                request_id: "admin-auth".into(),
+            });
+        };
+        return if constant_time_eq(token.as_bytes(), expected.as_bytes()) {
+            Ok(())
+        } else {
+            Err(BridgeError::AuthRequired {
+                request_id: "admin-auth".into(),
+            })
+        };
+    }
+    authorize_headers(srv, headers)
 }
 
 async fn session_list_payload(srv: &InboundServer) -> Value {
@@ -2681,18 +2796,33 @@ async fn admin_drain_status(State(srv): State<Arc<InboundServer>>, headers: Head
 
 async fn admin_drain_start(
     State(srv): State<Arc<InboundServer>>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
+    req: axum::extract::Request,
 ) -> Response {
-    if let Err(status) = authorize_admin_http(&srv, &headers) {
+    // Authenticate BEFORE reading the request body so unauthenticated oversized requests return
+    // 401 rather than leaking body-limit 413 responses.
+    if let Err(status) = authorize_admin_http(&srv, req.headers()) {
         return status.into_response();
     }
-    let req = if body.is_empty() {
+    let body = match axum::body::to_bytes(req.into_body(), 4096).await {
+        Ok(bytes) => bytes,
+        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+    };
+    let parsed_req = if body.is_empty() {
         AdminDrainRequest {
             exit_when_drained: true,
         }
     } else {
-        match serde_json::from_slice::<AdminDrainRequest>(&body) {
+        let raw_val = match serde_json::from_slice::<Value>(&body) {
+            Ok(v) if v.is_object() => v,
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "invalid drain request body" })),
+                )
+                    .into_response();
+            }
+        };
+        match serde_json::from_value::<AdminDrainRequest>(raw_val) {
             Ok(parsed) => parsed,
             Err(_) => {
                 return (
@@ -2703,27 +2833,7 @@ async fn admin_drain_start(
             }
         }
     };
-    srv.drain.begin_drain(req.exit_when_drained);
-    if req.exit_when_drained && srv.drain.try_claim_watcher() {
-        let watch_srv = Arc::clone(&srv);
-        tokio::spawn(async move {
-            loop {
-                let notified = watch_srv.drain.idle_notify().notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                let status = watch_srv.drain_status().await;
-                if status.drained {
-                    tokio::task::yield_now().await;
-                    watch_srv.drain.trigger_shutdown();
-                    break;
-                }
-                tokio::select! {
-                    _ = &mut notified => {}
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
-                }
-            }
-        });
-    }
+    srv.start_drain(parsed_req.exit_when_drained);
     (StatusCode::OK, Json(srv.drain_status().await)).into_response()
 }
 
@@ -7422,7 +7532,7 @@ async fn task_liveness_rpc(
 }
 
 async fn session_list(srv: Arc<InboundServer>, headers: HeaderMap, id: Value) -> Response {
-    if let Err(e) = authorize_headers(&srv, &headers) {
+    if let Err(e) = authorize_admin_rpc(&srv, &headers) {
         return bridge_err_to_jsonrpc(id, &e);
     }
     jsonrpc_ok(id, session_list_payload(&srv).await)

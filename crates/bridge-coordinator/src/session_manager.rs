@@ -3074,9 +3074,9 @@ impl SessionManager {
     /// `context_id` order. Drops `by_context` before reading `perm_registry` to keep lock
     /// acquisition strictly non-nested.
     pub async fn list_sessions(&self) -> Vec<SessionSummaryInfo> {
-        let now = self.clock.now_instant();
         let mut raw: Vec<(ContextId, SessionSummaryInfo)> = {
             let tab = self.by_context.lock().await;
+            let now = self.clock.now_instant();
             let mut entries = Vec::with_capacity(tab.live.len() + tab.tombstones.len());
             for (ctx, h) in &tab.live {
                 let state = match h.state {

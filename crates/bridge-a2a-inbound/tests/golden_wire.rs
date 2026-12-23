@@ -1617,4 +1617,197 @@ async fn admin_drain_rejects_new_work_with_503_keeps_control_rpcs_and_fires_shut
     assert_eq!(final_body["drained"], true);
     assert_eq!(final_body["activeAdmissions"], 0);
     assert_eq!(final_body["inFlightSessions"], 0);
+    assert_eq!(final_body["warmSessions"], 0);
+    assert_eq!(final_body["idleSessions"], 0);
+    assert_eq!(final_body["cleanupFailedSessions"], 1);
+    assert_eq!(final_body["activeBatches"], 0);
+}
+
+#[tokio::test]
+async fn admin_token_is_fail_closed_across_http_and_rpc_and_body_validation_follows_auth() {
+    let base = build_server(one_backend(
+        "codex",
+        Arc::new(FakeBackend {
+            reply: "PONG".into(),
+        }),
+    ));
+    let srv = Arc::new(
+        InboundServer::from_coordinator(
+            Arc::clone(base.coordinator()),
+            Arc::new(AgentOrWorkflowRoute {
+                default: AgentId::parse("codex").unwrap(),
+            }),
+            Arc::new(AlwaysGrant),
+            "http://localhost:8080",
+            Arc::new(NoDelegation),
+            "codex",
+        )
+        .with_admin_token(Some("super-secret-admin-token".into())),
+    );
+
+    // 1. Even with AlwaysGrant on `srv.auth`, missing or wrong token fails closed on /admin/sessions,
+    //    /admin/drain (including oversized bodies — 401 beats 413), and SessionList RPC.
+    let oversized_unauth = srv
+        .clone()
+        .router()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/admin/drain")
+                .body(axum::body::Body::from(vec![b'a'; 8192]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        oversized_unauth.status(),
+        axum::http::StatusCode::UNAUTHORIZED
+    );
+
+    let wrong_bearer = srv
+        .clone()
+        .router()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("GET")
+                .uri("/admin/sessions")
+                .header("Authorization", "Bearer local-readiness")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_bearer.status(), axum::http::StatusCode::UNAUTHORIZED);
+
+    let unauth_rpc = srv
+        .clone()
+        .router()
+        .oneshot(post_request("SessionList", json!({})))
+        .await
+        .unwrap();
+    let unauth_rpc_body = json_response(unauth_rpc).await;
+    assert!(
+        unauth_rpc_body.get("error").is_some(),
+        "SessionList must reject missing admin token: {unauth_rpc_body}"
+    );
+
+    // 2. Authorized positional array `[true]` is rejected with 400 and does NOT enter drain.
+    let array_body = srv
+        .clone()
+        .router()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/admin/drain")
+                .header("Authorization", "Bearer super-secret-admin-token")
+                .header("Content-Type", "application/json")
+                .body(axum::body::Body::from("[true]"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(array_body.status(), axum::http::StatusCode::BAD_REQUEST);
+    assert!(!srv.drain_controller().is_draining());
+
+    // 3. Valid admin token succeeds on GET /admin/sessions and SessionList RPC.
+    let ok_http = srv
+        .clone()
+        .router()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("GET")
+                .uri("/admin/sessions")
+                .header("Authorization", "Bearer super-secret-admin-token")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_http.status(), axum::http::StatusCode::OK);
+
+    let ok_rpc = srv
+        .router()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/")
+                .header("content-type", "application/json")
+                .header(SVC_PARAM_VERSION, VERSION)
+                .header("Authorization", "Bearer super-secret-admin-token")
+                .body(jsonrpc_body("SessionList", 1, json!({})))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_rpc.status(), axum::http::StatusCode::OK);
+    let ok_rpc_body = json_response(ok_rpc).await;
+    assert_eq!(ok_rpc_body["result"]["count"], 0);
+}
+
+#[tokio::test]
+async fn admin_drain_waits_for_working_batch_even_with_zero_working_tasks() {
+    let task_store = Arc::new(MemoryTaskStore::new());
+    let srv = build_server_ex(
+        one_backend(
+            "codex",
+            Arc::new(FakeBackend {
+                reply: "PONG".into(),
+            }),
+        ),
+        Arc::new(FakeStore::default()),
+        task_store.clone(),
+    );
+
+    let batch_id = bridge_core::ids::BatchId::parse("batch-pending-drain").unwrap();
+    task_store
+        .create_batch(&bridge_core::task_store::BatchRecord {
+            id: batch_id.clone(),
+            workflow: "design".into(),
+            concurrency: 1,
+            status: bridge_core::task_store::BatchStatus::Working,
+            total: 2,
+            created_ms: now_ms(),
+            updated_ms: now_ms(),
+            items_json: "[]".into(),
+            error: None,
+        })
+        .await
+        .unwrap();
+
+    let shutdown = srv.drain_shutdown_token();
+    let resp = srv
+        .clone()
+        .router()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/admin/drain")
+                .header("Authorization", "Bearer local-readiness")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    let body = json_response(resp).await;
+    assert_eq!(body["draining"], true);
+    assert_eq!(body["drained"], false);
+    assert_eq!(body["workingTasks"], 0);
+    assert_eq!(body["activeBatches"], 1);
+    assert!(!shutdown.is_cancelled());
+
+    // Settle the batch to Completed -> watcher must now fire graceful shutdown.
+    let settled = task_store
+        .settle_batch_if_status(
+            &batch_id,
+            bridge_core::task_store::BatchStatus::Working,
+            bridge_core::task_store::BatchStatus::Completed,
+            now_ms() + 10,
+        )
+        .await
+        .unwrap();
+    assert!(settled);
+    tokio::time::timeout(std::time::Duration::from_secs(2), shutdown.cancelled())
+        .await
+        .expect("drain watcher must fire once active batch completes");
 }

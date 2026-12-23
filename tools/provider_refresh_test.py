@@ -240,7 +240,19 @@ fallback_models = [
             with self.assertRaisesRegex(RuntimeError, "in-flight warm session"):
                 pr.check_operator_drained("http://127.0.0.1:18080")
 
-        # 6. 404 on /admin/sessions (older pre-drain server) degrades cleanly.
+        # 6. Malformed boolean inFlightCount must fail closed (bool is a subclass of int in Python).
+        bool_sessions = json.dumps(
+            {"draining": False, "count": 0, "inFlightCount": False, "sessions": []}
+        ).encode("utf-8")
+        with mock.patch.object(
+            pr.urllib.request,
+            "urlopen",
+            side_effect=_mock_urlopen_responses([zero_metrics, terminal_rpc, bool_sessions]),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "malformed payload"):
+                pr.check_operator_drained("http://127.0.0.1:18080")
+
+        # 7. 404 on /admin/sessions (older pre-drain server) degrades cleanly.
         not_found = pr.urllib.error.HTTPError(
             "http://127.0.0.1:18080/admin/sessions", 404, "Not Found", hdrs=None, fp=None  # type: ignore[arg-type]
         )
