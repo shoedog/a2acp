@@ -274,6 +274,7 @@ impl AccountingV1 {
             admitted: None,
             prompt_gate: None,
             provider_poll: None,
+            disconnect: None,
         })
     }
 }
@@ -307,6 +308,7 @@ pub struct PreparedUsageAttemptV1 {
     attribution: UsageAttributionV1,
     admitted: Option<BudgetPermitV1>,
     prompt_gate: Option<Arc<dyn DirectPromptGateV1>>,
+    disconnect: Option<crate::translator::DisconnectDrainSignal>,
 }
 impl PreparedUsageAttemptV1 {
     pub fn attribution(&self) -> &UsageAttributionV1 {
@@ -352,6 +354,18 @@ impl PreparedUsageAttemptV1 {
     }
     pub(crate) fn has_prompt_gate(&self) -> bool {
         self.prompt_gate.is_some()
+    }
+    pub(crate) fn with_disconnect_signal(
+        mut self,
+        disconnect: Option<crate::translator::DisconnectDrainSignal>,
+    ) -> Self {
+        self.disconnect = disconnect;
+        self
+    }
+    pub(crate) fn take_disconnect_signal(
+        &mut self,
+    ) -> Option<crate::translator::DisconnectDrainSignal> {
+        self.disconnect.take()
     }
     /// Settlement only, with no dispatch or attribution authority. This future
     /// is used only after an exact prompt gate proves the provider was not polled.

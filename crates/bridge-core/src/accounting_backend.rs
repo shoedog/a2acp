@@ -21,7 +21,7 @@ impl AccountingBackendV1 {
         &self,
         session: &SessionId,
         parts: Vec<Part>,
-        attempt: PreparedUsageAttemptV1,
+        mut attempt: PreparedUsageAttemptV1,
         observers: Option<BackendObservers>,
         observed: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<BackendStream, crate::translator::AccountingFailureV1> {
@@ -68,8 +68,9 @@ impl AccountingBackendV1 {
             std::task::Poll::Ready(result) => result,
             std::task::Poll::Pending => prompt.await,
         };
+        let disconnect = attempt.take_disconnect_signal();
         match result {
-            Ok(stream) => Ok(capture(stream, attempt)),
+            Ok(stream) => Ok(capture(stream, attempt, disconnect)),
             Err(error) => {
                 let mut failure = AccountingFailureV1::prompt_open_failure(error);
                 if !observed.load(std::sync::atomic::Ordering::Acquire) {
@@ -157,7 +158,8 @@ impl AgentBackend for AccountingBackendV1 {
             None => self.inner.prompt(session, parts).await,
         };
         // Errors can follow acceptance; only Done affirms provider settlement.
-        Ok(capture(result?, attempt))
+        let disconnect = attempt.take_disconnect_signal();
+        Ok(capture(result?, attempt, disconnect))
     }
     async fn cancel(&self, session: &SessionId) -> Result<(), BridgeError> {
         self.inner.cancel(session).await
@@ -297,9 +299,28 @@ impl AgentBackend for AccountingBackendV1 {
     }
 }
 
-fn capture(mut stream: BackendStream, attempt: PreparedUsageAttemptV1) -> BackendStream {
+fn capture(
+    mut stream: BackendStream,
+    attempt: PreparedUsageAttemptV1,
+    disconnect: Option<crate::translator::DisconnectDrainSignal>,
+) -> BackendStream {
+    if let Some(sig) = &disconnect {
+        sig.mark_prompt_opened();
+    }
     Box::pin(async_stream::try_stream! {
-        while let Some(item) = stream.next().await {
+        loop {
+            let item = if let Some(sig) = &disconnect {
+                match sig.next_item(&mut stream).await {
+                    crate::translator::NextOnDisconnect::Item(item) => item,
+                    crate::translator::NextOnDisconnect::Eof => break,
+                    crate::translator::NextOnDisconnect::StoppedPending => return,
+                }
+            } else {
+                match stream.next().await {
+                    Some(item) => item,
+                    None => break,
+                }
+            };
             match &item {
                 Ok(Update::Usage(usage)) => attempt.update(false, Some(usage.clone()), false).await?,
                 Ok(Update::Done { .. }) => {

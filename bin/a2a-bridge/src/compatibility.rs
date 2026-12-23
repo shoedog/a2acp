@@ -39,7 +39,7 @@ const MAX_EMBEDDED_SMOKE_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(not(debug_assertions))]
 pub(crate) const MAX_EXECUTABLE_BYTES: u64 = 256 * 1024 * 1024;
 #[cfg(debug_assertions)]
-pub(crate) const MAX_EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;
+pub(crate) const MAX_EXECUTABLE_BYTES: u64 = 768 * 1024 * 1024;
 const MAX_CATALOG_ENTRIES: usize = 128;
 const MAX_CATALOG_VALUE_BYTES: usize = 256;
 const MAX_CATALOG_TOTAL_BYTES: usize = 64 * 1024;

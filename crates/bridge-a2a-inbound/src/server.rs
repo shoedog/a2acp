@@ -29,7 +29,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use futures::{FutureExt, Stream, StreamExt};
+use futures::{Stream, StreamExt};
 use serde_json::{json, Value};
 
 use a2a::{methods, SVC_PARAM_VERSION};
@@ -3212,17 +3212,12 @@ async fn stream_message(
         Ok(())
     };
 
-    // Governed local dispatch publishes its mapping only after admission; refused
-    // fan-out must leave no mapping at all. Cold local dispatch publishes its actual
-    // key under the binding lock.
-    if !governed && (!matches!(routed.target, RouteTarget::Local(_)) || routed.context_id.is_some())
-    {
-        let _ = srv.store.put(&routed.task, &routed.session).await;
-    }
-
     // The SSE producer feeds events into an mpsc channel; the response stream
     // owns no borrowed references. Both the local and delegate paths reuse this
     // exact channel -> SSE wiring (DRY).
+    // Task→session mappings are written only after preparation/dispatch succeeds
+    // (local warm on Ok(dispatch), local cold under the binding lock, delegate/
+    // fanout right before spawning) so failed preparation never leaves a mapping.
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, BridgeError>>(64);
     let task_id_str = routed.task.as_str().to_owned();
     let context_id_str = routed
@@ -3312,9 +3307,15 @@ async fn stream_message(
             }
         }
         RouteTarget::Delegate => {
+            if !governed {
+                let _ = srv.store.put(&routed.task, &routed.session).await;
+            }
             spawn_delegate_producer(&srv, routed, tx, Some(producer_admission))
         }
         RouteTarget::Fanout => {
+            if !governed {
+                let _ = srv.store.put(&routed.task, &routed.session).await;
+            }
             spawn_fanout_producer(&srv, routed, tx, stream_owner, Some(producer_admission))
         }
         RouteTarget::Workflow(_) => unreachable!("workflow routes use the durable owner above"),
@@ -4312,12 +4313,17 @@ fn spawn_local_producer(
             .transcript(routed.auth.caller_id(), turn_meta.as_ref())
             .await;
         stage_served_turn(backend.as_ref(), &session, turn_meta, liveness).await;
+        let weak_tx = tx.downgrade();
+        let disconnect = bridge_core::translator::DisconnectDrainSignal::with_closed_check(
+            Arc::new(move || weak_tx.upgrade().is_none_or(|sender| sender.is_closed())),
+        );
         let translator = match dispatch.usage {
             Some(usage) => Translator::for_turn(backend.clone(), Some(usage)),
             None => Translator::new(), // Explicit compatibility path without installed accounting.
         }
         .with_retained_prompt(retained)
-        .with_transcript(history_log);
+        .with_transcript(history_log)
+        .with_disconnect_signal(Some(disconnect.clone()));
         if let Some(history) = history.as_mut() {
             let dispatch = match evidence_setup {
                 Ok(()) => history.mark_prompt_dispatch().await,
@@ -4418,7 +4424,12 @@ fn spawn_local_producer(
                 // must never poll a session that has already been released.
                 maybe = events.next() => match maybe {
                     Some(ev) => ev,
-                    None => break,
+                    None => {
+                        if disconnect.stopped_on_pending() {
+                            disconnected = true;
+                        }
+                        break;
+                    }
                 },
                 _ = tx.closed() => {
                     disconnected = true;
@@ -4479,12 +4490,28 @@ fn spawn_local_producer(
             }
         }
         if disconnected {
-            if !switching && history.is_some() && !abort.is_cancelled() {
-                // A consumed stream error can sit behind a text flush (or a usage event).
-                // Poll only ready events, bounded so an endless telemetry stream cannot starve disconnect.
-                for _ in 0..2 {
-                    match events.next().now_or_never() {
-                        Some(Some(Err(failure))) => {
+            disconnect.mark_disconnected();
+            // Failure observation is independent of SSE delivery on both uncapped and
+            // governed paths: once prompt ownership exists and the receiver closes, drain
+            // buffered ready provider updates (bounded at the raw provider-update layer by
+            // `DisconnectDrainSignal` while letting local SQLite usage writes finish) so a
+            // queued fatal error still marks the turn failed and expires the exact warm
+            // session, while a pending provider stops immediately and runaway ready bursts
+            // stay bounded.
+            if !switching
+                && !abort.is_cancelled()
+                && !errored
+                && disconnect.is_prompt_opened()
+                && !disconnect.stopped_on_pending()
+            {
+                loop {
+                    let next = tokio::select! {
+                        biased;
+                        _ = abort.cancelled() => break,
+                        maybe = events.next() => maybe,
+                    };
+                    match next {
+                        Some(Err(failure)) => {
                             errored = true;
                             stream_cleanup = failure.cleanup.as_str();
                             if let Some(warm) = warm.as_mut() {
@@ -4492,13 +4519,24 @@ fn spawn_local_producer(
                             }
                             break;
                         }
-                        Some(Some(Ok(_))) => {}
-                        _ => break,
+                        Some(Ok(e)) => {
+                            if e.kind() == &EventKind::Usage {
+                                if let Some(snap) = e.usage_snapshot() {
+                                    last_usage = Some(snap.clone());
+                                    if let Some(w) = warm.as_ref() {
+                                        w.record_usage(snap.clone()).await;
+                                    }
+                                }
+                            }
+                        }
+                        None => break,
                     }
                 }
             }
-            if let Some(warm) = warm.as_mut() {
-                warm.observe_exit(WarmCompletionExit::Canceled);
+            if !errored {
+                if let Some(warm) = warm.as_mut() {
+                    warm.observe_exit(WarmCompletionExit::Canceled);
+                }
             }
             // Receiver gone — emit exactly one TurnFinished(Canceled), settle
             // warm cleanup, then return. This path also handles usage events,
@@ -16678,10 +16716,11 @@ mod tests {
         })
         .await;
 
-        assert_eq!(
-            updates.load(Ordering::SeqCst),
-            1,
-            "ready-result precedence may consume one usage item, then must honor receiver close"
+        let consumed = updates.load(Ordering::SeqCst);
+        let max_allowed = 1 + bridge_core::translator::MAX_POST_DISCONNECT_READY_UPDATES;
+        assert!(
+            consumed <= max_allowed,
+            "bounded post-disconnect ready drain must stop at or before {max_allowed} raw updates (consumed {consumed})"
         );
     }
 
@@ -23250,6 +23289,316 @@ mod tests {
                 (2, "terminal".to_string()),
             ],
             "re-subscribe after lag must re-snapshot coherently: {frames2:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sse_disconnect_observes_fatal_error_behind_more_than_two_buffered_events() {
+        // Issue #230 part 1 (uncapped path): queue >2 usage events, >2 text chunks, or
+        // a single large text update expanding to >64 translated chunks followed by a
+        // fatal ACP error; close the receiver while the stream is already opened, and
+        // assert both a Failed turn outcome and expiry of that exact warm session —
+        // plus pending-provider and empty-text-burst controls that cancel cleanly.
+        #[derive(Clone, Copy)]
+        enum Mode {
+            UsageBurstFatal,
+            ChunkBurstFatal,
+            LargeTextExpansionFatal,
+            PendingControl,
+            EmptyTextBurstControl,
+            EmptyTextBurstFirstOutputControl,
+        }
+        struct BufferedBackend {
+            mode: Mode,
+            stream_ready: Arc<tokio::sync::Notify>,
+            gate: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+            empty_polls: Arc<AtomicUsize>,
+            released: Arc<std::sync::Mutex<Vec<SessionId>>>,
+        }
+        #[async_trait::async_trait]
+        impl AgentBackend for BufferedBackend {
+            async fn prompt(
+                &self,
+                _session: &SessionId,
+                _parts: Vec<Part>,
+            ) -> Result<BackendStream, BridgeError> {
+                let gate = self.gate.lock().unwrap().take();
+                let stream_ready = self.stream_ready.clone();
+                let mode = self.mode;
+                let empty_polls = self.empty_polls.clone();
+                let fatal = BridgeError::agent_failure(
+                    serde_json::from_value(json!({
+                        "schema_version": 1,
+                        "failed_phase": "prompt_stream",
+                        "class": "protocol",
+                        "disposition": "fatal",
+                        "code": "acp.protocol",
+                        "summary": "fatal ACP result behind buffered events",
+                        "stderr_observed": false,
+                        "stderr_line_count": 0,
+                        "prompt_may_have_been_accepted": true
+                    }))
+                    .unwrap(),
+                );
+                let usage = |used| {
+                    Ok(Update::Usage(UsageSnapshot {
+                        used: Some(used),
+                        size: Some(100),
+                        cost: None,
+                        terminal: None,
+                        at_ms: used as i64,
+                    }))
+                };
+                // Gate the returned stream (after `prompt()` opens and marks prompt ownership)
+                // so the test is scheduler-independent even on multi-threaded runtimes.
+                if matches!(mode, Mode::EmptyTextBurstFirstOutputControl) {
+                    let gated = futures::stream::once(async move {
+                        stream_ready.notify_one();
+                        if let Some(gate) = gate {
+                            let _ = gate.await;
+                        }
+                        empty_polls.fetch_add(1, Ordering::SeqCst);
+                        Ok(Update::Text(String::new()))
+                    });
+                    let empty_polls_tail = self.empty_polls.clone();
+                    let rest = futures::stream::iter((0..255).map(move |_| {
+                        empty_polls_tail.fetch_add(1, Ordering::SeqCst);
+                        Ok(Update::Text(String::new()))
+                    }));
+                    return Ok(Box::pin(futures::StreamExt::chain(
+                        futures::StreamExt::chain(gated, rest),
+                        futures::stream::pending(),
+                    )));
+                }
+                let head = futures::stream::once(async move {
+                    stream_ready.notify_one();
+                    if let Some(gate) = gate {
+                        let _ = gate.await;
+                    }
+                    usage(1)
+                });
+                let tail: BackendStream = match mode {
+                    Mode::UsageBurstFatal => Box::pin(futures::stream::iter(vec![
+                        usage(2),
+                        usage(3),
+                        usage(4),
+                        Err(fatal),
+                    ])),
+                    Mode::ChunkBurstFatal => Box::pin(futures::stream::iter(vec![
+                        Ok(Update::Text("a".repeat(1200))),
+                        Ok(Update::Text("b".repeat(1200))),
+                        Ok(Update::Text("c".repeat(1200))),
+                        Ok(Update::Text("d".repeat(100))),
+                        Err(fatal),
+                    ])),
+                    Mode::LargeTextExpansionFatal => Box::pin(futures::stream::iter(vec![
+                        Ok(Update::Text("x".repeat(
+                            1200 * (bridge_core::translator::MAX_POST_DISCONNECT_READY_UPDATES + 6),
+                        ))),
+                        Err(fatal),
+                    ])),
+                    Mode::PendingControl => Box::pin(futures::StreamExt::chain(
+                        futures::stream::iter(vec![usage(2), usage(3)]),
+                        futures::stream::pending(),
+                    )),
+                    Mode::EmptyTextBurstControl => Box::pin(futures::StreamExt::chain(
+                        futures::stream::iter((0..256).map(move |_| {
+                            empty_polls.fetch_add(1, Ordering::SeqCst);
+                            Ok(Update::Text(String::new()))
+                        })),
+                        futures::stream::pending(),
+                    )),
+                    Mode::EmptyTextBurstFirstOutputControl => unreachable!(),
+                };
+                Ok(Box::pin(futures::StreamExt::chain(head, tail)))
+            }
+            async fn cancel(&self, _session: &SessionId) -> Result<(), BridgeError> {
+                Ok(())
+            }
+            async fn release_session(&self, session: &SessionId) {
+                self.released.lock().unwrap().push(session.clone());
+            }
+            fn resource_flight_v1(
+                &self,
+            ) -> Result<bridge_core::ports::BackendResourceFlightV1, BridgeError> {
+                Ok(bridge_core::ports::BackendResourceFlightV1::LegacyV2)
+            }
+        }
+
+        for mode in [
+            Mode::UsageBurstFatal,
+            Mode::ChunkBurstFatal,
+            Mode::LargeTextExpansionFatal,
+            Mode::PendingControl,
+            Mode::EmptyTextBurstControl,
+            Mode::EmptyTextBurstFirstOutputControl,
+        ] {
+            let observer = Arc::new(RecordingObserver::default());
+            let (release_stream, gate) = tokio::sync::oneshot::channel();
+            let stream_ready = Arc::new(tokio::sync::Notify::new());
+            let empty_polls = Arc::new(AtomicUsize::new(0));
+            let released = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let backend = Arc::new(BufferedBackend {
+                mode,
+                stream_ready: stream_ready.clone(),
+                gate: std::sync::Mutex::new(Some(gate)),
+                empty_polls: empty_polls.clone(),
+                released: released.clone(),
+            });
+            let srv = build_with_observer(
+                backend,
+                Arc::new(AlwaysGrant),
+                observer.clone() as Arc<dyn bridge_core::ports::Observer>,
+            );
+            let ctx = ContextId::parse("ctx-230").unwrap();
+            let resp = router(srv.clone())
+                .oneshot(post_request(
+                    methods::SEND_STREAMING_MESSAGE,
+                    json!({
+                        "taskId": "task-230",
+                        "message": { "text": "go", "contextId": ctx.as_str() }
+                    }),
+                    "1.0",
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            stream_ready.notified().await;
+            let expected_session = srv
+                .store
+                .session_for(&TaskId::parse("task-230").unwrap())
+                .await
+                .unwrap()
+                .expect("dispatched warm turn records session mapping");
+
+            // Release the queued stream items first so the initial item + tail are ready,
+            // then close the SSE receiver immediately. For `EmptyTextBurstFirstOutputControl`,
+            // close the receiver FIRST so the empty-text burst arrives as the very first output
+            // while the receiver is already closed (before `spawn_local_producer` ever sees an event).
+            if matches!(mode, Mode::EmptyTextBurstFirstOutputControl) {
+                drop(resp);
+                let _ = release_stream.send(());
+            } else {
+                let _ = release_stream.send(());
+                drop(resp);
+            }
+
+            wait_until(|| {
+                observer
+                    .snapshot()
+                    .iter()
+                    .any(|e| matches!(e, RecordedObsEvent::Finish { .. }))
+            })
+            .await;
+
+            let finish = observer
+                .snapshot()
+                .into_iter()
+                .find_map(|e| match e {
+                    RecordedObsEvent::Finish { outcome, .. } => Some(outcome),
+                    _ => None,
+                })
+                .expect("TurnFinished recorded");
+            match mode {
+                Mode::UsageBurstFatal | Mode::ChunkBurstFatal | Mode::LargeTextExpansionFatal => {
+                    assert!(
+                        matches!(finish, bridge_core::ports::TurnOutcome::Failed(_)),
+                        "buffered fatal error must yield Failed outcome, got {finish:?}"
+                    );
+                    wait_until(|| released.lock().unwrap().contains(&expected_session)).await;
+                    assert!(
+                        srv.coordinator()
+                            .session_manager
+                            .status(&ctx)
+                            .await
+                            .is_none(),
+                        "exact warm session {expected_session:?} must expire on fatal error"
+                    );
+                }
+                Mode::PendingControl
+                | Mode::EmptyTextBurstControl
+                | Mode::EmptyTextBurstFirstOutputControl => {
+                    assert!(
+                        matches!(finish, bridge_core::ports::TurnOutcome::Canceled),
+                        "pending/runaway control must yield Canceled outcome, got {finish:?}"
+                    );
+                    if matches!(
+                        mode,
+                        Mode::EmptyTextBurstControl | Mode::EmptyTextBurstFirstOutputControl
+                    ) {
+                        let polled = empty_polls.load(Ordering::SeqCst);
+                        assert!(
+                            polled
+                                <= 1 + bridge_core::translator::MAX_POST_DISCONNECT_READY_UPDATES,
+                            "empty-text burst must stay within raw post-disconnect budget (polled {polled})"
+                        );
+                    }
+                    let mut idle = false;
+                    for _ in 0..200 {
+                        if srv
+                            .coordinator()
+                            .session_manager
+                            .status(&ctx)
+                            .await
+                            .is_some_and(|s| s.state == "idle")
+                        {
+                            idle = true;
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    assert!(
+                        idle,
+                        "pending/runaway control disconnect must leave warm session idle"
+                    );
+                    assert!(
+                        released.lock().unwrap().is_empty(),
+                        "pending/runaway control disconnect must not expire the session"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_message_preparation_failure_persists_no_task_session_mapping() {
+        // Issue #230 part 2: when dispatch preparation fails in `stream_message`
+        // (either in `accounted_local_dispatch` or in `preparation`, e.g. governed
+        // fan-out refusal), `srv.store.session_for(&task)` must remain None.
+        let store: Arc<dyn SessionStore> = Arc::new(FakeStore::default());
+        let registry = CountingRegistry::new(
+            "a",
+            vec![(bare_entry("a"), FakeBackend::new() as Arc<dyn AgentBackend>)],
+        );
+        let srv = build_registry_store(registry, store.clone(), "a");
+
+        // Warm-context SSE request targeting an unknown agent fails in `accounted_local_dispatch`.
+        let resp = router(srv.clone())
+            .oneshot(post_request(
+                methods::SEND_STREAMING_MESSAGE,
+                json!({
+                    "taskId": "task-230-prep-fail",
+                    "message": {
+                        "text": "go",
+                        "contextId": "ctx-230-prep-fail",
+                        "metadata": { "a2a-bridge.agent": "no-such-agent" }
+                    }
+                }),
+                "1.0",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_string(resp).await;
+        assert!(
+            body.contains("TASK_STATE_FAILED"),
+            "unknown agent must emit terminal failed SSE frame: {body}"
+        );
+        let task = TaskId::parse("task-230-prep-fail").unwrap();
+        assert_eq!(
+            store.session_for(&task).await.unwrap(),
+            None,
+            "failed stream_message dispatch must not persist a task->session mapping"
         );
     }
 }
