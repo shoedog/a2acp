@@ -2246,3 +2246,213 @@ async fn capped_configure_does_not_block_others() {
     .await
     .expect("unrelated cancel/bind/eviction must finish while capped configure is parked");
 }
+
+#[tokio::test]
+async fn sse_disconnect_observes_fatal_behind_more_than_two_governed_events() {
+    // Issue #230 (governed SQLite-backed path): queue >2 usage updates or >2 text
+    // chunks followed by a fatal ACP error, close the SSE receiver, and assert the
+    // durable attempt ends `failed` AND that exact warm session expires — plus a
+    // pending-provider control that still cancels cleanly.
+    #[derive(Clone, Copy)]
+    enum Mode {
+        UsageBurstFatal,
+        ChunkBurstFatal,
+        PendingControl,
+    }
+    struct GovernedBurstBackend {
+        mode: Mode,
+        inner: Arc<Recording>,
+        prompt_entered: Arc<tokio::sync::Notify>,
+        gate: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+    #[async_trait::async_trait]
+    impl AgentBackend for GovernedBurstBackend {
+        async fn configure_session(
+            &self,
+            session: &SessionId,
+            spec: &SessionSpec,
+        ) -> Result<(), BridgeError> {
+            self.inner.configure_session(session, spec).await
+        }
+        async fn prompt(
+            &self,
+            session: &SessionId,
+            _parts: Vec<Part>,
+        ) -> Result<BackendStream, BridgeError> {
+            self.inner.prompts.lock().unwrap().push(session.clone());
+            self.prompt_entered.notify_waiters();
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
+            let fatal = BridgeError::agent_failure(
+                serde_json::from_value(json!({
+                    "schema_version": 1,
+                    "failed_phase": "prompt_stream",
+                    "class": "protocol",
+                    "disposition": "fatal",
+                    "code": "acp.protocol",
+                    "summary": "fatal ACP result behind governed buffered events",
+                    "stderr_observed": false,
+                    "stderr_line_count": 0,
+                    "prompt_may_have_been_accepted": true
+                }))
+                .unwrap(),
+            );
+            let usage = |used| {
+                Ok(Update::Usage(bridge_core::orch::UsageSnapshot {
+                    used: Some(used),
+                    size: Some(100),
+                    cost: None,
+                    terminal: None,
+                    at_ms: used as i64,
+                }))
+            };
+            match self.mode {
+                Mode::UsageBurstFatal => Ok(Box::pin(futures::stream::iter(vec![
+                    usage(1),
+                    usage(2),
+                    usage(3),
+                    usage(4),
+                    Err(fatal),
+                ]))),
+                Mode::ChunkBurstFatal => Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(Update::Text("a".repeat(1200))),
+                    Ok(Update::Text("b".repeat(1200))),
+                    Ok(Update::Text("c".repeat(1200))),
+                    Ok(Update::Text("d".repeat(100))),
+                    Err(fatal),
+                ]))),
+                Mode::PendingControl => Ok(Box::pin(futures::StreamExt::chain(
+                    futures::stream::iter(vec![usage(1), usage(2), usage(3)]),
+                    futures::stream::pending(),
+                ))),
+            }
+        }
+        async fn cancel(&self, session: &SessionId) -> Result<(), BridgeError> {
+            self.inner.cancel(session).await
+        }
+        async fn release_session(&self, session: &SessionId) {
+            self.inner.release_session(session).await;
+        }
+        async fn forget_session(&self, session: &SessionId) {
+            self.inner.forget_session(session).await;
+        }
+        fn resource_flight_v1(&self) -> Result<BackendResourceFlightV1, BridgeError> {
+            self.inner.resource_flight_v1()
+        }
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        for mode in [
+            Mode::UsageBurstFatal,
+            Mode::ChunkBurstFatal,
+            Mode::PendingControl,
+        ] {
+            let recording = Arc::new(Recording::default());
+            let (release_prompt, gate) = tokio::sync::oneshot::channel();
+            let prompt_entered = Arc::new(tokio::sync::Notify::new());
+            let backend = Arc::new(GovernedBurstBackend {
+                mode,
+                inner: recording.clone(),
+                prompt_entered: prompt_entered.clone(),
+                gate: std::sync::Mutex::new(Some(gate)),
+            });
+            let registry = crate::common::single_agent_registry("agent", backend);
+            let policy =
+                BudgetPolicyV1::new(vec![rule(EachRequest, Some(10), None)], vec![]).unwrap();
+            let f = Fixture::with_policy(recording, registry, Some(Arc::new(policy)));
+            let identity = owner();
+            let ctx = ContextId::parse("fatal-burst").unwrap();
+
+            let response = f
+                .router(false)
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/")
+                        .header("content-type", "application/json")
+                        .header("A2A-Version", "1.0")
+                        .body(axum::body::Body::from(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": 1,
+                                "method": "SendStreamingMessage",
+                                "params": {
+                                    "message": {
+                                        "text": "go",
+                                        "contextId": ctx.as_str(),
+                                        "taskId": identity.execution_id.as_str(),
+                                        "metadata": {
+                                            "a2a-bridge.execution_id": identity.execution_id.as_str(),
+                                            "a2a-bridge.attempt_id": identity.attempt_id.as_str()
+                                        }
+                                    }
+                                }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            prompt_entered.notified().await;
+            let expected_session = f.backend.prompts.lock().unwrap()[0].clone();
+
+            drop(response);
+            let _ = release_prompt.send(());
+
+            wait_for(|| {
+                count(
+                    &f,
+                    false,
+                    "workflow_attempt_summaries WHERE status='terminal'",
+                ) == 1
+            })
+            .await;
+
+            match mode {
+                Mode::UsageBurstFatal | Mode::ChunkBurstFatal => {
+                    assert_eq!(
+                        count(
+                            &f,
+                            false,
+                            "workflow_attempt_summaries WHERE outcome='failed'"
+                        ),
+                        1,
+                        "buffered fatal error behind >2 events must settle as failed"
+                    );
+                    wait_for(|| {
+                        f.backend
+                            .releases
+                            .lock()
+                            .unwrap()
+                            .contains(&expected_session)
+                    })
+                    .await;
+                    assert!(
+                        f.coordinator.session_manager.status(&ctx).await.is_none(),
+                        "exact warm session {expected_session:?} must expire"
+                    );
+                }
+                Mode::PendingControl => {
+                    assert_eq!(
+                        count(
+                            &f,
+                            false,
+                            "workflow_attempt_summaries WHERE outcome='canceled'"
+                        ),
+                        1,
+                        "pending provider control must settle as canceled"
+                    );
+                    assert!(
+                        f.backend.releases.lock().unwrap().is_empty(),
+                        "pending provider disconnect must not expire the session"
+                    );
+                }
+            }
+        }
+    })
+    .await
+    .expect("governed disconnect buffered-fatal and pending-control cases must finish");
+}

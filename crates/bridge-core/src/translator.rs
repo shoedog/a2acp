@@ -13,7 +13,10 @@
 //     flushing any pending coalesced text (fail the task; NO silent restart).
 
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use futures::{Stream, StreamExt};
 
@@ -358,9 +361,94 @@ struct TurnCaptureV1 {
     envelope: std::sync::Mutex<Option<PreparedAccountingTurnV1>>,
 }
 
+/// Cooperative disconnect signal shared between an SSE producer, `Translator`,
+/// and `AccountingBackendV1::capture`.
+///
+/// Before disconnect, `next_item` awaits the provider stream normally while
+/// waking immediately if disconnect fires. After disconnect, `next_item` drains
+/// every already-ready item from the provider stream (allowing local async
+/// bookkeeping such as SQLite usage writes to finish) and stops cleanly as soon
+/// as the provider stream itself is `Poll::Pending` — avoiding both lost fatal
+/// errors behind buffered events and hangs on an idle/pending provider.
+#[derive(Clone, Default)]
+pub struct DisconnectDrainSignal {
+    disconnected: Arc<AtomicBool>,
+    prompt_opened: Arc<AtomicBool>,
+    stopped_on_pending: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+pub enum NextOnDisconnect<T> {
+    Item(T),
+    Eof,
+    StoppedPending,
+}
+
+impl DisconnectDrainSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn mark_disconnected(&self) {
+        self.disconnected.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub fn mark_prompt_opened(&self) {
+        self.prompt_opened.store(true, Ordering::Release);
+    }
+
+    pub fn is_prompt_opened(&self) -> bool {
+        self.prompt_opened.load(Ordering::Acquire)
+    }
+
+    pub fn mark_stopped_on_pending(&self) {
+        self.stopped_on_pending.store(true, Ordering::Release);
+    }
+
+    pub fn stopped_on_pending(&self) -> bool {
+        self.stopped_on_pending.load(Ordering::Acquire)
+    }
+
+    pub async fn next_item<S>(&self, stream: &mut S) -> NextOnDisconnect<S::Item>
+    where
+        S: futures::Stream + Unpin,
+    {
+        use futures::FutureExt;
+
+        let poll_ready =
+            |stream: &mut S| match tokio::task::unconstrained(stream.next()).now_or_never() {
+                Some(Some(item)) => NextOnDisconnect::Item(item),
+                Some(None) => NextOnDisconnect::Eof,
+                None => {
+                    self.mark_stopped_on_pending();
+                    NextOnDisconnect::StoppedPending
+                }
+            };
+        if self.disconnected.load(Ordering::Acquire) {
+            return poll_ready(stream);
+        }
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.disconnected.load(Ordering::Acquire) {
+            return poll_ready(stream);
+        }
+        tokio::select! {
+            biased;
+            item = stream.next() => match item {
+                Some(item) => NextOnDisconnect::Item(item),
+                None => NextOnDisconnect::Eof,
+            },
+            _ = &mut notified => poll_ready(stream),
+        }
+    }
+}
+
 pub struct Translator {
     transcript: Option<Arc<crate::handoff::Transcript>>,
     retained: Option<Arc<dyn RetainedPrompt>>,
+    disconnect: Option<DisconnectDrainSignal>,
     max_chunk: usize,
     capture: Option<Arc<TurnCaptureV1>>,
 }
@@ -394,10 +482,17 @@ impl Translator {
         self.retained = retained;
         self
     }
+
+    pub fn with_disconnect_signal(mut self, disconnect: Option<DisconnectDrainSignal>) -> Self {
+        self.disconnect = disconnect;
+        self
+    }
+
     pub fn new() -> Self {
         Self {
             transcript: None,
             retained: None,
+            disconnect: None,
             max_chunk: 1200,
             capture: None,
         }
@@ -510,6 +605,7 @@ impl Translator {
         let max_chunk = self.max_chunk;
         let transcript = self.transcript.clone();
         let retained = self.retained.clone();
+        let disconnect = self.disconnect.clone();
         let mut turn_context = turn_context;
         let capture = self.capture.clone();
         Box::pin(async_stream::try_stream! {
@@ -517,9 +613,10 @@ impl Translator {
                 .with_attempt_telemetry(activity, terminal_evidence.clone());
             let recording=transcript.as_ref().map(|log|log.start(&parts));
             if let Some(log)=transcript{ observers.rich=Some(log); }
+            let captured = capture.is_some();
             let mut stream = match capture {
                 Some(capture) => {
-                    let envelope = {
+                    let mut envelope = {
                         let result = capture.envelope.lock().map(|mut pending| pending.take())
                             .map_err(|_| BridgeError::StoreFailure);
                         result?.ok_or(BridgeError::StoreFailure)?
@@ -528,17 +625,28 @@ impl Translator {
                         Err(envelope.reject_preparation(BridgeError::ConfigMismatch { field: "accounting selection" }).await)?;
                         unreachable!();
                     }
-                    match retained {
+                    envelope.attempt = envelope.attempt.with_disconnect_signal(disconnect.clone());
+                    let opened = match retained {
                         Some(owner) if !envelope.is_admitted() => owner.open(
                             &capture.backend, session, parts, envelope, &mut observers, &mut turn_context,
                         ).await?,
                         _ => capture.backend.prompt_prepared_v1(
                             session, parts, envelope.attempt, Some(observers.clone()),
                         ).await?,
+                    };
+                    if let Some(sig) = &disconnect {
+                        sig.mark_prompt_opened();
                     }
+                    opened
                 }
-                None => backend.prompt_with_observers(session, parts, observers.clone()).await
-                    .map_err(AccountingFailureV1::prompt_open_failure)?,
+                None => {
+                    let opened = backend.prompt_with_observers(session, parts, observers.clone()).await
+                        .map_err(AccountingFailureV1::prompt_open_failure)?;
+                    if let Some(sig) = &disconnect {
+                        sig.mark_prompt_opened();
+                    }
+                    opened
+                }
             };
             // Accumulated text awaiting flush as a Status chunk.
             let mut acc = String::new();
@@ -546,7 +654,34 @@ impl Translator {
             let mut artifact_text = String::new();
             let mut saw_text_delta = false;
 
-            while let Some(item) = stream.next().await {
+            loop {
+                let item = if !captured {
+                    if let Some(sig) = &disconnect {
+                        match sig.next_item(&mut stream).await {
+                            NextOnDisconnect::Item(item) => item,
+                            NextOnDisconnect::Eof => break,
+                            NextOnDisconnect::StoppedPending => return,
+                        }
+                    } else {
+                        match stream.next().await {
+                            Some(item) => item,
+                            None => break,
+                        }
+                    }
+                } else {
+                    match stream.next().await {
+                        Some(item) => item,
+                        None => {
+                            if disconnect
+                                .as_ref()
+                                .is_some_and(DisconnectDrainSignal::stopped_on_pending)
+                            {
+                                return;
+                            }
+                            break;
+                        }
+                    }
+                };
                 match item {
                     Ok(Update::Text(t)) => {
                         saw_text_delta = true;
