@@ -59,6 +59,19 @@ pub const MAX_RESOLVED_RAW_MODEL_BYTES: usize = 256;
 /// leakage can never land in the usage ledger.
 #[must_use]
 pub fn sanitize_resolved_raw_model(value: &str) -> Option<&str> {
+    sanitize_resolved_raw_model_with_redactor(
+        value,
+        &crate::diagnostics::DiagnosticRedactor::default(),
+    )
+}
+
+/// Validate an adapter-reported raw model ID using a caller-supplied credential-aware
+/// [`DiagnosticRedactor`](crate::diagnostics::DiagnosticRedactor) (Issue #211).
+#[must_use]
+pub fn sanitize_resolved_raw_model_with_redactor<'a>(
+    value: &'a str,
+    redactor: &crate::diagnostics::DiagnosticRedactor,
+) -> Option<&'a str> {
     if value.is_empty()
         || value.trim() != value
         || value.len() > MAX_RESOLVED_RAW_MODEL_BYTES
@@ -105,7 +118,6 @@ pub fn sanitize_resolved_raw_model(value: &str) -> Option<&str> {
     {
         return None;
     }
-    let redactor = crate::diagnostics::DiagnosticRedactor::default();
     if redactor.sanitize_stderr_line(value, MAX_RESOLVED_RAW_MODEL_BYTES) != value {
         return None;
     }

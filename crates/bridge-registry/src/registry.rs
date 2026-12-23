@@ -68,7 +68,23 @@ enum BoundBackendScope {
     EffectKeyedProcess,
 }
 
-type BoundBackendCell = Arc<OnceCell<Arc<dyn AgentBackend>>>;
+pub(crate) struct KeyedBackendCell {
+    pub backend: OnceCell<Arc<dyn AgentBackend>>,
+    pub retirement_finished: AtomicBool,
+    pub retire_claimed: AtomicBool,
+}
+
+impl KeyedBackendCell {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            backend: OnceCell::new(),
+            retirement_finished: AtomicBool::new(false),
+            retire_claimed: AtomicBool::new(false),
+        })
+    }
+}
+
+type BoundBackendCell = Arc<KeyedBackendCell>;
 type BoundBackendMap = HashMap<String, BoundBackendCell>;
 
 fn bound_backend_scope(
@@ -719,8 +735,12 @@ impl Registry {
                 .cloned()
                 .collect();
             for cell in keyed {
-                if let Some(backend) = cell.get() {
-                    let _ = Self::retire_join_or_refuse(&agent, backend).await;
+                cell.retirement_finished.store(true, SeqCst);
+                std::sync::atomic::fence(SeqCst);
+                if let Some(backend) = cell.backend.get() {
+                    if !cell.retire_claimed.swap(true, SeqCst) {
+                        let _ = Self::retire_join_or_refuse(&agent, backend).await;
+                    }
                 }
             }
         });
@@ -744,16 +764,16 @@ impl Registry {
         }
     }
 
-    fn spawn_keyed_retirement(
-        slot: Arc<Slot>,
-        backend: Arc<OnceCell<Arc<dyn AgentBackend>>>,
-        grace: Duration,
-    ) {
+    fn spawn_keyed_retirement(slot: Arc<Slot>, cell: BoundBackendCell, grace: Duration) {
         let agent = slot.entry.load().id.clone();
         tokio::spawn(async move {
             Self::wait_for_slot_drain(&slot, grace).await;
-            if let Some(backend) = backend.get() {
-                let _ = Self::retire_join_or_refuse(&agent, backend).await;
+            cell.retirement_finished.store(true, SeqCst);
+            std::sync::atomic::fence(SeqCst);
+            if let Some(backend) = cell.backend.get() {
+                if !cell.retire_claimed.swap(true, SeqCst) {
+                    let _ = Self::retire_join_or_refuse(&agent, backend).await;
+                }
             }
         });
     }
@@ -941,7 +961,9 @@ impl AgentRegistry for Registry {
 
             let serial = self.next_bound_use.fetch_add(1, SeqCst);
             return Some(BoundEntryUseV1 {
-                use_token: EntryUseTokenV1::new_with_billing(slot, &entry, serial, billing),
+                use_token: EntryUseTokenV1::new_with_billing(
+                    slot, &entry, serial, generation, billing,
+                ),
                 entry,
                 lease: Box::new(lease),
             });
@@ -960,6 +982,9 @@ impl AgentRegistry for Registry {
             return Err(BridgeError::ConfigMismatch {
                 field: "bound_entry",
             });
+        }
+        if slot.retirement_finished.load(SeqCst) {
+            return Err(BridgeError::SessionExpired);
         }
 
         Self::observe_resolve(&observer, PhaseStatus::Started, None).await?;
@@ -996,6 +1021,8 @@ impl AgentRegistry for Registry {
             if !slot.backend_retire_claimed.swap(true, SeqCst) {
                 let _ = Self::retire_join_or_refuse(&bound.entry.id, &backend).await;
             }
+            Self::observe_resolve(&observer, PhaseStatus::Failed, Some("backend.slot_retired"))
+                .await?;
             return Err(BridgeError::SessionExpired);
         }
 
@@ -1110,6 +1137,9 @@ impl AgentRegistry for Registry {
                 field: "bound_provider_effect",
             });
         }
+        if slot.retirement_finished.load(SeqCst) {
+            return Err(BridgeError::SessionExpired);
+        }
 
         Self::observe_resolve(&observer, PhaseStatus::Started, None).await?;
         let initialized_here = Arc::new(AtomicBool::new(false));
@@ -1128,18 +1158,23 @@ impl AgentRegistry for Registry {
         }
         let keyed_cell = if matches!(scope, BoundBackendScope::EffectKeyedProcess) {
             let key = effect.frozen().effect.effect_digest.as_str().to_owned();
-            Some(
-                slot.bound_backends
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .entry(key)
-                    .or_insert_with(|| Arc::new(OnceCell::new()))
-                    .clone(),
-            )
+            let mut map = slot
+                .bound_backends
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.retirement_finished.load(SeqCst) {
+                drop(map);
+                Self::observe_resolve(&observer, PhaseStatus::Failed, Some("backend.slot_retired"))
+                    .await?;
+                return Err(BridgeError::SessionExpired);
+            }
+            Some(map.entry(key).or_insert_with(KeyedBackendCell::new).clone())
         } else {
             None
         };
-        let cell = keyed_cell.as_deref().unwrap_or(&slot.backend);
+        let cell = keyed_cell
+            .as_ref()
+            .map_or(&slot.backend, |cell| &cell.backend);
         let bound_effect = matches!(scope, BoundBackendScope::EffectKeyedProcess)
             .then(|| Arc::new(effect.clone()));
         let backend = match cell
@@ -1161,9 +1196,31 @@ impl AgentRegistry for Registry {
             }
         };
 
+        // `bound.lease` normally keeps this slot pinned across the spawn, so a concurrent
+        // reload's retirement waits for `leases == 0`. If retirement grace already elapsed
+        // (or a keyed cell was invalidated and drained), retire this late backend exactly once
+        // and refuse rather than returning a backend from a drained slot.
+        std::sync::atomic::fence(SeqCst);
+        let cell_retired = keyed_cell
+            .as_ref()
+            .is_some_and(|cell| cell.retirement_finished.load(SeqCst));
+        if slot.retirement_finished.load(SeqCst) || cell_retired {
+            let claim = keyed_cell
+                .as_ref()
+                .map_or(slot.backend_retire_claimed.as_ref(), |cell| {
+                    &cell.retire_claimed
+                });
+            if !claim.swap(true, SeqCst) {
+                let _ = Self::retire_join_or_refuse(&bound.entry.id, &backend).await;
+            }
+            Self::observe_resolve(&observer, PhaseStatus::Failed, Some("backend.slot_retired"))
+                .await?;
+            return Err(BridgeError::SessionExpired);
+        }
+
         // The lease captured by `bind_entry_use` keeps this exact slot alive. Do not reject a
-        // later retirement here: a reload after binding must not redirect or abort the already
-        // admitted provider effect.
+        // later retirement here while draining: a reload after binding must not redirect or abort
+        // the already admitted provider effect.
         self.start_idle_watch(&slot);
         let code = (!initialized_here.load(SeqCst)).then_some("backend.reused");
         Self::observe_resolve(&observer, PhaseStatus::Completed, code).await?;
@@ -2789,8 +2846,8 @@ mod tests {
     async fn registry_keyed_retirement_refuses_before_backend_retire() {
         let (backend, exposures, retired) = refusing_backend();
         let slot = Slot::new(entry("a"));
-        let keyed = Arc::new(OnceCell::new());
-        assert!(keyed.set(backend).is_ok());
+        let keyed = KeyedBackendCell::new();
+        assert!(keyed.backend.set(backend).is_ok());
 
         Registry::spawn_keyed_retirement(slot, keyed, Duration::ZERO);
         await_counter("flight exposure", &exposures, 1).await;
@@ -3861,5 +3918,160 @@ mod tests {
             "stale gen-A invalidation must not retire replacement slot B"
         );
         assert_eq!(retired_b.load(SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn resolve_bound_refuses_drained_slot_for_shared_and_effect_keyed_cells() {
+        use bridge_core::diagnostics::NoopDiagnosticObserver;
+        use bridge_core::execution_policy::{
+            freeze_direct_checkout_v1, freeze_provider_attempt_v1, FrozenProviderLogicalSessionV1,
+            PolicyNodeRefV1, ProviderFreezeInputV1,
+        };
+
+        for delivery in [McpDelivery::Acp, McpDelivery::CodexNative] {
+            // Case A: slot drains before `resolve_bound` runs -> refuses SessionExpired with 0 spawns.
+            let spawns = Arc::new(AtomicUsize::new(0));
+            let retired = Arc::new(AtomicUsize::new(0));
+            let spawn: BoundObservedSpawnFn = {
+                let spawns = Arc::clone(&spawns);
+                let retired = Arc::clone(&retired);
+                Arc::new(move |_entry, _effect, _obs| {
+                    let spawns = Arc::clone(&spawns);
+                    let retired = Arc::clone(&retired);
+                    Box::pin(async move {
+                        spawns.fetch_add(1, SeqCst);
+                        Ok(Arc::new(FakeBackend { retired }) as Arc<dyn AgentBackend>)
+                    })
+                })
+            };
+            let make_snap = |auth: &str| {
+                let mut snap = snapshot(&["a"]);
+                snap.entries[0].mcp_delivery = delivery;
+                snap.entries[0].auth_method = Some(auth.into());
+                snap
+            };
+            let registry = Registry::with_grace_bound_observed(
+                make_snap("auth-a"),
+                spawn,
+                Duration::from_millis(10),
+            )
+            .unwrap();
+            let id = AgentId::parse("a").unwrap();
+            let old_slot = registry.slot_arc(&id).unwrap();
+            let bound_a = registry.bind_entry_use(&id).expect("bind gen A");
+            let frozen = freeze_provider_attempt_v1(&ProviderFreezeInputV1 {
+                entry: &bound_a.entry,
+                overrides: None,
+                node: PolicyNodeRefV1::from_node_id(0, "node"),
+                logical_session: FrozenProviderLogicalSessionV1::Execute {
+                    candidate_ordinal: 0,
+                },
+                checkout: freeze_direct_checkout_v1(
+                    bridge_core::SessionCwd::parse("/repo-a").unwrap(),
+                ),
+                provider_effect_key: None,
+            })
+            .unwrap();
+
+            // Replace slot A and wait for the short retirement grace to expire while bound_a is paused.
+            registry.apply(make_snap("auth-b")).await.unwrap();
+            yield_until("slot A retirement grace elapsed", || {
+                old_slot.retirement_finished.load(SeqCst)
+            })
+            .await;
+
+            let err = registry
+                .resolve_bound(
+                    &bound_a,
+                    &frozen.bound,
+                    Arc::new(NoopDiagnosticObserver::default()),
+                )
+                .await
+                .err()
+                .expect("drained slot must refuse resolve_bound");
+            assert!(
+                matches!(err, BridgeError::SessionExpired),
+                "expected SessionExpired for {delivery:?}, got {err:?}"
+            );
+            assert_eq!(
+                spawns.load(SeqCst),
+                0,
+                "pre-drained slot must never spawn ({delivery:?})"
+            );
+
+            // Case B: slot drains mid-spawn -> late backend is retired exactly once and refused.
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let retired_late = Arc::new(AtomicUsize::new(0));
+            let spawn_late: BoundObservedSpawnFn = {
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                let retired_late = Arc::clone(&retired_late);
+                Arc::new(move |_entry, _effect, _obs| {
+                    let entered = Arc::clone(&entered);
+                    let release = Arc::clone(&release);
+                    let retired_late = Arc::clone(&retired_late);
+                    Box::pin(async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        Ok(Arc::new(FakeBackend {
+                            retired: retired_late,
+                        }) as Arc<dyn AgentBackend>)
+                    })
+                })
+            };
+            let registry = Arc::new(
+                Registry::with_grace_bound_observed(
+                    make_snap("auth-a"),
+                    spawn_late,
+                    Duration::from_millis(10),
+                )
+                .unwrap(),
+            );
+            let old_slot = registry.slot_arc(&id).unwrap();
+            let bound_a = registry.bind_entry_use(&id).expect("bind gen A");
+            let frozen = freeze_provider_attempt_v1(&ProviderFreezeInputV1 {
+                entry: &bound_a.entry,
+                overrides: None,
+                node: PolicyNodeRefV1::from_node_id(0, "node"),
+                logical_session: FrozenProviderLogicalSessionV1::Execute {
+                    candidate_ordinal: 0,
+                },
+                checkout: freeze_direct_checkout_v1(
+                    bridge_core::SessionCwd::parse("/repo-a").unwrap(),
+                ),
+                provider_effect_key: None,
+            })
+            .unwrap();
+            let reg_task = Arc::clone(&registry);
+            let resolve_task = tokio::spawn(async move {
+                let res = reg_task
+                    .resolve_bound(
+                        &bound_a,
+                        &frozen.bound,
+                        Arc::new(NoopDiagnosticObserver::default()),
+                    )
+                    .await;
+                (bound_a, res)
+            });
+            entered.notified().await;
+            registry.apply(make_snap("auth-b")).await.unwrap();
+            yield_until("slot A retirement grace elapsed mid-spawn", || {
+                old_slot.retirement_finished.load(SeqCst)
+            })
+            .await;
+            release.notify_one();
+            let (_bound_a, res) = resolve_task.await.unwrap();
+            assert!(
+                matches!(res, Err(BridgeError::SessionExpired)),
+                "late spawn on drained slot must refuse SessionExpired ({delivery:?}), got {:?}",
+                res.err()
+            );
+            assert_eq!(
+                retired_late.load(SeqCst),
+                1,
+                "late spawn on drained slot must be retired exactly once ({delivery:?})"
+            );
+        }
     }
 }

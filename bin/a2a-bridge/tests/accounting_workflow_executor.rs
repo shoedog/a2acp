@@ -2535,7 +2535,7 @@ async fn workflow_bound_and_legacy_accounting_never_skew_across_replacing_reload
         let mut stmt = conn
             .prepare("SELECT record_json FROM usage_attempts_v1 ORDER BY rowid")
             .unwrap();
-        let rows: Vec<UsageAttemptV1> = stmt
+        let rows: Vec<bridge_core::accounting::UsageAttemptV1> = stmt
             .query_map([], |r| {
                 let s: String = r.get(0)?;
                 Ok(serde_json::from_str(&s).unwrap())
@@ -2962,7 +2962,7 @@ async fn legacy_workflow_preflight_substitution_keeps_bound_generation_across_re
     let mut stmt = conn
         .prepare("SELECT record_json FROM usage_attempts_v1 ORDER BY rowid")
         .unwrap();
-    let rows: Vec<UsageAttemptV1> = stmt
+    let rows: Vec<bridge_core::accounting::UsageAttemptV1> = stmt
         .query_map([], |r| {
             let s: String = r.get(0)?;
             Ok(serde_json::from_str(&s).unwrap())
@@ -2986,5 +2986,285 @@ async fn legacy_workflow_preflight_substitution_keeps_bound_generation_across_re
             .map(|b| b.account_group.as_str()),
         Some("acct-a"),
         "node row must bill acct-a matching gen-a execution"
+    );
+}
+
+#[tokio::test]
+async fn legacy_workflow_preflight_binds_slot_and_cache_key_across_reload() {
+    use bridge_core::accounting::{AccountingV1, BillingIdentityProviderV1};
+    use bridge_core::domain::{AgentEntry, AgentKind, Part, RegistrySnapshot, SessionSpec};
+    use bridge_core::ports::{
+        AgentBackend, AgentRegistry, BackendResourceFlightV1, BackendStream, Update,
+    };
+    use bridge_core::routing::{BillingIdentityV1, BillingModeV1};
+    use bridge_registry::registry::Registry;
+    use std::sync::Mutex;
+
+    type CallLog = Arc<Mutex<Vec<(&'static str, Option<String>)>>>;
+
+    struct ReloadDuringPreflightBackend {
+        tag: &'static str,
+        reject_primary: bool,
+        calls: CallLog,
+        stashed: Mutex<std::collections::HashMap<SessionId, Option<String>>>,
+        reload_on_first_prompt: Option<(Arc<Registry>, Mutex<Option<RegistrySnapshot>>)>,
+    }
+    #[async_trait::async_trait]
+    impl AgentBackend for ReloadDuringPreflightBackend {
+        async fn configure_session(
+            &self,
+            session: &SessionId,
+            spec: &SessionSpec,
+        ) -> Result<(), BridgeError> {
+            if self.reject_primary && spec.config.model.as_deref() == Some("primary") {
+                return Err(BridgeError::ModelNotAvailable);
+            }
+            self.stashed
+                .lock()
+                .unwrap()
+                .insert(session.clone(), spec.config.model.clone());
+            Ok(())
+        }
+        async fn prompt(
+            &self,
+            session: &SessionId,
+            _: Vec<Part>,
+        ) -> Result<BackendStream, BridgeError> {
+            let model = self.stashed.lock().unwrap().get(session).cloned().flatten();
+            self.calls.lock().unwrap().push((self.tag, model));
+            if let Some((registry, next)) = &self.reload_on_first_prompt {
+                let snap = next.lock().unwrap().take();
+                if let Some(snap) = snap {
+                    // Replace gen-A with gen-B right during step1's preflight probe!
+                    registry.apply(snap).await.unwrap();
+                }
+            }
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(Update::Text("PONG".into())),
+                Ok(Update::done("end_turn")),
+            ])))
+        }
+        async fn cancel(&self, _: &SessionId) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        fn resource_flight_v1(&self) -> Result<BackendResourceFlightV1, BridgeError> {
+            Ok(BackendResourceFlightV1::LegacyV2)
+        }
+        async fn retire(&self) -> Result<(), BridgeError> {
+            Ok(())
+        }
+    }
+
+    struct RegistryBilling(Arc<Registry>);
+    impl BillingIdentityProviderV1 for RegistryBilling {
+        fn identity(
+            &self,
+            agent: &str,
+            model: Option<&str>,
+        ) -> Option<bridge_core::accounting::BillingIdentityV1> {
+            self.0
+                .billing_snapshot()
+                .and_then(|snap| snap.identity(agent, model))
+        }
+        fn accepts_registry_snapshot(&self) -> bool {
+            true
+        }
+    }
+
+    let make_snap = |auth: &str, group: &str| {
+        let agent_id = AgentId::parse("agent").unwrap();
+        let e = AgentEntry {
+            id: agent_id.clone(),
+            cmd: Some("bin".into()),
+            base_url: None,
+            api_key_env: None,
+            args: vec![],
+            kind: AgentKind::Acp,
+            model_provider: None,
+            model: Some("primary".into()),
+            effort: None,
+            mode: None,
+            preflight: true,
+            fallback_models: vec!["fallback".into()],
+            cwd: None,
+            session_cwd: None,
+            sandbox: None,
+            watchdog: None,
+            liveness: None,
+            auth_method: Some(auth.into()),
+            pre_authenticated: false,
+            host_fallback_eligible: false,
+            rename_new_sessions: false,
+            name: Some("agent".into()),
+            description: None,
+            tags: vec![],
+            version: None,
+            mcp: vec![],
+            mcp_delivery: Default::default(),
+            extensions: Default::default(),
+        };
+        RegistrySnapshot {
+            default: agent_id.clone(),
+            entries: vec![e],
+            allowed_cmds: vec!["bin".into()],
+            billing_identities: vec![
+                BillingIdentityV1 {
+                    agent: agent_id.clone(),
+                    effective_model: "primary".into(),
+                    billing_mode: BillingModeV1::Metered,
+                    account_group: group.into(),
+                },
+                BillingIdentityV1 {
+                    agent: agent_id,
+                    effective_model: "fallback".into(),
+                    billing_mode: BillingModeV1::Metered,
+                    account_group: group.into(),
+                },
+            ],
+        }
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("tasks.sqlite");
+    let sqlite = Arc::new(bridge_store::sqlite::SqliteStore::open(&db_path).unwrap());
+    let calls = Arc::new(Mutex::new(Vec::<(&'static str, Option<String>)>::new()));
+    let reg_holder: Arc<Mutex<Option<Arc<Registry>>>> = Arc::new(Mutex::new(None));
+    let next_snap = make_snap("auth-b", "acct-b");
+    let spawn: bridge_registry::registry::ObservedSpawnFn = {
+        let calls = Arc::clone(&calls);
+        let reg_holder = Arc::clone(&reg_holder);
+        Arc::new(move |entry, _| {
+            let (tag, reject_primary) = match entry.auth_method.as_deref() {
+                Some("auth-a") => ("gen-a", true),
+                Some("auth-b") => ("gen-b", false),
+                _ => ("other", false),
+            };
+            let calls = Arc::clone(&calls);
+            let reload = if tag == "gen-a" {
+                reg_holder
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|r| (Arc::clone(r), Mutex::new(Some(next_snap.clone()))))
+            } else {
+                None
+            };
+            Box::pin(async move {
+                Ok(Arc::new(ReloadDuringPreflightBackend {
+                    tag,
+                    reject_primary,
+                    calls,
+                    stashed: Mutex::new(std::collections::HashMap::new()),
+                    reload_on_first_prompt: reload,
+                }) as Arc<dyn AgentBackend>)
+            })
+        })
+    };
+    let registry = Arc::new(Registry::new_observed(make_snap("auth-a", "acct-a"), spawn).unwrap());
+    *reg_holder.lock().unwrap() = Some(Arc::clone(&registry));
+    let mut accounting = AccountingV1::new(sqlite as Arc<dyn bridge_core::task_store::TaskStore>);
+    accounting.billing = Some(Arc::new(RegistryBilling(Arc::clone(&registry))));
+
+    let graph: Arc<WorkflowGraph> = Arc::new(
+        serde_json::from_value(serde_json::json!({
+            "id": "wf_preflight_bind_cache",
+            "nodes": [
+                {"id":"step1", "agent":"agent", "prompt_template":"one {{input}}", "inputs":[]},
+                {"id":"step2", "agent":"agent", "prompt_template":"two {{step1}}", "inputs":["step1"]}
+            ]
+        }))
+        .unwrap(),
+    );
+    let owner = AttemptIdentity::initial().unwrap();
+    let diag_ctx = WorkflowDiagnosticContext::in_memory(WorkflowRunContext::default())
+        .with_accounting(WorkflowAccountingInvocationV1::new(
+            accounting,
+            owner,
+            WorkflowId::parse("wf_preflight_bind_cache").unwrap(),
+        ));
+    let events = WorkflowExecutor::new(registry.clone() as Arc<dyn AgentRegistry>)
+        .run_with_diagnostic_context(
+            graph,
+            "hello".into(),
+            "run-1".into(),
+            CancellationToken::new(),
+            diag_ctx,
+        )
+        .collect::<Vec<_>>()
+        .await;
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            Ok(bridge_workflow::executor::WorkflowEvent::Terminal {
+                outcome: bridge_workflow::executor::WorkflowOutcome::Completed,
+                ..
+            })
+        )),
+        "workflow must complete cleanly: {events:?}"
+    );
+    // step1 bound gen-A BEFORE preflight: preflight fallback + step1 execute BOTH run on gen-A ("fallback"),
+    // even though gen-B replaced gen-A during step1's preflight probe!
+    // step2 binds AFTER reload to gen-B: its cache key includes slot B's identity, so it MUST NOT
+    // reuse gen-A's cached "fallback" decision; it probes gen-B ("primary") and executes "primary" on gen-B!
+    let log = calls.lock().unwrap().clone();
+    assert_eq!(
+        log,
+        vec![
+            ("gen-a", Some("fallback".into())),
+            ("gen-a", Some("fallback".into())),
+            ("gen-b", Some("primary".into())),
+            ("gen-b", Some("primary".into())),
+        ],
+        "step1 must stay on bound gen-A and step2 must probe fresh slot gen-B without reusing gen-A's cache entry"
+    );
+
+    let conn =
+        rusqlite::Connection::open(db_path.with_extension("sqlite.usage-v1.sqlite")).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT record_json FROM usage_attempts_v1 ORDER BY rowid")
+        .unwrap();
+    let rows: Vec<bridge_core::accounting::UsageAttemptV1> = stmt
+        .query_map([], |r| {
+            let s: String = r.get(0)?;
+            Ok(serde_json::from_str(&s).unwrap())
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let step1_node = rows
+        .iter()
+        .find(|r| {
+            r.attribution.attempt_kind == "node" && r.attribution.node.as_deref() == Some("step1")
+        })
+        .expect("step1 node row");
+    assert_eq!(
+        step1_node.attribution.effective_model.as_deref(),
+        Some("fallback")
+    );
+    assert_eq!(
+        step1_node
+            .attribution
+            .billing
+            .as_ref()
+            .map(|b| b.account_group.as_str()),
+        Some("acct-a")
+    );
+    let step2_node = rows
+        .iter()
+        .find(|r| {
+            r.attribution.attempt_kind == "node" && r.attribution.node.as_deref() == Some("step2")
+        })
+        .expect("step2 node row");
+    assert_eq!(
+        step2_node.attribution.effective_model.as_deref(),
+        Some("primary")
+    );
+    assert_eq!(
+        step2_node
+            .attribution
+            .billing
+            .as_ref()
+            .map(|b| b.account_group.as_str()),
+        Some("acct-b")
     );
 }

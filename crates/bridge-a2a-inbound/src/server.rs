@@ -932,6 +932,7 @@ async fn accounted_local_dispatch(
     });
     let mut fresh_bound = None;
     let mut pinned_fork = None;
+    let mut missing_bound_agent = false;
     let usage = if let Some(entry) = admitted {
         srv.coordinator()
             .prepare_usage_selection_with_billing(
@@ -989,6 +990,24 @@ async fn accounted_local_dispatch(
                                 )
                                 .await?
                         }
+                        None if routed.fork_from.is_none()
+                            && srv.registry().supports_admitted_resolution() =>
+                        {
+                            // Do not re-bind inside `prepare_usage` after a missing-agent bind
+                            // miss: a reload adding A and replacing it with B would bill A and
+                            // execute B. Record an unbound preparation and refuse UnknownAgent.
+                            missing_bound_agent = true;
+                            srv.coordinator()
+                                .prepare_usage_selection_with_billing(
+                                    owner,
+                                    agent.as_str().into(),
+                                    None,
+                                    "direct",
+                                    None,
+                                    None,
+                                )
+                                .await?
+                        }
                         None => {
                             srv.coordinator()
                                 .prepare_usage(
@@ -1006,29 +1025,35 @@ async fn accounted_local_dispatch(
             },
         }
     };
-    let result = match warm_local_dispatch_bound(
-        srv,
-        agent,
-        routed,
-        diagnostic.clone(),
-        fresh_bound.as_ref(),
-        pinned_fork.as_ref(),
-    )
-    .await
-    {
-        Some(result) => result,
-        None => {
-            resolve_configure_bind(
-                srv,
-                agent,
-                routed,
-                routed.overrides.as_ref(),
-                routed.session_cwd.clone(),
-                diagnostic,
-                admitted,
-                fresh_bound.as_ref(),
-            )
-            .await
+    let result = if missing_bound_agent {
+        Err(BridgeError::UnknownAgent {
+            id: agent.as_str().into(),
+        })
+    } else {
+        match warm_local_dispatch_bound(
+            srv,
+            agent,
+            routed,
+            diagnostic.clone(),
+            fresh_bound.as_ref(),
+            pinned_fork.as_ref(),
+        )
+        .await
+        {
+            Some(result) => result,
+            None => {
+                resolve_configure_bind(
+                    srv,
+                    agent,
+                    routed,
+                    routed.overrides.as_ref(),
+                    routed.session_cwd.clone(),
+                    diagnostic,
+                    admitted,
+                    fresh_bound.as_ref(),
+                )
+                .await
+            }
         }
     };
     let (mut dispatch, usage) =
@@ -2063,9 +2088,25 @@ impl WorkflowNodeDispatcher for WarmWorkflowNodeDispatcher {
         &self,
         wf_id: &str,
         node: &WorkflowNode,
+        run_id: &str,
+        ctx: &WorkflowRunContext,
+        overrides: Option<AgentOverride>,
+        observer: Arc<dyn DiagnosticObserver>,
+    ) -> Result<NodeTurn, BridgeError> {
+        self.checkout_observed_with_overrides_bound(
+            wf_id, node, run_id, ctx, overrides, None, observer,
+        )
+        .await
+    }
+
+    async fn checkout_observed_with_overrides_bound(
+        &self,
+        wf_id: &str,
+        node: &WorkflowNode,
         _run_id: &str,
         _ctx: &WorkflowRunContext,
         overrides: Option<AgentOverride>,
+        bound: Option<&bridge_core::ports::BoundEntryUseV1>,
         observer: Arc<dyn DiagnosticObserver>,
     ) -> Result<NodeTurn, BridgeError> {
         let child = ContextId::parse(format!(
@@ -2077,12 +2118,13 @@ impl WorkflowNodeDispatcher for WarmWorkflowNodeDispatcher {
         let completion_observer = observer.clone();
         let turn = self
             .sm
-            .checkout_child_turn_observed(
+            .checkout_child_bound_turn_observed(
                 &self.parent,
                 &child,
                 node.agent.clone(),
                 overrides,
                 self.cwd.clone(),
+                bound,
                 observer,
             )
             .await?;
@@ -2178,6 +2220,7 @@ async fn resolve_for_fanout(
     bridge_core::translator::AccountingFailureV1,
 > {
     let bound = srv.registry().bind_entry_use(agent_id);
+    let missing_bound_agent = bound.is_none() && srv.registry().supports_admitted_resolution();
     let usage = match &bound {
         Some(bound) => {
             srv.coordinator()
@@ -2188,6 +2231,18 @@ async fn resolve_for_fanout(
                     "fanout_local",
                     Some(srv.local_source_label.clone()),
                     bound.billing_snapshot(),
+                )
+                .await?
+        }
+        None if missing_bound_agent => {
+            srv.coordinator()
+                .prepare_usage_selection_with_billing(
+                    owner,
+                    agent_id.as_str().into(),
+                    None,
+                    "fanout_local",
+                    Some(srv.local_source_label.clone()),
+                    None,
                 )
                 .await?
         }
@@ -2207,6 +2262,11 @@ async fn resolve_for_fanout(
     let result = async {
         let resolved = match &bound {
             Some(bound) => srv.registry().resolve_bound_entry(bound, observer).await?,
+            None if missing_bound_agent => {
+                return Err(BridgeError::UnknownAgent {
+                    id: agent_id.as_str().into(),
+                });
+            }
             None => srv.registry().resolve_observed(agent_id, observer).await?,
         };
         let eff = effective_config(&resolved.entry, overrides);

@@ -1702,4 +1702,109 @@ async fn resolved_raw_model_recorded_without_mutating_effective_model_or_billing
         polled_row.attribution.resolved_raw_model.as_deref(),
         Some("claude-opus-5-6")
     );
+
+    // 5. Confirmed `resolved_raw_model` is persisted immediately on prompt open so a stream
+    //    error or premature EOF before Usage/Done still preserves attribution (without finalizing).
+    struct FailingStreamBackend {
+        raw_model: String,
+        emit_error: bool,
+    }
+    #[async_trait::async_trait]
+    impl AgentBackend for FailingStreamBackend {
+        async fn prompt(&self, _: &SessionId, _: Vec<Part>) -> Result<BackendStream, BridgeError> {
+            let items: Vec<Result<Update, BridgeError>> = if self.emit_error {
+                vec![
+                    Ok(Update::Text("partial".into())),
+                    Err(BridgeError::AgentTimedOut),
+                ]
+            } else {
+                vec![Ok(Update::Text("partial-eof".into()))]
+            };
+            Ok(Box::pin(VecStream(VecDeque::from(items))))
+        }
+        async fn cancel(&self, _: &SessionId) -> Result<(), BridgeError> {
+            Ok(())
+        }
+        fn session_catalog(&self, _: &SessionId) -> Option<AgentCaps> {
+            Some(AgentCaps {
+                models: vec![self.raw_model.clone()],
+                current_model: Some(self.raw_model.clone()),
+                ..Default::default()
+            })
+        }
+        fn resource_flight_v1(&self) -> Result<BackendResourceFlightV1, BridgeError> {
+            Ok(BackendResourceFlightV1::LegacyV2)
+        }
+        async fn retire(&self) -> Result<(), BridgeError> {
+            Ok(())
+        }
+    }
+
+    for (emit_error, use_polled) in [(true, false), (false, false), (true, true), (false, true)] {
+        let backend = AccountingBackendV1::new(Arc::new(FailingStreamBackend {
+            raw_model: "claude-opus-5-6".into(),
+            emit_error,
+        }));
+        let (attempt_id, mut stream) = if use_polled {
+            let observed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let turn = bridge_core::translator::AccountingSelectionV1::new(
+                owner.clone(),
+                UsageAttributionV1 {
+                    agent: "claude".into(),
+                    effective_model: Some("opus".into()),
+                    attempt_kind: "node".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .start(&service)
+            .await
+            .unwrap()
+            .with_provider_poll(observed);
+            let id = turn.attribution().turn.clone().unwrap();
+            let s = backend
+                .prompt_prepared_v1(&session, vec![], turn.into_attempt(), None)
+                .await
+                .unwrap();
+            (id, s)
+        } else {
+            let attempt = service
+                .start(
+                    &owner,
+                    AttemptId::mint().unwrap(),
+                    UsageAttributionV1 {
+                        agent: "claude".into(),
+                        effective_model: Some("opus".into()),
+                        attempt_kind: "direct".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let id = attempt.id().to_owned();
+            let s = backend
+                .prompt_accounted_v1(&session, vec![], attempt, None)
+                .await
+                .unwrap();
+            (id, s)
+        };
+        let mut saw_err = false;
+        while let Some(item) = next(&mut stream).await {
+            if item.is_err() {
+                saw_err = true;
+            }
+        }
+        assert!(
+            saw_err,
+            "stream must fail (emit_error={emit_error}, use_polled={use_polled})"
+        );
+        let row = load_row(&attempt_id);
+        assert!(row.dispatched, "prompt was dispatched");
+        assert!(!row.finalized, "stream failed before Done so not finalized");
+        assert_eq!(
+            row.attribution.resolved_raw_model.as_deref(),
+            Some("claude-opus-5-6"),
+            "resolved_raw_model must persist before stream error/EOF (emit_error={emit_error}, use_polled={use_polled})"
+        );
+    }
 }

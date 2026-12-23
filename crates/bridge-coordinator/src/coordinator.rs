@@ -2052,15 +2052,30 @@ impl Coordinator {
                     .await?
                 }
                 (None, None) => {
-                    self.prepare_usage(
-                        attempt.identity.clone(),
-                        &agent,
-                        Some(&overrides),
-                        None,
-                        "direct",
-                        None,
-                    )
-                    .await?
+                    if self.registry.supports_admitted_resolution() {
+                        // Do not re-bind inside `prepare_usage` after a missing-agent bind miss:
+                        // a concurrent reload adding A and replacing it with B would bill A and
+                        // execute B. Record an unbound preparation and refuse UnknownAgent below.
+                        self.prepare_usage_selection_with_billing(
+                            attempt.identity.clone(),
+                            agent.as_str().to_owned(),
+                            None,
+                            "direct",
+                            None,
+                            None,
+                        )
+                        .await?
+                    } else {
+                        self.prepare_usage(
+                            attempt.identity.clone(),
+                            &agent,
+                            Some(&overrides),
+                            None,
+                            "direct",
+                            None,
+                        )
+                        .await?
+                    }
                 }
             };
         }
@@ -2083,9 +2098,21 @@ impl Coordinator {
                     .await
             }
             (None, None) => {
-                self.session_manager
-                    .checkout_turn_observed(&ctx, agent, Some(overrides), cwd, diagnostic.clone())
-                    .await
+                if self.registry.supports_admitted_resolution() {
+                    Err(BridgeError::UnknownAgent {
+                        id: agent.as_str().into(),
+                    })
+                } else {
+                    self.session_manager
+                        .checkout_turn_observed(
+                            &ctx,
+                            agent,
+                            Some(overrides),
+                            cwd,
+                            diagnostic.clone(),
+                        )
+                        .await
+                }
             }
         };
         let turn = match checkout {

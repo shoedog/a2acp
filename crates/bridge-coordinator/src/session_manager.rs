@@ -196,14 +196,15 @@ impl RetainedSelection {
     }
 }
 
-/// Pinned source incarnation captured for an ungoverned fork before accounting preparation,
-/// so checkout refuses if the source context was released and recreated on a different
-/// backend/generation in between (Issue #212).
+/// Pinned source incarnation and fingerprint captured for an ungoverned fork before accounting
+/// preparation, so checkout refuses if the source context was released/recreated or reconciled
+/// in place to a different config/generation in between (Issue #212).
 #[derive(Clone)]
 pub struct ForkSelection {
     source_handle: SessionHandleId,
     source_generation: SessionGeneration,
     source_slot_identity: Option<usize>,
+    source_fingerprint: SessionSpecFingerprint,
     pub agent: AgentId,
     pub config: bridge_core::domain::EffectiveConfig,
     billing: Option<bridge_core::accounting::BillingSnapshotV1>,
@@ -1691,6 +1692,7 @@ impl SessionManager {
             source_handle: h.id.clone(),
             source_generation: h.generation,
             source_slot_identity: h.lease.slot_identity(),
+            source_fingerprint: h.fingerprint.clone(),
             agent: h.agent.clone(),
             config,
             billing,
@@ -2276,6 +2278,7 @@ impl SessionManager {
                     h.id == pin.source_handle
                         && h.generation == pin.source_generation
                         && h.lease.slot_identity() == pin.source_slot_identity
+                        && h.fingerprint == pin.source_fingerprint
                 });
                 if !matches_pin {
                     return Err(BridgeError::ForkRefused {
@@ -2283,13 +2286,35 @@ impl SessionManager {
                     });
                 }
             }
-            Self::fork_plan_locked(&tab, source, target, agent, overrides, cwd)?.source
+            let plan = Self::fork_plan_locked(&tab, source, target, agent, overrides, cwd)?;
+            if pinned_source.is_some_and(|pin| plan.fingerprint.config != pin.config) {
+                return Err(BridgeError::ForkRefused {
+                    reason: ForkRefusal::SourceExpired,
+                });
+            }
+            plan.source
         };
         let resolved = self.registry.resolve_observed(agent, observer).await?;
         let tab = self.by_context.lock().await;
         Self::fork_source_admitted_locked(&tab, &admitted)?;
+        if let Some(pin) = pinned_source {
+            let matches_pin = tab.get(source).is_some_and(|h| {
+                h.id == pin.source_handle
+                    && h.generation == pin.source_generation
+                    && h.lease.slot_identity() == pin.source_slot_identity
+                    && h.fingerprint == pin.source_fingerprint
+            });
+            if !matches_pin {
+                return Err(BridgeError::ForkRefused {
+                    reason: ForkRefusal::SourceExpired,
+                });
+            }
+        }
         let plan = Self::fork_plan_locked(&tab, source, target, agent, overrides, cwd)?;
-        if !plan.source.same_handle(&admitted) || !Arc::ptr_eq(&plan.backend, &resolved.backend) {
+        if !plan.source.same_handle(&admitted)
+            || !Arc::ptr_eq(&plan.backend, &resolved.backend)
+            || pinned_source.is_some_and(|pin| plan.fingerprint.config != pin.config)
+        {
             return Err(BridgeError::ForkRefused {
                 reason: ForkRefusal::SourceExpired,
             });
@@ -3083,6 +3108,23 @@ impl SessionManager {
         cwd: Option<SessionCwd>,
         observer: Arc<dyn DiagnosticObserver>,
     ) -> Result<WarmTurn, BridgeError> {
+        self.checkout_child_bound_turn_observed(
+            parent, child, agent, overrides, cwd, None, observer,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn checkout_child_bound_turn_observed(
+        &self,
+        parent: &ContextId,
+        child: &ContextId,
+        agent: AgentId,
+        overrides: Option<AgentOverride>,
+        cwd: Option<SessionCwd>,
+        bound: Option<&bridge_core::ports::BoundEntryUseV1>,
+        observer: Arc<dyn DiagnosticObserver>,
+    ) -> Result<WarmTurn, BridgeError> {
         // PFIX-4 (FIX-2 atomicity): hold `children` ACROSS checkout_turn + insert. A concurrent
         // `*_with_children` sweep (Task 4) takes `children` FIRST, so it WAITS for an in-progress child
         // checkout instead of missing it — closes the register-after-release leak window. Lock order is
@@ -3095,7 +3137,7 @@ impl SessionManager {
                 overrides.clone(),
                 cwd.clone(),
                 observer.clone(),
-                None,
+                bound.map(CheckoutPin::Bound),
             )
             .await;
         if matches!(turn, Err(BridgeError::SessionExpired))
@@ -3104,7 +3146,14 @@ impl SessionManager {
             removed.push(child.clone());
             Self::prune_child_registration_locked(&mut children, &removed);
             (turn, removed) = self
-                .checkout_turn_inner(child, agent, overrides, cwd, observer, None)
+                .checkout_turn_inner(
+                    child,
+                    agent,
+                    overrides,
+                    cwd,
+                    observer,
+                    bound.map(CheckoutPin::Bound),
+                )
                 .await;
         }
         Self::prune_child_registration_locked(&mut children, &removed);

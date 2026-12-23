@@ -3766,11 +3766,38 @@ impl AcpBackend {
         config.diagnostic_redactor.clone().with_known_values(values)
     }
 
+    fn diagnostic_redactor_for_cwds_and_mcp(
+        &self,
+        cwds: &[String],
+        extra_mcp: &[bridge_core::mcp::McpServerSpec],
+    ) -> DiagnosticRedactor {
+        let base = self.diagnostic_redactor_for_cwds(cwds);
+        if extra_mcp.is_empty() {
+            return base;
+        }
+        let values = cwds
+            .iter()
+            .flat_map(|cwd| bridge_core::mcp::env_redaction_values(extra_mcp, cwd).into_iter());
+        base.with_known_values(values)
+    }
+
+    fn sanitize_catalog_current_model(catalog: &mut AgentCaps, redactor: &DiagnosticRedactor) {
+        if let Some(raw) = catalog.current_model.as_deref() {
+            if bridge_core::accounting::sanitize_resolved_raw_model_with_redactor(raw, redactor)
+                .is_none()
+            {
+                catalog.current_model = None;
+            }
+        }
+    }
+
     async fn diagnostic_redactor_for_operation(&self, key: &SessionId) -> DiagnosticRedactor {
-        let mut cwds = self
-            .session_config_snapshot(key)
-            .map(|snapshot| vec![snapshot.desired_cwd])
+        let snapshot = self.session_config_snapshot(key).ok();
+        let mut cwds = snapshot
+            .as_ref()
+            .map(|s| vec![s.desired_cwd.clone()])
             .unwrap_or_default();
+        let bound_mcp = snapshot.and_then(|s| s.bound_mcp).unwrap_or_default();
         let entry = self.sessions.lock().await.get(key).cloned();
         if let Some(entry) = entry {
             if let Ok(active) = entry.active_mint_cwd.lock() {
@@ -3780,7 +3807,7 @@ impl AcpBackend {
                 cwds.push(minted.clone());
             }
         }
-        self.diagnostic_redactor_for_cwds(&cwds)
+        self.diagnostic_redactor_for_cwds_and_mcp(&cwds, &bound_mcp)
     }
 
     async fn apply_process_redactor_for_live_sessions(&self, extra_cwd: Option<String>) {
@@ -6212,6 +6239,10 @@ impl AcpBackend {
             .or_else(|| self.config.as_ref().map(|config| config.mcp.clone()))
             .unwrap_or_default();
         let mcp_is_bound = bound_mcp.is_some();
+        let redactor_for_mint = self.diagnostic_redactor_for_cwds_and_mcp(
+            std::slice::from_ref(&cwd_for_mint),
+            &mcp_for_mint,
+        );
         // The bound on the rename of a newly minted session, when this
         // agent's sessions are renamed at all.
         let rename_bound_for_mint = self
@@ -6607,6 +6638,10 @@ impl AcpBackend {
                         // which hands it over to be closed, and the caller gets the error.
                         entry.publish_minted(id.clone(), cwd_for_mint)?;
                         abandoned_mint.published();
+                        Self::sanitize_catalog_current_model(
+                            &mut session_catalog,
+                            &redactor_for_mint,
+                        );
                         catalogs_for_mint
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -9148,11 +9183,13 @@ impl AgentBackend for AcpBackend {
         .await
         {
             Ok((refreshed, _)) => {
+                let redactor = self.diagnostic_redactor_for_operation(session).await;
                 let mut catalog = caps_from_config_options(&refreshed.opts);
                 Self::merge_session_models(&mut catalog, refreshed.models.clone());
                 if refreshed.model_unconfirmed {
                     catalog.current_model = None;
                 }
+                Self::sanitize_catalog_current_model(&mut catalog, &redactor);
                 let mut catalogs = self
                     .session_catalogs
                     .lock()
@@ -25210,5 +25247,58 @@ mod tests {
         assert_eq!(bound_names, 2, "no second depth marker: {bound}");
         let literal = wire(true, &spec);
         assert_eq!(literal["mcpServers"][0]["args"][0], "{cwd}");
+    }
+
+    #[test]
+    fn session_catalog_drops_resolved_raw_model_matching_known_mcp_credential() {
+        use bridge_core::mcp::McpEnvValueSourceV1;
+        // Synthetic credential with ordinary model-ID syntax (would pass default regex checks).
+        let secret = "claude-opaque-cred-99";
+        let extra_mcp = vec![McpServerSpec {
+            name: "priv".into(),
+            command: "/opt/priv".into(),
+            args: vec![],
+            env: vec![(
+                "MCP_API_KEY".into(),
+                McpEnvValueSourceV1::PublicLiteral(secret.into()),
+            )],
+        }];
+        let mut cfg = test_config();
+        cfg.diagnostic_redactor =
+            DiagnosticRedactor::default().with_known_values(["gpt-config-secret-42".to_owned()]);
+        let redactor = cfg
+            .diagnostic_redactor
+            .clone()
+            .with_known_values(bridge_core::mcp::env_redaction_values(&extra_mcp, "/repo"));
+
+        let mut leaked_mcp = AgentCaps {
+            models: vec![secret.into()],
+            current_model: Some(secret.into()),
+            ..Default::default()
+        };
+        AcpBackend::sanitize_catalog_current_model(&mut leaked_mcp, &redactor);
+        assert_eq!(
+            leaked_mcp.current_model, None,
+            "known MCP credential with model-ID syntax must be stripped before exposure"
+        );
+
+        let mut leaked_cfg = AgentCaps {
+            models: vec!["gpt-config-secret-42".into()],
+            current_model: Some("gpt-config-secret-42".into()),
+            ..Default::default()
+        };
+        AcpBackend::sanitize_catalog_current_model(&mut leaked_cfg, &redactor);
+        assert_eq!(
+            leaked_cfg.current_model, None,
+            "known config redactor secret with model-ID syntax must be stripped"
+        );
+
+        let mut clean = AgentCaps {
+            models: vec!["claude-opus-5-6".into()],
+            current_model: Some("claude-opus-5-6".into()),
+            ..Default::default()
+        };
+        AcpBackend::sanitize_catalog_current_model(&mut clean, &redactor);
+        assert_eq!(clean.current_model.as_deref(), Some("claude-opus-5-6"));
     }
 }

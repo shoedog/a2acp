@@ -78,6 +78,16 @@ impl AccountingBackendV1 {
                     .and_then(|raw| {
                         crate::accounting::sanitize_resolved_raw_model(&raw).map(str::to_owned)
                     });
+                if let Some(model) = resolved_raw_model.as_deref() {
+                    if let Err(error) = attempt
+                        .update_with_resolved_model(false, None, false, Some(model))
+                        .await
+                    {
+                        let mut failure = AccountingFailureV1::from(error.clone());
+                        failure.persistence = Some(error);
+                        return Err(failure);
+                    }
+                }
                 Ok(capture(stream, attempt, disconnect, resolved_raw_model))
             }
             Err(error) => {
@@ -176,6 +186,11 @@ impl AgentBackend for AccountingBackendV1 {
             .and_then(|raw| {
                 crate::accounting::sanitize_resolved_raw_model(&raw).map(str::to_owned)
             });
+        if let Some(model) = resolved_raw_model.as_deref() {
+            attempt
+                .update_with_resolved_model(false, None, false, Some(model))
+                .await?;
+        }
         Ok(capture(stream, attempt, disconnect, resolved_raw_model))
     }
     async fn cancel(&self, session: &SessionId) -> Result<(), BridgeError> {

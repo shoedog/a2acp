@@ -984,6 +984,7 @@ pub struct EntryUseTokenV1 {
     slot: std::sync::Arc<dyn std::any::Any + Send + Sync>,
     entry_identity: usize,
     serial: u64,
+    registry_generation: Option<u64>,
     billing: Option<crate::accounting::BillingSnapshotV1>,
 }
 
@@ -1007,6 +1008,7 @@ impl EntryUseTokenV1 {
             slot,
             entry_identity: std::sync::Arc::as_ptr(entry) as usize,
             serial,
+            registry_generation: None,
             billing: None,
         }
     }
@@ -1016,6 +1018,7 @@ impl EntryUseTokenV1 {
         slot: std::sync::Arc<T>,
         entry: &std::sync::Arc<AgentEntry>,
         serial: u64,
+        registry_generation: u64,
         billing: crate::accounting::BillingSnapshotV1,
     ) -> Self
     where
@@ -1025,6 +1028,7 @@ impl EntryUseTokenV1 {
             slot,
             entry_identity: std::sync::Arc::as_ptr(entry) as usize,
             serial,
+            registry_generation: Some(registry_generation),
             billing: Some(billing),
         }
     }
@@ -1046,6 +1050,12 @@ impl EntryUseTokenV1 {
     pub fn billing_snapshot(&self) -> Option<&crate::accounting::BillingSnapshotV1> {
         self.billing.as_ref()
     }
+
+    /// Registry generation captured atomically with this exact bound entry (Issue #212).
+    #[must_use]
+    pub fn registry_generation(&self) -> Option<u64> {
+        self.registry_generation
+    }
 }
 
 pub struct BoundEntryUseV1 {
@@ -1059,6 +1069,12 @@ impl BoundEntryUseV1 {
     #[must_use]
     pub fn billing_snapshot(&self) -> Option<&crate::accounting::BillingSnapshotV1> {
         self.use_token.billing_snapshot()
+    }
+
+    /// Registry generation captured atomically with this exact bound entry (Issue #212).
+    #[must_use]
+    pub fn registry_generation(&self) -> Option<u64> {
+        self.use_token.registry_generation()
     }
 }
 

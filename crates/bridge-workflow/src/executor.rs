@@ -621,6 +621,23 @@ pub trait WorkflowNodeDispatcher: Send + Sync {
         self.checkout_observed(wf_id, node, run_id, ctx, observer)
             .await
     }
+
+    /// Checkout a warm node turn bound to a pre-captured registry generation (Issue #212).
+    /// Dispatchers backed by `SessionManager` should pin resolution to `bound` when present.
+    #[allow(clippy::too_many_arguments)]
+    async fn checkout_observed_with_overrides_bound(
+        &self,
+        wf_id: &str,
+        node: &WorkflowNode,
+        run_id: &str,
+        ctx: &WorkflowRunContext,
+        overrides: Option<AgentOverride>,
+        _bound: Option<&BoundEntryUseV1>,
+        observer: Arc<dyn DiagnosticObserver>,
+    ) -> Result<NodeTurn, BridgeError> {
+        self.checkout_observed_with_overrides(wf_id, node, run_id, ctx, overrides, observer)
+            .await
+    }
 }
 
 /// Uniform future type used in the per-run `FuturesUnordered` pool.
@@ -1559,7 +1576,10 @@ type PreflightCache = Arc<tokio::sync::Mutex<HashMap<String, PreflightCacheEntry
 
 #[derive(Clone)]
 enum PreflightSource<'a> {
-    Legacy(Arc<AgentEntry>),
+    Legacy {
+        entry: Arc<AgentEntry>,
+        bound: Option<Arc<BoundEntryUseV1>>,
+    },
     Bound {
         authority: &'a FrozenWorkflowAuthority,
         identity: &'a FrozenNodeExecutionIdentityV1,
@@ -1569,44 +1589,49 @@ enum PreflightSource<'a> {
 impl PreflightSource<'_> {
     fn agent(&self) -> &bridge_core::ids::AgentId {
         match self {
-            Self::Legacy(entry) => &entry.id,
+            Self::Legacy { entry, .. } => &entry.id,
             Self::Bound { identity, .. } => &identity.selection.agent,
         }
     }
 
     fn preflight(&self) -> bool {
         match self {
-            Self::Legacy(entry) => entry.preflight,
+            Self::Legacy { entry, .. } => entry.preflight,
             Self::Bound { identity, .. } => identity.selection.preflight,
         }
     }
 
     fn frozen_controls(&self) -> Option<&ep::FrozenWorkflowControlsV1> {
         match self {
-            Self::Legacy(_) => None,
+            Self::Legacy { .. } => None,
             Self::Bound { authority, .. } => Some(&authority.run_spec.controls),
         }
     }
 
     fn primary_model(&self) -> Option<String> {
         match self {
-            Self::Legacy(entry) => entry.model.clone(),
+            Self::Legacy { entry, .. } => entry.model.clone(),
             Self::Bound { identity, .. } => identity.selection.effective_model.clone(),
         }
     }
 
     fn candidates(&self) -> Vec<Option<String>> {
         match self {
-            Self::Legacy(entry) => WorkflowExecutor::preflight_candidates(entry),
+            Self::Legacy { entry, .. } => WorkflowExecutor::preflight_candidates(entry),
             Self::Bound { identity, .. } => identity.selection.candidates(),
         }
     }
 
     fn cache_key(&self) -> String {
         match self {
-            Self::Legacy(entry) => format!(
-                "legacy:{:?}:{:?}:{:?}:{:?}",
-                entry.id, entry.model, entry.effort, entry.mode
+            Self::Legacy { entry, bound } => format!(
+                "legacy:{:?}:{:?}:{:?}:{:?}:{:?}:{:?}",
+                bound.as_ref().and_then(|b| b.registry_generation()),
+                entry.id,
+                entry.model,
+                entry.effort,
+                entry.mode,
+                entry.fallback_models
             ),
             Self::Bound { identity, .. } => {
                 let mut effect_bytes = Vec::new();
@@ -2487,7 +2512,7 @@ enum WorkflowAttemptUse {
     Legacy {
         resolved: Resolved,
         config: EffectiveConfig,
-        bound: Option<Box<BoundEntryUseV1>>,
+        bound: Option<Arc<BoundEntryUseV1>>,
     },
     Bound(FrozenAttemptUse),
 }
@@ -2563,7 +2588,7 @@ impl WorkflowAttemptUse {
 
 enum RetryInvalidation {
     Legacy(bridge_core::ids::AgentId),
-    LegacyBound(Box<BoundEntryUseV1>),
+    LegacyBound(Arc<BoundEntryUseV1>),
     Bound {
         bound: BoundEntryUseV1,
         effect_digest: Sha256HexV1,
@@ -3562,6 +3587,8 @@ impl WorkflowExecutor {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     async fn ensure_agent_preflight(
         &self,
         wf_id: &str,
@@ -3575,6 +3602,37 @@ impl WorkflowExecutor {
         cache: &PreflightCache,
         cleanup_tracker: &WorkflowCleanupTracker,
     ) -> Result<PreflightDecision, PreflightFailure> {
+        self.ensure_agent_preflight_bound(
+            wf_id,
+            node,
+            run_id,
+            ctx,
+            diagnostic_factory,
+            prompt_dispatch,
+            cancel,
+            entry,
+            None,
+            cache,
+            cleanup_tracker,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ensure_agent_preflight_bound(
+        &self,
+        wf_id: &str,
+        node: &WorkflowNode,
+        run_id: &str,
+        ctx: &WorkflowRunContext,
+        diagnostic_factory: &Arc<dyn DiagnosticObserverFactory>,
+        prompt_dispatch: &Option<PromptDispatchBarrier>,
+        cancel: &CancellationToken,
+        entry: Arc<AgentEntry>,
+        bound: Option<Arc<BoundEntryUseV1>>,
+        cache: &PreflightCache,
+        cleanup_tracker: &WorkflowCleanupTracker,
+    ) -> Result<PreflightDecision, PreflightFailure> {
         self.ensure_preflight(
             wf_id,
             node,
@@ -3583,14 +3641,17 @@ impl WorkflowExecutor {
             diagnostic_factory,
             prompt_dispatch,
             cancel,
-            PreflightSource::Legacy(Arc::new({
-                let mut entry = (*entry).clone();
-                let config = node.effective_config(&entry);
-                entry.model = config.model;
-                entry.effort = config.effort;
-                entry.mode = config.mode;
-                entry
-            })),
+            PreflightSource::Legacy {
+                entry: Arc::new({
+                    let mut entry = (*entry).clone();
+                    let config = node.effective_config(&entry);
+                    entry.model = config.model;
+                    entry.effort = config.effort;
+                    entry.mode = config.mode;
+                    entry
+                }),
+                bound,
+            },
             cache,
             cleanup_tracker,
         )
@@ -3796,7 +3857,7 @@ impl WorkflowExecutor {
             })?;
 
             let config = match &source {
-                PreflightSource::Legacy(entry) => node.effective_config(entry),
+                PreflightSource::Legacy { entry, .. } => node.effective_config(entry),
                 PreflightSource::Bound { identity, .. } => EffectiveConfig {
                     model: identity.selection.effective_model.clone(),
                     effort: identity.selection.effective_effort,
@@ -3809,13 +3870,15 @@ impl WorkflowExecutor {
             };
             enum PreflightPrepared {
                 Legacy {
-                    bound: Option<bridge_core::ports::BoundEntryUseV1>,
+                    bound: Option<Arc<bridge_core::ports::BoundEntryUseV1>>,
                 },
                 Bound(FrozenBoundEntryUse),
             }
             let preflight_target = match &source {
-                PreflightSource::Legacy(_) => {
-                    let bound = self.registry.bind_entry_use(&agent);
+                PreflightSource::Legacy { bound, .. } => {
+                    let bound = bound
+                        .clone()
+                        .or_else(|| self.registry.bind_entry_use(&agent).map(Arc::new));
                     PreflightPrepared::Legacy { bound }
                 }
                 PreflightSource::Bound { authority, .. } => {
@@ -3901,12 +3964,12 @@ impl WorkflowExecutor {
                                 Ok(WorkflowAttemptUse::Legacy {
                                     resolved,
                                     config,
-                                    bound: bound.map(Box::new),
+                                    bound,
                                 })
                             }
                             Err(error) => {
                                 let invalidation = match bound {
-                                    Some(bound) => RetryInvalidation::LegacyBound(Box::new(bound)),
+                                    Some(bound) => RetryInvalidation::LegacyBound(bound),
                                     None => RetryInvalidation::Legacy(agent.clone()),
                                 };
                                 Err((error, invalidation))
@@ -4668,11 +4731,19 @@ impl WorkflowExecutor {
             let node_obs_ctx = node_turn_context(wf_id, node, run_id, ctx, None, None, None, 0)?;
             ctx.observer
                 .record(&ObsEvent::NodeStarted { ctx: &node_obs_ctx });
-            let entry_snapshot = self.registry.entry_snapshot(&node.agent);
+            let warm_bound = self.registry.bind_entry_use(&node.agent).map(Arc::new);
+            let entry_snapshot = warm_bound
+                .as_ref()
+                .map(|b| Arc::clone(&b.entry))
+                .or_else(|| {
+                    (!self.registry.supports_admitted_resolution())
+                        .then(|| self.registry.entry_snapshot(&node.agent))
+                        .flatten()
+                });
             let (checkout_overrides, obs_model, obs_effort, obs_mode) =
                 if let Some(entry) = entry_snapshot.as_ref().filter(|entry| entry.preflight) {
                     let preflight_decision = match self
-                        .ensure_agent_preflight(
+                        .ensure_agent_preflight_bound(
                             wf_id,
                             node,
                             run_id,
@@ -4681,6 +4752,7 @@ impl WorkflowExecutor {
                             prompt_dispatch,
                             cancel,
                             entry.clone(),
+                            warm_bound.clone(),
                             preflight_cache,
                             cleanup_tracker,
                         )
@@ -4780,39 +4852,52 @@ impl WorkflowExecutor {
                     .map(|entry| node.effective_config(entry))
                     .unwrap_or_default();
                 config.model = obs_model.clone();
-                let mut prepared = self.prepare_accounting(node, "node", &config).await?;
-                let mut turn = match d
-                    .checkout_observed_with_overrides(
-                        wf_id,
+                let mut prepared = self
+                    .prepare_accounting_with_billing(
                         node,
-                        run_id,
-                        ctx,
-                        checkout_overrides.clone(),
-                        diagnostic.clone(),
+                        "node",
+                        &config,
+                        warm_bound.as_ref().and_then(|b| b.billing_snapshot()),
                     )
-                    .await
-                {
-                    Ok(t) => t,
-                    Err(e) => {
-                        settle_accounting_preparation(&mut prepared, e.clone()).await?;
-                        let fail_out = TurnOutcome::Failed(classify_failure(&e));
-                        ctx.observer.record(&ObsEvent::NodeFinished {
-                            ctx: &node_obs_ctx,
-                            outcome: &fail_out,
-                        });
-                        return Ok(node_run_output(
+                    .await?;
+                let mut turn =
+                    match if warm_bound.is_none() && self.registry.supports_admitted_resolution() {
+                        Err(BridgeError::UnknownAgent {
+                            id: node.agent.as_str().into(),
+                        })
+                    } else {
+                        d.checkout_observed_with_overrides_bound(
                             wf_id,
                             node,
                             run_id,
                             ctx,
-                            format!("[node {} failed: {:?}]", node.id.as_str(), e),
-                            false,
-                            None,
-                            NodeDisposition::Failed,
-                            CompletionBodyOrigin::BridgeSyntheticStreamError,
-                        )?);
-                    }
-                };
+                            checkout_overrides.clone(),
+                            warm_bound.as_deref(),
+                            diagnostic.clone(),
+                        )
+                        .await
+                    } {
+                        Ok(t) => t,
+                        Err(e) => {
+                            settle_accounting_preparation(&mut prepared, e.clone()).await?;
+                            let fail_out = TurnOutcome::Failed(classify_failure(&e));
+                            ctx.observer.record(&ObsEvent::NodeFinished {
+                                ctx: &node_obs_ctx,
+                                outcome: &fail_out,
+                            });
+                            return Ok(node_run_output(
+                                wf_id,
+                                node,
+                                run_id,
+                                ctx,
+                                format!("[node {} failed: {:?}]", node.id.as_str(), e),
+                                false,
+                                None,
+                                NodeDisposition::Failed,
+                                CompletionBodyOrigin::BridgeSyntheticStreamError,
+                            )?);
+                        }
+                    };
                 if cancel.is_cancelled() {
                     let cleanup = cleanup_warm_turn(
                         &node.id,
@@ -5890,16 +5975,28 @@ impl WorkflowExecutor {
                         };
                         (WorkflowAttemptUse::Bound(resolved), decision)
                     } else {
-                        let mut legacy_bound = None;
+                        // Bind the exact registry generation BEFORE preflight and accounting so
+                        // preflight, billing, and node execution all target the same incarnation
+                        // (Issue #212).
+                        let legacy_bound = self.registry.bind_entry_use(&node.agent).map(Arc::new);
+                        let missing_bound_agent =
+                            legacy_bound.is_none() && self.registry.supports_admitted_resolution();
                         if self.accounting.is_some() {
-                            let entry = self.registry.entry_snapshot(&node.agent);
+                            let entry = legacy_bound
+                                .as_ref()
+                                .map(|b| Arc::clone(&b.entry))
+                                .or_else(|| {
+                                    (!missing_bound_agent)
+                                        .then(|| self.registry.entry_snapshot(&node.agent))
+                                        .flatten()
+                                });
                             let mut config = entry
                                 .as_ref()
                                 .map(|entry| node.effective_config(entry))
                                 .unwrap_or_default();
                             if let Some(entry) = entry {
                                 let decision = match self
-                                    .ensure_agent_preflight(
+                                    .ensure_agent_preflight_bound(
                                         wf_id,
                                         node,
                                         run_id,
@@ -5908,6 +6005,7 @@ impl WorkflowExecutor {
                                         prompt_dispatch,
                                         cancel,
                                         entry,
+                                        legacy_bound.clone(),
                                         preflight_cache,
                                         cleanup_tracker,
                                     )
@@ -5939,17 +6037,9 @@ impl WorkflowExecutor {
                                 admitted_selection = Some((config.clone(), decision.clone()));
                                 config.model = decision.selected_model;
                             }
-                            legacy_bound = self.registry.bind_entry_use(&node.agent);
                             let billing_snapshot = legacy_bound
                                 .as_ref()
                                 .and_then(|bound| bound.billing_snapshot());
-                            if let Some(bound) = &legacy_bound {
-                                // Keep config aligned with the exact bound generation unless preflight
-                                // already selected a model (mismatch is caught right after resolution).
-                                if admitted_selection.is_none() {
-                                    config = node.effective_config(&bound.entry);
-                                }
-                            }
                             prepared = self
                                 .prepare_accounting_with_billing(
                                     node,
@@ -5985,6 +6075,11 @@ impl WorkflowExecutor {
                                             .resolve_bound_entry(bound, diagnostic.clone())
                                             .await
                                     }
+                                    None if missing_bound_agent => {
+                                        Err(BridgeError::UnknownAgent {
+                                            id: node.agent.as_str().into(),
+                                        })
+                                    }
                                     None => {
                                         self.registry
                                             .resolve_observed(&node.agent, diagnostic.clone())
@@ -5995,10 +6090,8 @@ impl WorkflowExecutor {
                                 Ok(resolved) => resolved,
                                 Err(error) => {
                                     if retry_enabled && error.is_transient() {
-                                        let invalidation = match legacy_bound.take() {
-                                            Some(bound) => {
-                                                RetryInvalidation::LegacyBound(Box::new(bound))
-                                            }
+                                        let invalidation = match legacy_bound.clone() {
+                                            Some(bound) => RetryInvalidation::LegacyBound(bound),
                                             None => RetryInvalidation::Legacy(node.agent.clone()),
                                         };
                                         break 'attempt Attempt::Transient {
@@ -6039,7 +6132,7 @@ impl WorkflowExecutor {
                                 };
                             }
                             None => match self
-                                .ensure_agent_preflight(
+                                .ensure_agent_preflight_bound(
                                     wf_id,
                                     node,
                                     run_id,
@@ -6048,6 +6141,7 @@ impl WorkflowExecutor {
                                     prompt_dispatch,
                                     cancel,
                                     resolved.entry.clone(),
+                                    legacy_bound.clone(),
                                     preflight_cache,
                                     cleanup_tracker,
                                 )
@@ -6089,11 +6183,18 @@ impl WorkflowExecutor {
                             },
                         };
                         if preflight_ran_after_resolve && decision.substituted_from.is_some() {
-                            resolved = match self
-                                .registry
-                                .resolve_observed(&node.agent, diagnostic.clone())
-                                .await
-                            {
+                            resolved = match match &legacy_bound {
+                                Some(bound) => {
+                                    self.registry
+                                        .resolve_bound_entry(bound, diagnostic.clone())
+                                        .await
+                                }
+                                None => {
+                                    self.registry
+                                        .resolve_observed(&node.agent, diagnostic.clone())
+                                        .await
+                                }
+                            } {
                                 Ok(resolved) => resolved,
                                 Err(error) => {
                                     break 'attempt Attempt::Fatal {
@@ -6115,7 +6216,7 @@ impl WorkflowExecutor {
                             WorkflowAttemptUse::Legacy {
                                 resolved,
                                 config,
-                                bound: legacy_bound.map(Box::new),
+                                bound: legacy_bound,
                             },
                             decision,
                         )
