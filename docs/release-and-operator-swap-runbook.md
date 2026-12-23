@@ -67,11 +67,11 @@ Build collision-resistant candidate images without moving `latest`:
 python3 tools/provider_refresh.py image-build --apply
 ```
 
-This builds `a2a-agent-reader:refresh-YYYYMMDD-HHMMSSZ` and
-`a2a-toolchain:refresh-YYYYMMDD-HHMMSSZ` (verifying `READER_BEFORE == READER_AFTER`), never touches
-`:latest`, refuses to overwrite an existing tag, and prints `READER_TAG`, `READER_IMAGE_ID`,
-`TOOLCHAIN_TAG`, `TOOLCHAIN_IMAGE_ID`, and image labels. Record the resulting immutable image IDs
-in `docs/compatibility.md`.
+This builds `a2a-agent-reader:refresh-YYYYMMDD-HHMMSSZ-<hex>` and
+`a2a-toolchain:refresh-YYYYMMDD-HHMMSSZ-<hex>` (verifying `READER_BEFORE == READER_AFTER`), never
+touches `:latest`, holds an exclusive build lock and refuses to overwrite an existing tag, and
+prints `READER_TAG`, `READER_IMAGE_ID`, `TOOLCHAIN_TAG`, `TOOLCHAIN_IMAGE_ID`, and image labels.
+Record the resulting immutable image IDs in `docs/compatibility.md`.
 
 ### 4. Run deterministic local gates (clean environment)
 
@@ -119,8 +119,9 @@ tasks are owned (`SERVICE.md`). Never bypass `--confirm-paused`.
    ```
 
 2. Archive prior host packages and upgrade host npm + nested ACP packages and `kiro-cli` to the
-   exact repository pins (requires `--confirm-paused` and refuses if live metrics or `task list`
-   show active turns, contexts, or detached tasks):
+   exact repository pins (requires `--confirm-paused`, refuses to reuse an existing rollback
+   directory, and checks `/metrics` for zero active/queued turns plus JSON-RPC `ListTasks` for
+   zero non-terminal tasks right before mutating host packages):
 
    ```bash
    python3 tools/provider_refresh.py host-upgrade \
@@ -128,11 +129,12 @@ tasks are owned (`SERVICE.md`). Never bypass `--confirm-paused`.
      --confirm-paused \
      --rollback-dir "$HOME/Library/Application Support/a2a-bridge/operator/swap-$(date +%Y%m%d)/host-rollback"
    ```
-3. Promote the verified Docker images by immutable image ID (`READER_IMAGE_ID` and
-   `TOOLCHAIN_IMAGE_ID` printed by `image-build --apply`) while retaining the previous dated
-   rollback tags:
+3. Promote the verified Docker images by setting `READER_IMAGE_ID` and `TOOLCHAIN_IMAGE_ID` from
+   the `image-build --apply` output above while retaining the previous dated rollback tags:
 
    ```bash
+   READER_IMAGE_ID="sha256:<recorded-reader-image-id>"
+   TOOLCHAIN_IMAGE_ID="sha256:<recorded-toolchain-image-id>"
    docker tag "$READER_IMAGE_ID" a2a-agent-reader:latest
    docker tag "$TOOLCHAIN_IMAGE_ID" a2a-toolchain:latest
    ```
@@ -157,8 +159,10 @@ tasks are owned (`SERVICE.md`). Never bypass `--confirm-paused`.
 ## Rollback
 
 Never use a floating tag or `latest` for rollback. After a coordinated pause:
-1. Restore the previous host npm archive (`host-rollback/prev-node-modules.tgz`) and
-   `host-rollback/kiro-cli.prev` binary if host CLIs changed.
+1. Remove the upgraded npm package directories (`@agentclientprotocol/claude-agent-acp`,
+   `@agentclientprotocol/codex-acp`, `@openai/codex`, `opencode-ai`) under `$NODE_PREFIX/lib/node_modules`,
+   then extract `host-rollback/prev-node-modules.tgz` into `$NODE_PREFIX/lib/node_modules` and
+   restore `host-rollback/kiro-cli.prev` to `~/.local/bin/kiro-cli` if host CLIs changed.
 2. Retag the previous dated Docker images (`a2a-agent-reader:refresh-<prev>`,
    `a2a-toolchain:refresh-<prev>`) back to `:latest`.
 3. Re-run `tools/operator_swap.zsh` pointing `--release-bin` at the prior

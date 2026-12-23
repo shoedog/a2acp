@@ -22,15 +22,20 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fcntl
 import hashlib
+import io
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -192,6 +197,31 @@ def _parse_toml_string_array(raw: str) -> list[str]:
     return items
 
 
+def _has_unquoted_close_bracket(text: str) -> bool:
+    in_double = False
+    in_single = False
+    escaped = False
+    for ch in text:
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == "]":
+                return True
+    return False
+
+
 def _fallback_parse_agents_toml(text: str) -> list[dict[str, Any]]:
     """Minimal TOML reader for [[agents]] tables when stdlib tomllib is unavailable (<3.11)."""
     agents: list[dict[str, Any]] = []
@@ -207,7 +237,7 @@ def _fallback_parse_agents_toml(text: str) -> list[dict[str, Any]]:
         if pending_key is not None:
             pending_buf.append(line)
             joined = " ".join(pending_buf)
-            if "]" in line:
+            if _has_unquoted_close_bracket(line):
                 assert current is not None
                 current[pending_key] = _parse_toml_string_array(joined)
                 pending_key = None
@@ -229,9 +259,12 @@ def _fallback_parse_agents_toml(text: str) -> list[dict[str, Any]]:
             continue
         key, val = line.split("=", 1)
         key = key.strip()
+        unquoted_key = _parse_toml_string(key)
+        if unquoted_key is not None:
+            key = unquoted_key
         val = val.strip()
         if val.startswith("["):
-            if "]" in val:
+            if _has_unquoted_close_bracket(val):
                 current[key] = _parse_toml_string_array(val)
             else:
                 pending_key = key
@@ -241,6 +274,14 @@ def _fallback_parse_agents_toml(text: str) -> list[dict[str, Any]]:
             if parsed is not None:
                 current[key] = parsed
     return agents
+
+
+def _is_openrouter_base_url(base_url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(base_url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host == "openrouter.ai" or host.endswith(".openrouter.ai")
 
 
 def parse_openrouter_models_from_text(text: str) -> list[str]:
@@ -255,11 +296,8 @@ def parse_openrouter_models_from_text(text: str) -> list[str]:
     for agent in agents:
         if not isinstance(agent, dict):
             continue
-        base_url = str(agent.get("base_url") or "").lower()
-        is_openrouter = (
-            agent.get("kind") == "api" and "openrouter.ai" in base_url
-        ) or agent.get("id") == "openrouter"
-        if not is_openrouter:
+        base_url = str(agent.get("base_url") or "")
+        if agent.get("kind") != "api" or not _is_openrouter_base_url(base_url):
             continue
         primary = agent.get("model")
         if isinstance(primary, str) and primary and primary not in seen:
@@ -569,7 +607,9 @@ def validate_candidate_tag_suffix(tag_suffix: str) -> str:
 
 
 def cmd_image_build(args: argparse.Namespace) -> int:
-    default_suffix = f"refresh-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%SZ')}"
+    default_suffix = (
+        f"refresh-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%d-%H%M%SZ')}-{secrets.token_hex(3)}"
+    )
     tag_suffix = validate_candidate_tag_suffix(args.tag_suffix or default_suffix)
     reader_tag = f"a2a-agent-reader:{tag_suffix}"
     toolchain_tag = f"a2a-toolchain:{tag_suffix}"
@@ -599,46 +639,65 @@ def cmd_image_build(args: argparse.Namespace) -> int:
         print("  +", " ".join(toolchain_cmd))
         return 0
 
-    for existing_tag in (reader_tag, toolchain_tag):
-        probe = subprocess.run(
-            ["docker", "image", "inspect", existing_tag],
-            capture_output=True,
+    lock_key = hashlib.sha256(
+        f"{os.environ.get('DOCKER_HOST', '')}\0{os.environ.get('DOCKER_CONTEXT', '')}\0{tag_suffix}".encode(
+            "utf-8"
+        )
+    ).hexdigest()[:16]
+    lock_path = Path(tempfile.gettempdir()) / f"a2a-bridge-image-build-{lock_key}.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(
+                f"another candidate build is already holding tag suffix {tag_suffix!r}"
+            ) from exc
+
+        for existing_tag in (reader_tag, toolchain_tag):
+            probe = subprocess.run(
+                ["docker", "image", "inspect", existing_tag],
+                capture_output=True,
+                text=True,
+            )
+            if probe.returncode == 0:
+                raise RuntimeError(
+                    f"refusing to overwrite existing candidate tag {existing_tag}; pass a unique --tag-suffix"
+                )
+            stderr_lower = (probe.stderr or "").lower()
+            if "no such image" not in stderr_lower and "no such object" not in stderr_lower:
+                raise RuntimeError(
+                    f"docker image inspect failed while checking {existing_tag}: {(probe.stderr or '').strip()}"
+                )
+
+        subprocess.run(reader_cmd, cwd=REPO_ROOT, check=True)
+        before = subprocess.check_output(
+            ["docker", "image", "inspect", reader_tag, "--format", "{{.Id}}"],
+            text=True,
+        ).strip()
+        subprocess.run(toolchain_cmd, cwd=REPO_ROOT, check=True)
+        after = subprocess.check_output(
+            ["docker", "image", "inspect", reader_tag, "--format", "{{.Id}}"],
+            text=True,
+        ).strip()
+        if before != after:
+            raise RuntimeError(f"reader tag {reader_tag} drifted during toolchain build: {before} != {after}")
+
+        tc_id = subprocess.check_output(
+            ["docker", "image", "inspect", toolchain_tag, "--format", "{{.Id}}"],
+            text=True,
+        ).strip()
+        summary = subprocess.check_output(
+            [
+                "docker",
+                "image",
+                "inspect",
+                reader_tag,
+                toolchain_tag,
+                "--format",
+                "{{.RepoTags}} {{.Id}} {{json .Config.Labels}}",
+            ],
             text=True,
         )
-        if probe.returncode == 0:
-            raise RuntimeError(
-                f"refusing to overwrite existing candidate tag {existing_tag}; pass a unique --tag-suffix"
-            )
-
-    subprocess.run(reader_cmd, cwd=REPO_ROOT, check=True)
-    before = subprocess.check_output(
-        ["docker", "image", "inspect", reader_tag, "--format", "{{.Id}}"],
-        text=True,
-    ).strip()
-    subprocess.run(toolchain_cmd, cwd=REPO_ROOT, check=True)
-    after = subprocess.check_output(
-        ["docker", "image", "inspect", reader_tag, "--format", "{{.Id}}"],
-        text=True,
-    ).strip()
-    if before != after:
-        raise RuntimeError(f"reader tag {reader_tag} drifted during toolchain build: {before} != {after}")
-
-    tc_id = subprocess.check_output(
-        ["docker", "image", "inspect", toolchain_tag, "--format", "{{.Id}}"],
-        text=True,
-    ).strip()
-    summary = subprocess.check_output(
-        [
-            "docker",
-            "image",
-            "inspect",
-            reader_tag,
-            toolchain_tag,
-            "--format",
-            "{{.RepoTags}} {{.Id}} {{json .Config.Labels}}",
-        ],
-        text=True,
-    )
     print(summary.strip())
     print(f"READER_TAG={reader_tag}")
     print(f"READER_IMAGE_ID={before}")
@@ -647,9 +706,13 @@ def cmd_image_build(args: argparse.Namespace) -> int:
     return 0
 
 
-def check_operator_drained(operator_url: str, bridge_bin: str) -> None:
+TERMINAL_TASK_STATES = frozenset({"completed", "failed", "canceled", "interrupted"})
+
+
+def check_operator_drained(operator_url: str) -> None:
+    base_url = operator_url.rstrip("/")
     req = urllib.request.Request(
-        f"{operator_url.rstrip('/')}/metrics",
+        f"{base_url}/metrics",
         headers={"Authorization": "Bearer local-readiness"},
     )
     with urllib.request.urlopen(req, timeout=10) as resp:
@@ -659,15 +722,42 @@ def check_operator_drained(operator_url: str, bridge_bin: str) -> None:
         raise RuntimeError(
             "operator metrics show active turns or queued work; drain before upgrading host CLIs"
         )
-    tasks = subprocess.run(
-        [bridge_bin, "task", "list", "--url", operator_url],
-        capture_output=True,
-        text=True,
-        check=True,
+
+    rpc_body = json.dumps(
+        {"jsonrpc": "2.0", "id": 1, "method": "ListTasks", "params": {"limit": 50}}
+    ).encode("utf-8")
+    rpc_req = urllib.request.Request(
+        f"{base_url}/",
+        data=rpc_body,
+        headers={
+            "Content-Type": "application/json",
+            "A2A-Version": "1.0",
+        },
+        method="POST",
     )
-    if tasks.stdout.strip():
+    with urllib.request.urlopen(rpc_req, timeout=10) as resp:
+        rpc_payload = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(rpc_payload, dict):
+        raise RuntimeError("operator ListTasks RPC returned non-object payload")
+    if "error" in rpc_payload and rpc_payload["error"] is not None:
+        raise RuntimeError(f"operator ListTasks RPC returned error: {rpc_payload['error']}")
+    result = rpc_payload.get("result")
+    tasks = result.get("tasks") if isinstance(result, dict) else None
+    if not isinstance(tasks, list):
+        raise RuntimeError("operator ListTasks RPC response missing result.tasks array")
+
+    active_tasks: list[str] = []
+    for task in tasks:
+        if not isinstance(task, dict):
+            active_tasks.append(repr(task))
+            continue
+        state = str(task.get("state") or "").lower()
+        if state not in TERMINAL_TASK_STATES:
+            active_tasks.append(f"{task.get('id', '?')}\t{state or '?'}\t{task.get('workflow', '?')}")
+    if active_tasks:
         raise RuntimeError(
-            f"operator reports active/pending tasks; drain before upgrading host CLIs:\n{tasks.stdout.strip()}"
+            "operator reports active/pending tasks; drain before upgrading host CLIs:\n"
+            + "\n".join(active_tasks)
         )
 
 
@@ -703,25 +793,37 @@ def cmd_host_upgrade(args: argparse.Namespace) -> int:
     if not args.rollback_dir:
         raise RuntimeError("--rollback-dir is required with --apply")
     rollback_dir = Path(args.rollback_dir).expanduser()
-    prev_tar = rollback_dir / "prev-node-modules.tgz"
-    prev_kiro = rollback_dir / "kiro-cli.prev"
-    if prev_tar.exists() or prev_kiro.exists():
+    if os.path.lexists(rollback_dir):
         raise RuntimeError(
-            f"refusing to overwrite existing rollback archive in {rollback_dir}; "
-            "use a new rollback directory or restore from the preserved archive first"
+            f"refusing to reuse or overwrite existing rollback path {rollback_dir}; "
+            "pass a brand-new rollback directory path"
         )
-    rollback_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(rollback_dir, 0o700)
 
-    if not args.skip_drain_check:
-        check_operator_drained(args.operator_url, args.bridge_bin)
-
-    # Pre-download and SHA-256-verify Kiro archive BEFORE mutating any host package tree.
+    # Pre-download, SHA-256-verify, and inspect Kiro archive BEFORE mutating any host state.
     kiro_url = f"https://prod.download.cli.kiro.dev/stable/{pins['kiro_version']}/kirocli-universal-darwin.zip"
     kiro_zip_bytes = fetch_bytes(kiro_url, timeout=120)
     kiro_digest = hashlib.sha256(kiro_zip_bytes).hexdigest()
     if kiro_digest != darwin_sha256:
         raise RuntimeError(f"Kiro darwin archive digest mismatch: {kiro_digest} != {darwin_sha256}")
+    with zipfile.ZipFile(io.BytesIO(kiro_zip_bytes)) as zf:
+        if "kirocli/install.sh" not in zf.namelist():
+            raise RuntimeError("Kiro darwin archive missing expected kirocli/install.sh installer")
+
+    # Verify live operator drain right before the first host mutation.
+    check_operator_drained(args.operator_url)
+
+    # Atomically claim a brand-new mode-0700 rollback directory so concurrent runs cannot clobber backups.
+    rollback_dir.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.mkdir(rollback_dir, 0o700)
+    except FileExistsError as exc:
+        raise RuntimeError(
+            f"refusing to overwrite existing rollback directory {rollback_dir}; "
+            "pass a brand-new rollback directory path"
+        ) from exc
+    os.chmod(rollback_dir, 0o700)
+    prev_tar = rollback_dir / "prev-node-modules.tgz"
+    prev_kiro = rollback_dir / "kiro-cli.prev"
 
     env = os.environ.copy()
     # Scrub npm prefix overrides so global npm install cannot target a different prefix than rollback/verify.
@@ -952,7 +1054,10 @@ def main() -> int:
     p_apply.set_defaults(func=cmd_apply)
 
     p_img = sub.add_parser("image-build", help="Build uniquely tagged reader + toolchain candidate images.")
-    p_img.add_argument("--tag-suffix", help="Unique candidate tag suffix (default: refresh-YYYYMMDD-HHMMSSZ; refuses latest).")
+    p_img.add_argument(
+        "--tag-suffix",
+        help="Unique candidate tag suffix (default: refresh-YYYYMMDD-HHMMSSZ-<hex>; refuses latest).",
+    )
     p_img.add_argument("--apply", action="store_true", help="Execute docker builds (dry-run without this flag).")
     p_img.set_defaults(func=cmd_image_build)
 
@@ -969,13 +1074,7 @@ def main() -> int:
         default="~/.local/share/mise/installs/node/lts",
         help="Host Node prefix (default: ~/.local/share/mise/installs/node/lts).",
     )
-    p_host.add_argument("--operator-url", default="http://127.0.0.1:18080", help="Operator URL for drain check.")
-    p_host.add_argument(
-        "--bridge-bin",
-        default=str(Path.home() / ".local/bin/a2a-bridge"),
-        help="Bridge CLI binary used for `task list` drain verification.",
-    )
-    p_host.add_argument("--skip-drain-check", action="store_true", help="Skip live operator drain check.")
+    p_host.add_argument("--operator-url", default="http://127.0.0.1:18080", help="Operator URL for live drain check.")
     p_host.set_defaults(func=cmd_host_upgrade)
 
     p_verify = sub.add_parser("verify-local", help="Run clean-env local lint, deny, hygiene, and test gates.")

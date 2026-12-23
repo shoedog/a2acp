@@ -1684,6 +1684,16 @@ async fn drain_stream(
                 turn.tool_event_count = rich.tool_event_count();
                 turn.usage =
                     usage.map(|value| smoke_usage_with_history(value, invalid_cost_observed));
+                if turn.text_bytes > 0 {
+                    populate_mismatch_diagnostics(
+                        &mut turn,
+                        text_chunks,
+                        final_answer_chunks,
+                        pong_seen,
+                        &preview_buf,
+                        preview_truncated,
+                    );
+                }
                 return DrainResult {
                     turn,
                     configure_calls: 0,
@@ -1779,13 +1789,14 @@ async fn drain_stream(
     }
     turn.exact_pong = !capture_overflow && captured.as_slice() == b"PONG";
     if !turn.exact_pong && (turn.text_bytes > 0 || turn.terminal_state == "completed") {
-        turn.text_chunk_count = Some(text_chunks);
-        turn.final_answer_chunk_count = Some(final_answer_chunks);
-        turn.contains_pong = Some(pong_seen);
-        if !preview_buf.is_empty() {
-            turn.raw_output_preview = Some(String::from_utf8_lossy(&preview_buf).into_owned());
-            turn.raw_output_preview_truncated = preview_truncated;
-        }
+        populate_mismatch_diagnostics(
+            &mut turn,
+            text_chunks,
+            final_answer_chunks,
+            pong_seen,
+            &preview_buf,
+            preview_truncated,
+        );
     }
 
     let successful = turn.terminal_state == "completed"
@@ -1802,6 +1813,23 @@ async fn drain_stream(
     }
 }
 
+fn populate_mismatch_diagnostics(
+    turn: &mut TurnRecord,
+    text_chunks: u64,
+    final_answer_chunks: u64,
+    pong_seen: bool,
+    preview_buf: &[u8],
+    preview_truncated: bool,
+) {
+    turn.text_chunk_count = Some(text_chunks);
+    turn.final_answer_chunk_count = Some(final_answer_chunks);
+    turn.contains_pong = Some(pong_seen);
+    if !preview_buf.is_empty() {
+        turn.raw_output_preview = Some(String::from_utf8_lossy(preview_buf).into_owned());
+        turn.raw_output_preview_truncated = preview_truncated;
+    }
+}
+
 fn attach_redacted_output_preview(
     turn: &mut TurnRecord,
     include_preview: bool,
@@ -1809,17 +1837,13 @@ fn attach_redacted_output_preview(
 ) {
     let raw = turn.raw_output_preview.take();
     let truncated = std::mem::take(&mut turn.raw_output_preview_truncated);
-    if !include_preview || turn.exact_pong {
+    // Fail closed when the raw capture was clipped: `sanitize_text` strips control characters and
+    // collapses URL/home/secret spans before applying the 512-byte preview cap, so a credential
+    // straddling the 4 KiB capture cutoff could otherwise shift left into the preview unmatched.
+    if !include_preview || turn.exact_pong || truncated {
         return;
     }
     if let Some(raw) = raw {
-        // Every known secret starting inside the 512-byte output preview must fit completely
-        // inside the raw capture window before redaction; otherwise a secret could straddle the
-        // raw cutoff and evade exact-value matching. Fail closed when indeterminate.
-        let lookahead = MAX_RAW_PREVIEW_CAPTURE_BYTES.saturating_sub(MAX_OUTPUT_PREVIEW_BYTES);
-        if truncated && redactor.max_known_value_bytes() > lookahead {
-            return;
-        }
         let redacted = redactor.sanitize_stderr_line(&raw, MAX_OUTPUT_PREVIEW_BYTES);
         if !redacted.is_empty() {
             turn.redacted_output_preview = Some(redacted);
@@ -5200,10 +5224,51 @@ mod tests {
             stop_reason: "end_turn".into(),
             prefix_attestation: Default::default(),
         })]));
-        let empty_res = drain_stream(empty_stream, rich).await;
+        let empty_res = drain_stream(empty_stream, Arc::clone(&rich)).await;
         assert!(!empty_res.turn.exact_pong);
         assert_eq!(empty_res.turn.text_chunk_count, Some(0));
         assert_eq!(empty_res.turn.final_answer_chunk_count, Some(0));
         assert_eq!(empty_res.turn.contains_pong, Some(false));
+
+        // Clipped captures (> 4 KiB) fail closed even with 4,000+ newlines before a short secret
+        // straddling the capture cutoff, so control-char stripping can never shift an unmatched
+        // credential prefix into the 512-byte preview.
+        let short_secret = "short-opaque-cred-1234567890";
+        let clipped_payload = format!(
+            "{}{short_secret}trailing",
+            "\n".repeat(MAX_RAW_PREVIEW_CAPTURE_BYTES - 12)
+        );
+        let clipped_stream = Box::pin(futures::stream::iter(vec![
+            Ok(Update::Text(clipped_payload)),
+            Ok(Update::Done {
+                stop_reason: "end_turn".into(),
+                prefix_attestation: Default::default(),
+            }),
+        ]));
+        let mut clipped_res = drain_stream(clipped_stream, Arc::clone(&rich)).await;
+        let clipped_redactor = DiagnosticRedactor::new([short_secret.to_string()]);
+        attach_redacted_output_preview(&mut clipped_res.turn, true, &clipped_redactor);
+        assert_eq!(clipped_res.turn.redacted_output_preview, None);
+        assert_eq!(clipped_res.turn.output_preview_redaction, None);
+
+        // Multi-line / newline-terminated known secrets are still redacted after control stripping.
+        let multiline_secret = "pem-line-one\npem-line-two\n";
+        let multiline_stream = Box::pin(futures::stream::iter(vec![
+            Ok(Update::Text(format!("banner {multiline_secret} PONG"))),
+            Ok(Update::Done {
+                stop_reason: "end_turn".into(),
+                prefix_attestation: Default::default(),
+            }),
+        ]));
+        let mut multiline_res = drain_stream(multiline_stream, rich).await;
+        let multiline_redactor = DiagnosticRedactor::new([multiline_secret.to_string()]);
+        attach_redacted_output_preview(&mut multiline_res.turn, true, &multiline_redactor);
+        let multiline_preview = multiline_res
+            .turn
+            .redacted_output_preview
+            .as_deref()
+            .expect("non-truncated preview should be present");
+        assert!(!multiline_preview.contains("pem-line-one"));
+        assert!(!multiline_preview.contains("pem-line-two"));
     }
 }

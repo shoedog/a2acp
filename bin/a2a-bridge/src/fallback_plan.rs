@@ -311,16 +311,16 @@ struct SmokeTurn {
     stop_reason: Option<String>,
     exact_pong: bool,
     text_bytes: u64,
-    #[serde(default, rename = "text_chunk_count")]
-    _text_chunk_count: Option<u64>,
-    #[serde(default, rename = "final_answer_chunk_count")]
-    _final_answer_chunk_count: Option<u64>,
-    #[serde(default, rename = "contains_pong")]
-    _contains_pong: Option<bool>,
-    #[serde(default, rename = "redacted_output_preview")]
-    _redacted_output_preview: Option<String>,
-    #[serde(default, rename = "output_preview_redaction")]
-    _output_preview_redaction: Option<String>,
+    #[serde(default)]
+    text_chunk_count: Option<u64>,
+    #[serde(default)]
+    final_answer_chunk_count: Option<u64>,
+    #[serde(default)]
+    contains_pong: Option<bool>,
+    #[serde(default)]
+    redacted_output_preview: Option<String>,
+    #[serde(default)]
+    output_preview_redaction: Option<String>,
     tool_event_count: u64,
     permission_update_count: u64,
     #[serde(default)]
@@ -821,6 +821,11 @@ fn parse_smoke_source(bytes: &[u8]) -> Result<NormalizedSource, BoxError> {
             || source.turn.exact_pong
             || source.turn.stop_reason.is_some()
             || source.turn.text_bytes != 0
+            || source.turn.text_chunk_count.is_some()
+            || source.turn.final_answer_chunk_count.is_some()
+            || source.turn.contains_pong.is_some()
+            || source.turn.redacted_output_preview.is_some()
+            || source.turn.output_preview_redaction.is_some()
             || source.turn.tool_event_count != 0
             || source.turn.permission_update_count != 0
             || source.turn.usage.is_some())

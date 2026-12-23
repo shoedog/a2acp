@@ -53,56 +53,78 @@ pub fn aggregate(results: Vec<VerifyResult>) -> VerifyVerdict {
     }
 }
 
-/// PURE. Clamp captured output to ~`max` bytes, keeping the HEAD (early context: which command, the
-/// first errors) AND the TAIL (where a failing command's failure list + summary live). When the
-/// dropped middle contains multi-binary test runner failure lines (e.g. `cargo test --workspace`,
-/// `cargo nextest`, `pytest`, `go test`, `jest`/`vitest`), extract a bounded failure summary so
-/// failing test names in early binaries are never lost (#223).
+fn floor_char_boundary(s: &str, mut index: usize) -> usize {
+    index = index.min(s.len());
+    while index > 0 && !s.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_char_boundary(s: &str, mut index: usize) -> usize {
+    index = index.min(s.len());
+    while index < s.len() && !s.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
+/// PURE. Clamp captured output to `<= max` bytes (for tiny `max < 256`, preserves the legacy
+/// `head + tail = max` content split plus the short truncation marker). Keeps the HEAD (early
+/// context: which command, the first errors) AND the TAIL (where a failing command's failure list
+/// and summary live). When the dropped middle contains multi-binary test runner failure lines
+/// (e.g. `cargo test --workspace`, `cargo nextest`, `pytest`, `go test`, `jest`/`vitest`),
+/// extracts a bounded failure summary so failing test names in early binaries are never lost
+/// (#223).
 pub fn truncate_output(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }
-    let head = max / 4;
-    let tail = max - head;
-    let mut h = head;
-    while h > 0 && !s.is_char_boundary(h) {
-        h -= 1;
+    let max_digits = s.len().to_string().len();
+    let plain_overhead = "\n…[truncated  bytes]…\n".len() + max_digits;
+    let extract_overhead = "\n…[truncated  bytes; extracted middle failures]…\n".len()
+        + max_digits
+        + "\n…[end extracted failures]…\n".len();
+    if max >= 256 && max > extract_overhead + 64 {
+        let avail = max - extract_overhead;
+        let extract_budget = (avail / 3).min(4096);
+        let kept_budget = avail - extract_budget;
+        let ah = floor_char_boundary(s, kept_budget / 4);
+        let at =
+            ceil_char_boundary(s, s.len().saturating_sub(kept_budget - kept_budget / 4)).max(ah);
+        // Expand scan window to complete lines intersecting the cut boundaries so a failure
+        // headline split across `ah` or `at` is never missed, and every dropped byte in
+        // `[ah..at]` is scanned.
+        let scan_start = if ah > 0 && s.as_bytes()[ah - 1] != b'\n' {
+            s[..ah].rfind('\n').map_or(0, |pos| pos + 1)
+        } else {
+            ah
+        };
+        let scan_end = if at < s.len() && s.as_bytes()[at] != b'\n' {
+            s[at..].find('\n').map_or(s.len(), |off| at + off)
+        } else {
+            at
+        };
+        let extracted = extract_middle_failure_lines(&s[scan_start..scan_end], extract_budget);
+        if !extracted.is_empty() {
+            return format!(
+                "{}\n…[truncated {} bytes; extracted middle failures]…\n{}\n…[end extracted failures]…\n{}",
+                &s[..ah],
+                at.saturating_sub(ah),
+                extracted,
+                &s[at..]
+            );
+        }
     }
-    let mut t = s.len() - tail;
-    while t < s.len() && !s.is_char_boundary(t) {
-        t += 1;
-    }
-    let middle = &s[h..t];
-    let extract_budget = if max >= 256 { (max / 3).min(4096) } else { 0 };
-    let extracted = if extract_budget > 0 {
-        extract_middle_failure_lines(middle, extract_budget)
+
+    let plain_content = if max >= 256 && max > plain_overhead {
+        max - plain_overhead
     } else {
-        String::new()
+        max
     };
-    if extracted.is_empty() {
-        format!("{}\n…[truncated {} bytes]…\n{}", &s[..h], t - h, &s[t..])
-    } else {
-        // Reserve room for the extracted failure block inside `max` so the caller's byte budget
-        // (e.g. fix-turn repair prompts) is not exceeded by multi-KiB extracted sections.
-        let remaining = max.saturating_sub(extracted.len());
-        let adj_head = (remaining / 4).min(h);
-        let adj_tail = remaining.saturating_sub(adj_head).min(s.len() - t);
-        let mut ah = adj_head;
-        while ah > 0 && !s.is_char_boundary(ah) {
-            ah -= 1;
-        }
-        let mut at = s.len() - adj_tail;
-        while at < s.len() && !s.is_char_boundary(at) {
-            at += 1;
-        }
-        format!(
-            "{}\n…[truncated {} bytes; extracted middle failures]…\n{}\n…[end extracted failures]…\n{}",
-            &s[..ah],
-            at.saturating_sub(ah),
-            extracted,
-            &s[at..]
-        )
-    }
+    let h = floor_char_boundary(s, plain_content / 4);
+    let t = ceil_char_boundary(s, s.len().saturating_sub(plain_content - plain_content / 4)).max(h);
+    format!("{}\n…[truncated {} bytes]…\n{}", &s[..h], t - h, &s[t..])
 }
 
 fn is_primary_failure_headline(trimmed: &str) -> bool {
@@ -143,8 +165,17 @@ fn clip_failure_line(line: &str, max_line_bytes: usize) -> String {
 
 fn extract_middle_failure_lines(middle: &str, max_bytes: usize) -> String {
     const MAX_LINE_BYTES: usize = 200;
+    if max_bytes == 0 {
+        return String::new();
+    }
+    // Keep individual clipped lines well within `max_bytes` so tight budgets can still fit
+    // multiple primary headlines rather than dropping every line over `max_bytes`.
+    let line_cap = MAX_LINE_BYTES.min(max_bytes).min((max_bytes / 2).max(80));
+    let primary_cap = max_bytes.saturating_mul(2);
     let mut primary = Vec::new();
+    let mut primary_bytes: usize = 0;
     let mut secondary = Vec::new();
+    let mut secondary_bytes: usize = 0;
     let mut in_failures_list = false;
     let mut panic_context_remaining: usize = 0;
 
@@ -152,11 +183,19 @@ fn extract_middle_failure_lines(middle: &str, max_bytes: usize) -> String {
         let trimmed = line.trim();
 
         if is_primary_failure_headline(trimmed) {
-            primary.push(clip_failure_line(line, MAX_LINE_BYTES));
+            if primary_bytes < primary_cap {
+                let clipped = clip_failure_line(line, line_cap);
+                primary_bytes = primary_bytes.saturating_add(clipped.len() + 1);
+                primary.push(clipped);
+            }
             in_failures_list = false;
             panic_context_remaining = 0;
         } else if is_secondary_failure_header(trimmed) {
-            secondary.push(clip_failure_line(line, MAX_LINE_BYTES));
+            if secondary_bytes < max_bytes {
+                let clipped = clip_failure_line(line, line_cap);
+                secondary_bytes = secondary_bytes.saturating_add(clipped.len() + 1);
+                secondary.push(clipped);
+            }
             if trimmed == "failures:" {
                 in_failures_list = true;
                 panic_context_remaining = 0;
@@ -170,13 +209,17 @@ fn extract_middle_failure_lines(middle: &str, max_bytes: usize) -> String {
         } else if in_failures_list {
             if trimmed.is_empty() || trimmed.starts_with("test result:") {
                 in_failures_list = false;
-            } else {
-                primary.push(clip_failure_line(line, MAX_LINE_BYTES));
+            } else if primary_bytes < primary_cap {
+                let clipped = clip_failure_line(line, line_cap);
+                primary_bytes = primary_bytes.saturating_add(clipped.len() + 1);
+                primary.push(clipped);
             }
         } else if panic_context_remaining > 0 {
             panic_context_remaining -= 1;
-            if is_panic_detail(trimmed) {
-                secondary.push(clip_failure_line(line, MAX_LINE_BYTES));
+            if is_panic_detail(trimmed) && secondary_bytes < max_bytes {
+                let clipped = clip_failure_line(line, line_cap);
+                secondary_bytes = secondary_bytes.saturating_add(clipped.len() + 1);
+                secondary.push(clipped);
             }
         }
     }
@@ -1454,8 +1497,50 @@ mod tests {
             out.contains("test second::later_binary_failure ... FAILED"),
             "{out}"
         );
-        // Total output remains bounded near `max` (only marker lines exceed `max`).
-        assert!(out.len() <= 1024 + 128, "len={} out={out}", out.len());
+        assert!(out.len() <= 1024, "len={} out={out}", out.len());
+
+        // ERROR noise in the middle must never cause a real failure inside the former tail band
+        // `[t..at]` to be dropped unscanned, and small budgets still preserve failure headlines.
+        let mut noisy = "HEADER\n".repeat(40);
+        for i in 0..40 {
+            noisy.push_str(&format!(
+                "ERROR noisy log entry {i:03} from background worker\n"
+            ));
+        }
+        noisy.push_str(&"ok padding line\n".repeat(30));
+        noisy.push_str("test late_band::must_not_disappear ... FAILED\n");
+        noisy.push_str(&"tail passing line\n".repeat(32));
+        let noisy_out = truncate_output(&noisy, 1024);
+        assert!(
+            noisy_out.len() <= 1024,
+            "len={} out={noisy_out}",
+            noisy_out.len()
+        );
+        assert!(
+            noisy_out.contains("test late_band::must_not_disappear ... FAILED"),
+            "{noisy_out}"
+        );
+
+        let mut tiny_budget_log = "H\n".repeat(50);
+        tiny_budget_log.push_str(&format!(
+            "FAILED tests/test_tiny.py::test_case - {}\n",
+            "x".repeat(160)
+        ));
+        tiny_budget_log.push_str(&"T\n".repeat(150));
+        let tiny_out = truncate_output(&tiny_budget_log, 300);
+        assert!(
+            tiny_out.len() <= 300,
+            "len={} out={tiny_out}",
+            tiny_out.len()
+        );
+        assert!(
+            tiny_out.contains("FAILED tests/test_tiny.py::test_case"),
+            "{tiny_out}"
+        );
+
+        // Plain truncation at realistic budgets (>= 256) also obeys strict `<= max`.
+        let plain_log = "passing line\n".repeat(100);
+        assert!(truncate_output(&plain_log, 300).len() <= 300);
     }
 
     #[test]

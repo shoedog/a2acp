@@ -262,11 +262,23 @@ impl DiagnosticRedactor {
         self
     }
 
-    fn normalize_known_values(mut known_values: Vec<String>) -> Vec<String> {
-        known_values
-            .sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
-        known_values.dedup();
-        known_values
+    fn normalize_known_values(known_values: Vec<String>) -> Vec<String> {
+        let mut expanded = Vec::with_capacity(known_values.len() * 2);
+        for value in known_values {
+            let stripped: String = value
+                .chars()
+                .filter(|ch| *ch == '\t' || !ch.is_control())
+                .collect();
+            if !stripped.is_empty() && stripped != value {
+                expanded.push(stripped);
+            }
+            if !value.is_empty() {
+                expanded.push(value);
+            }
+        }
+        expanded.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+        expanded.dedup();
+        expanded
     }
 
     pub fn with_home_dir(mut self, home_dir: impl Into<String>) -> Self {
@@ -290,12 +302,6 @@ impl DiagnosticRedactor {
     /// a tagged redacted value; a partially rewritten identifier is never exposed.
     pub fn sanitize_diagnostic_id(&self, value: String) -> RedactedDiagnosticId {
         self.sanitize_id(value)
-    }
-
-    /// Longest bridge-known secret byte length, used by bounded preview callers to avoid
-    /// slicing a known credential across a raw capture cutoff before redaction.
-    pub fn max_known_value_bytes(&self) -> usize {
-        self.known_values.iter().map(String::len).max().unwrap_or(0)
     }
 
     fn contains_known_value(&self, value: &str) -> bool {
