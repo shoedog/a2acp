@@ -1304,15 +1304,85 @@ async fn settle_materialized_workflow_checkouts(
     }
 }
 
+/// Maximum time `settle_error_before_yield!` waits for post-deadline checkout
+/// preservation or settlement when a sibling's custody lock is contended.
+const POST_DEADLINE_CUSTODY_BOUND_MS: u64 = 5_000;
+
+/// Settle every owner recorded by the workflow cleanup tracker concurrently,
+/// bounded on `schedule` so a single contended custody lock cannot block other
+/// siblings or hang error emission after a cleanup deadline.
+async fn settle_materialized_workflow_checkouts_bounded(
+    cleanup_tracker: &WorkflowCleanupTracker,
+    checkout_outcome: WorkflowCheckoutOutcomeV1,
+    schedule: &AttemptScheduleV1,
+    started_ms: u64,
+    bound_ms: u64,
+) {
+    let mut pending = FuturesUnordered::new();
+    let mut active_nodes = HashSet::new();
+    for (checkout_node, owner) in cleanup_tracker.materialized_checkouts() {
+        active_nodes.insert(checkout_node.clone());
+        pending.push(async move {
+            let settled = owner
+                .backend
+                .settle_workflow_checkout_v1(&owner.session, checkout_outcome)
+                .await;
+            (checkout_node, owner.session, settled)
+        });
+    }
+    if pending.is_empty() {
+        return;
+    }
+    let due_ms = schedule
+        .observe(started_ms, u64::MAX)
+        .elapsed_ms
+        .saturating_add(bound_ms);
+    while !pending.is_empty() {
+        tokio::select! {
+            biased;
+            done = pending.next() => {
+                let Some((checkout_node, session, settled)) = done else {
+                    break;
+                };
+                active_nodes.remove(&checkout_node);
+                match &settled {
+                    CheckoutSettlementV1::NoCheckoutUnderCustody => {}
+                    settled => tracing::info!(
+                        node = checkout_node.as_str(),
+                        session = session.as_str(),
+                        ?checkout_outcome,
+                        ?settled,
+                        "R2f1b workflow-level checkout disposition settled"
+                    ),
+                }
+            }
+            _ = wait_for_attempt_offset_v1(schedule, started_ms, due_ms) => {
+                tracing::warn!(
+                    remaining_nodes = ?active_nodes.iter().map(|n| n.as_str()).collect::<Vec<_>>(),
+                    bound_ms,
+                    "bounded workflow checkout settlement expired while custody lock remained pending"
+                );
+                break;
+            }
+        }
+    }
+}
+
 /// Transfer cleanup-deadline custody for every in-flight materialized checkout and
 /// cancel `post_transfer_terminalizers` **only** for siblings whose transfer was
 /// confirmed by `scheduler_cleanup_record_v1`.
+///
+/// Checkout preservation runs concurrently across siblings and is bounded on
+/// `schedule` so one contended custody lock cannot block another sibling from
+/// transferring or hang error emission.
 ///
 /// Returns `(confirmed_transferred_nodes, had_untransferred_node, first_error)`.
 #[allow(clippy::too_many_arguments)]
 async fn transfer_cleanup_deadline_for_nodes(
     cleanup_tracker: &WorkflowCleanupTracker,
     cleanup_clock: &dyn bridge_core::attempt_activity::MonotonicClock,
+    schedule: &AttemptScheduleV1,
+    started_ms: u64,
     node_cancels: &BTreeMap<NodeId, CancellationToken>,
     post_transfer_terminalizers: &BTreeMap<NodeId, CancellationToken>,
     retained_cleanup_transfers: &mut Vec<
@@ -1322,25 +1392,72 @@ async fn transfer_cleanup_deadline_for_nodes(
     deadline: u64,
     log_declined: bool,
 ) -> (HashSet<NodeId>, bool, Option<BridgeError>) {
+    use ep::WorktreePreservationDispositionV1 as Preservation;
+
+    let eligible: Vec<_> = cleanup_tracker
+        .materialized_checkouts()
+        .into_iter()
+        .filter(|(node, _)| node_cancels.contains_key(node))
+        .collect();
+    let mut dispositions: HashMap<NodeId, Preservation> = HashMap::with_capacity(eligible.len());
+    {
+        let mut preserving = FuturesUnordered::new();
+        for (node, owner) in &eligible {
+            let node = node.clone();
+            let owner = owner.clone();
+            preserving.push(async move {
+                let disposition = match owner
+                    .backend
+                    .preserve_checkout_v1(
+                        &owner.session,
+                        CheckoutPreservationReasonV1::Cancellation,
+                    )
+                    .await
+                {
+                    CheckoutPreservationV1::NoCheckoutUnderCustody => Preservation::NotNeeded,
+                    CheckoutPreservationV1::Preserved => Preservation::Preserved,
+                    _ => Preservation::Unknown,
+                };
+                (node, disposition)
+            });
+        }
+        let preserve_due_ms = schedule
+            .observe(started_ms, u64::MAX)
+            .elapsed_ms
+            .saturating_add(POST_DEADLINE_CUSTODY_BOUND_MS);
+        while !preserving.is_empty() {
+            tokio::select! {
+                biased;
+                done = preserving.next() => {
+                    let Some((node, disposition)) = done else {
+                        break;
+                    };
+                    dispositions.insert(node, disposition);
+                }
+                _ = wait_for_attempt_offset_v1(schedule, started_ms, preserve_due_ms) => {
+                    let stalled: Vec<_> = eligible
+                        .iter()
+                        .filter(|(node, _)| !dispositions.contains_key(node))
+                        .map(|(node, _)| node.as_str())
+                        .collect();
+                    tracing::warn!(
+                        stalled_nodes = ?stalled,
+                        bound_ms = POST_DEADLINE_CUSTODY_BOUND_MS,
+                        "checkout preservation bound expired during cleanup-deadline transfer; recording Unknown"
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
     let now = cleanup_clock.elapsed_ms();
     let mut transferred_nodes = HashSet::new();
     let mut represented_nodes = HashSet::new();
     let mut first_error = None;
-    for (node, owner) in cleanup_tracker.materialized_checkouts() {
-        if !node_cancels.contains_key(&node) {
-            continue;
-        }
+    for (node, owner) in eligible {
         represented_nodes.insert(node.clone());
-        use ep::WorktreePreservationDispositionV1 as Preservation;
-        let disposition = match owner
-            .backend
-            .preserve_checkout_v1(&owner.session, CheckoutPreservationReasonV1::Cancellation)
-            .await
-        {
-            CheckoutPreservationV1::NoCheckoutUnderCustody => Preservation::NotNeeded,
-            CheckoutPreservationV1::Preserved => Preservation::Preserved,
-            _ => Preservation::Unknown,
-        };
+        let disposition = dispositions.remove(&node).unwrap_or(Preservation::Unknown);
         let transfer = match owner.backend.transfer_cleanup_deadline_v1(
             &owner.session,
             BoundedRecoveryReasonV1::new("workflow cleanup deadline")
@@ -8033,6 +8150,8 @@ impl WorkflowExecutor {
                                             transfer_cleanup_deadline_for_nodes(
                                                 cleanup_tracker.as_ref(),
                                                 cleanup_clock.as_ref(),
+                                                &scheduler_schedule,
+                                                scheduler_started_ms,
                                                 &node_cancels,
                                                 &post_transfer_terminalizers,
                                                 &mut retained_cleanup_transfers,
@@ -8084,9 +8203,12 @@ impl WorkflowExecutor {
                             }
                         }
                     }
-                    settle_materialized_workflow_checkouts(
+                    settle_materialized_workflow_checkouts_bounded(
                         cleanup_tracker.as_ref(),
                         terminal_error_checkout_outcome(cancel.is_cancelled()),
+                        &scheduler_schedule,
+                        scheduler_started_ms,
+                        POST_DEADLINE_CUSTODY_BOUND_MS,
                     )
                     .await;
                     // Keep the refusal observable even when a later error aborts the drain.
@@ -8372,6 +8494,8 @@ impl WorkflowExecutor {
                                 transfer_cleanup_deadline_for_nodes(
                                     cleanup_tracker.as_ref(),
                                     cleanup_clock.as_ref(),
+                                    &scheduler_schedule,
+                                    scheduler_started_ms,
                                     &node_cancels,
                                     &post_transfer_terminalizers,
                                     &mut retained_cleanup_transfers,
@@ -19520,6 +19644,8 @@ mod tests {
                     both_entered: tokio::sync::Notify,
                     cancels_started: AtomicUsize,
                     both_cancelling: tokio::sync::Notify,
+                    block_alpha_preserve: AtomicBool,
+                    alpha_preserve_started: tokio::sync::Notify,
                     alpha_cancel_dropped: Arc<AtomicBool>,
                     beta_cancel_dropped: Arc<AtomicBool>,
                     alpha_still_pending_at_settle: AtomicBool,
@@ -19596,6 +19722,21 @@ mod tests {
                         futures::future::pending::<()>().await;
                         Ok(())
                     }
+                    async fn preserve_checkout_v1(
+                        &self,
+                        session: &SessionId,
+                        _reason: CheckoutPreservationReasonV1,
+                    ) -> CheckoutPreservationV1 {
+                        if session.as_str().contains("-alpha-")
+                            && self.block_alpha_preserve.load(Ordering::SeqCst)
+                        {
+                            // Simulate a contended custody lock on alpha: must not block
+                            // beta's preservation/transfer or hang StoreFailure emission.
+                            self.alpha_preserve_started.notify_one();
+                            futures::future::pending::<()>().await;
+                        }
+                        CheckoutPreservationV1::Preserved
+                    }
                     fn resource_flight_v1(&self) -> Result<BackendResourceFlightV1, BridgeError> {
                         Ok(BackendResourceFlightV1::ProtectedV3)
                     }
@@ -19625,16 +19766,20 @@ mod tests {
                                 self.beta_cancel_dropped.load(Ordering::SeqCst),
                                 Ordering::SeqCst,
                             );
-                            // Verify beta's transfer was confirmed and its flight still exists.
-                            let confirmed = self
+                            // Prove beta's `CleanupDeadlineTransferV1` guard is still live
+                            // in `retained_cleanup_transfers` (Arc strong_count >= 2: one in
+                            // `beta_harness.flight`, one in the retained transfer guard).
+                            let guard_live = self
                                 .beta_harness
                                 .flight
                                 .lock()
                                 .unwrap()
                                 .as_ref()
-                                .is_some_and(|(_, transferred, _)| *transferred);
+                                .is_some_and(|(flight, transferred, _)| {
+                                    *transferred && Arc::strong_count(flight) >= 2
+                                });
                             self.beta_guard_live_at_settle
-                                .store(confirmed, Ordering::SeqCst);
+                                .store(guard_live, Ordering::SeqCst);
                         }
                         self.settlements
                             .lock()
@@ -19659,6 +19804,8 @@ mod tests {
                     both_entered: tokio::sync::Notify::new(),
                     cancels_started: AtomicUsize::new(0),
                     both_cancelling: tokio::sync::Notify::new(),
+                    block_alpha_preserve: AtomicBool::new(false),
+                    alpha_preserve_started: tokio::sync::Notify::new(),
                     alpha_cancel_dropped: Arc::new(AtomicBool::new(false)),
                     beta_cancel_dropped: Arc::new(AtomicBool::new(false)),
                     alpha_still_pending_at_settle: AtomicBool::new(false),
@@ -19751,12 +19898,21 @@ mod tests {
                 soon(backend.both_entered.notified()).await;
                 ready.notify_waiters();
                 soon(backend.both_cancelling.notified()).await;
+                backend.block_alpha_preserve.store(true, Ordering::SeqCst);
 
                 tokio::time::advance(std::time::Duration::from_millis(59_999)).await;
                 tokio::task::yield_now().await;
                 assert!(!task.is_finished(), "must wait until cleanup deadline");
 
                 tokio::time::advance(std::time::Duration::from_millis(1)).await;
+                // Wait until alpha's contended `preserve_checkout_v1` is actually parked,
+                // then advance past `POST_DEADLINE_CUSTODY_BOUND_MS` so alpha times out to
+                // `Unknown` while beta completes preservation and confirms transfer.
+                soon(backend.alpha_preserve_started.notified()).await;
+                tokio::time::advance(std::time::Duration::from_millis(
+                    POST_DEADLINE_CUSTODY_BOUND_MS,
+                ))
+                .await;
                 let events = soon(task).await.unwrap();
                 assert!(
                     matches!(events.last(), Some(Err(BridgeError::StoreFailure))),
