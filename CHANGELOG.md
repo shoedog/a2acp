@@ -7,6 +7,30 @@ release (see [`docs/adr/`](docs/adr/) for the full architectural record).
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-23
+
+### Added
+
+- Added MCP surface parity for warm-context `fork_from`, cross-provider
+  `handoff_from`, and read-only `handoff_preview` on `a2a-bridge mcp` (9 tools
+  total), with dedicated `"mcp"` transcript isolation, verbatim handoff seed
+  framing, unified pre-prompt attempt settlement, and tightened `continue`
+  argument validation (#293).
+
+### Changed
+
+- Upgraded pinned `a2a-lf` protocol SDK from `0.3.0` to `0.4.4` (#294).
+
+### Fixed
+
+- Hardened `FileConfigSource::watch()` for macOS FSEvents (`Flag::Rescan`,
+  `IN_CLOSE_WRITE`, and permission/ownership metadata recovery), startup-byte
+  deduplication with unconditional startup reconciliation, and bounded
+  clock-capped trailing-edge debounce with `carry_signal` and zero-budget
+  protection, stabilizing `governance_served.rs` on macOS (#294).
+- Ensured `a2a-bridge mcp` triggers clean coordinator shutdown on stdout
+  `BrokenPipe` write/flush errors (#293).
+
 ## [0.5.2] - 2026-12-23
 
 ### Added
