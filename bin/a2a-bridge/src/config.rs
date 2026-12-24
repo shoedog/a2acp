@@ -3125,6 +3125,46 @@ fn is_relevant_config_event(ev: &notify::Event, filter_name: Option<&std::ffi::O
     }
 }
 
+async fn wait_quiet_debounce(
+    raw_rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+    debounce: std::time::Duration,
+    max_wait: std::time::Duration,
+) {
+    let max_deadline = tokio::time::Instant::now() + max_wait;
+    let mut deadline = (tokio::time::Instant::now() + debounce).min(max_deadline);
+    loop {
+        let now = tokio::time::Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        if remaining.is_zero() {
+            if now < max_deadline && raw_rx.try_recv().is_ok() {
+                while raw_rx.try_recv().is_ok() {}
+                deadline = (tokio::time::Instant::now() + debounce).min(max_deadline);
+                continue;
+            }
+            break;
+        }
+        match tokio::time::timeout(remaining, raw_rx.recv()).await {
+            Ok(Some(())) => {
+                while raw_rx.try_recv().is_ok() {}
+                deadline = (tokio::time::Instant::now() + debounce).min(max_deadline);
+            }
+            Ok(None) => {
+                tokio::time::sleep_until(deadline).await;
+                break;
+            }
+            Err(_) => {
+                let now = tokio::time::Instant::now();
+                if now < max_deadline && raw_rx.try_recv().is_ok() {
+                    while raw_rx.try_recv().is_ok() {}
+                    deadline = (tokio::time::Instant::now() + debounce).min(max_deadline);
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl bridge_core::ports::ConfigSource for FileConfigSource {
     async fn load(&self) -> Result<RegistrySnapshot, bridge_core::error::BridgeError> {
@@ -3219,26 +3259,12 @@ impl bridge_core::ports::ConfigSource for FileConfigSource {
                 }
                 // (b) Trailing-edge debounce: wait for 200 ms of quiet (capped at 2 s) so a
                 // burst of events or a save straddling the startup window settles before reading.
-                let debounce = std::time::Duration::from_millis(200);
-                let max_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-                let mut deadline = tokio::time::Instant::now() + debounce;
-                loop {
-                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    match tokio::time::timeout(remaining, raw_rx.recv()).await {
-                        Ok(Some(())) => {
-                            deadline = (tokio::time::Instant::now() + debounce).min(max_deadline);
-                        }
-                        Ok(None) => {
-                            tokio::time::sleep_until(deadline).await;
-                            break;
-                        }
-                        Err(_) => break,
-                    }
-                }
-                while raw_rx.try_recv().is_ok() {}
+                wait_quiet_debounce(
+                    &mut raw_rx,
+                    std::time::Duration::from_millis(200),
+                    std::time::Duration::from_secs(2),
+                )
+                .await;
 
                 // Re-load by PATH (not inode) so we pick up the freshly-renamed file, and skip
                 // unchanged bytes (e.g. stale pre-startup FSEvents, rescans, or split events).
@@ -4805,6 +4831,55 @@ addr="127.0.0.1:8080"
             .expect("permission restore (chmod 0644) must trigger reload without a second write")
             .expect("stream not ended");
         assert_eq!(snap.default.as_str(), "kiro");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_quiet_debounce_extends_on_timeout_boundary_event_and_honors_cap() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let debounce = std::time::Duration::from_millis(200);
+        let max_wait = std::time::Duration::from_millis(500);
+
+        let started = tokio::time::Instant::now();
+        let mut fut = Box::pin(wait_quiet_debounce(&mut rx, debounce, max_wait));
+
+        // Poll once at t = 0 to arm the initial 200 ms timer, then advance the paused clock to
+        // the exact 200 ms boundary and queue an event before polling `fut` again. The timeout
+        // expires with a pending signal in `rx`, so `wait_quiet_debounce` must extend by 200 ms.
+        assert!(futures::poll!(&mut fut).is_pending());
+        tokio::time::advance(debounce).await;
+        tx.send(()).unwrap();
+        assert!(
+            futures::poll!(&mut fut).is_pending(),
+            "boundary event must extend quiet window instead of finishing"
+        );
+        // Let the extended 200 ms quiet window elapse without further events -> finishes at 400 ms.
+        (&mut fut).await;
+        drop(fut);
+        assert_eq!(
+            started.elapsed(),
+            std::time::Duration::from_millis(400),
+            "boundary event must extend quiet window by a full 200 ms"
+        );
+
+        // Verify the max_wait cap bounds continuous boundary events without discarding trailing signals.
+        let started2 = tokio::time::Instant::now();
+        let mut fut2 = Box::pin(wait_quiet_debounce(&mut rx, debounce, max_wait));
+        let mut completed = false;
+        for _ in 0..4 {
+            tokio::select! {
+                _ = &mut fut2 => {
+                    completed = true;
+                    break;
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(150)) => {
+                    tx.send(()).unwrap();
+                }
+            }
+        }
+        if !completed {
+            (&mut fut2).await;
+        }
+        assert_eq!(started2.elapsed(), max_wait);
     }
 
     // -----------------------------------------------------------------------
