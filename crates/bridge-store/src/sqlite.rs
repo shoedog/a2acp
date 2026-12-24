@@ -5846,8 +5846,8 @@ impl bridge_core::task_store::TaskStore for SqliteStore {
         ) = conn
             .query_row(
                 "SELECT COUNT(*),
-                    SUM(input_tokens),
-                    SUM(output_tokens),
+                    CASE WHEN COUNT(input_tokens) = COUNT(*) THEN SUM(input_tokens) ELSE NULL END,
+                    CASE WHEN COUNT(output_tokens) = COUNT(*) THEN SUM(output_tokens) ELSE NULL END,
                     SUM(thought_tokens),
                     SUM(cached_read_tokens),
                     SUM(cached_write_tokens),
@@ -22143,6 +22143,40 @@ mod tests {
         assert_eq!(agg.total_tokens, Some(321));
         assert_eq!(agg.input_tokens, None);
         assert_eq!(agg.output_tokens, Some(21));
+
+        // Adding a second turn with explicit input=0 must keep aggregate input_tokens=None
+        // because turn 1 omitted input_tokens (mixed completeness must not collapse to Some(0)).
+        let ctx2 = ctx_for("turn-zero", "ctx-p", "task-partial", 1);
+        reopened
+            .upsert_turn_finished(&sqlite_finished(ctx2.clone(), 200))
+            .await
+            .unwrap();
+        reopened
+            .finalize_turn_usage(&TurnLogFinalized {
+                ctx: ctx2,
+                finalization: TurnUsageFinalization::Usage(UsageSnapshot {
+                    terminal: Some(TerminalUsage {
+                        total_tokens: 21,
+                        input_tokens: Some(0),
+                        output_tokens: Some(21),
+                        thought_tokens: None,
+                        cached_read_tokens: None,
+                        cached_write_tokens: None,
+                    }),
+                    at_ms: 200,
+                    ..Default::default()
+                }),
+            })
+            .await
+            .unwrap();
+        let mixed = reopened
+            .turn_log_usage_for_task(&task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mixed.total_tokens, Some(342));
+        assert_eq!(mixed.input_tokens, None);
+        assert_eq!(mixed.output_tokens, Some(42));
     }
 
     #[tokio::test]

@@ -310,6 +310,12 @@ impl JsonRpcMessage for EvidenceAwarePromptRequest {
 /// of an otherwise ready fork.
 const FORK_RENAME_PUBLICATION_HEADROOM: std::time::Duration = std::time::Duration::from_millis(50);
 
+struct MintRenamePlan {
+    bound: Duration,
+    fork_cutoff: Option<tokio::time::Instant>,
+    use_set_title: bool,
+}
+
 fn deserialize_tolerant_usage<'de, D>(
     deserializer: D,
 ) -> Result<Option<agent_client_protocol::v1::schema::Usage>, D::Error>
@@ -3763,11 +3769,15 @@ impl AcpBackend {
         unavailable: &Arc<AtomicBool>,
         agent_id: AgentSessionId,
         key: &SessionId,
-        cutoff: tokio::time::Instant,
-        use_set_title: bool,
-        is_fork: bool,
+        plan: MintRenamePlan,
     ) {
+        let MintRenamePlan {
+            bound,
+            fork_cutoff,
+            use_set_title,
+        } = plan;
         let owner_key_fingerprint = AcpTraceEvent::owner_key_fingerprint(key.as_str());
+        let is_fork = fork_cutoff.is_some();
         let outcome = if use_set_title {
             let sent = {
                 // Same short, non-awaiting gate as prompt installation: once
@@ -3792,14 +3802,28 @@ impl AcpBackend {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                 };
-                (!unavailable.load(Ordering::SeqCst) && tokio::time::Instant::now() < cutoff)
-                    .then(|| cx.send_request(Self::set_session_title_request(agent_id, key)))
+                let now = tokio::time::Instant::now();
+                let response_cutoff = match fork_cutoff {
+                    Some(cutoff) if now < cutoff => Some(cutoff.min(now + bound)),
+                    Some(_) => None,
+                    None => Some(now + bound),
+                };
+                if unavailable.load(Ordering::SeqCst) {
+                    None
+                } else {
+                    response_cutoff.map(|cutoff| {
+                        (
+                            cx.send_request(Self::set_session_title_request(agent_id, key)),
+                            cutoff,
+                        )
+                    })
+                }
             };
             match sent {
                 None => AcpTraceEvent::SessionRenameSkipped {
                     owner_key_fingerprint,
                 },
-                Some(sent) => {
+                Some((sent, cutoff)) => {
                     Self::await_rename_response(
                         sent.block_task(),
                         unavailable,
@@ -3828,14 +3852,33 @@ impl AcpBackend {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                 };
-                (!unavailable.load(Ordering::SeqCst) && tokio::time::Instant::now() < cutoff)
-                    .then(|| cx.send_request(Self::rename_session_request(agent_id, key)))
+                // Sample `now` inside the dispatch gate immediately before enqueueing.
+                // Never shorten legacy `/rename` below its full `bound` on a fork: an
+                // early timeout could let late `/rename` chunks reach the first turn.
+                let now = tokio::time::Instant::now();
+                let response_cutoff = match fork_cutoff {
+                    Some(cutoff) if cutoff.saturating_duration_since(now) >= bound => {
+                        Some(now + bound)
+                    }
+                    Some(_) => None,
+                    None => Some(now + bound),
+                };
+                if unavailable.load(Ordering::SeqCst) {
+                    None
+                } else {
+                    response_cutoff.map(|cutoff| {
+                        (
+                            cx.send_request(Self::rename_session_request(agent_id, key)),
+                            cutoff,
+                        )
+                    })
+                }
             };
             match sent {
                 None => AcpTraceEvent::SessionRenameSkipped {
                     owner_key_fingerprint,
                 },
-                Some(sent) => {
+                Some((sent, cutoff)) => {
                     Self::await_rename_response(
                         sent.block_task(),
                         unavailable,
@@ -6851,36 +6894,29 @@ impl AcpBackend {
                         // here finds the id with `abandoned_mint`, as it would during
                         // any earlier step.
                         if let Some(bound) = rename_bound_for_mint {
-                            let is_fork = fork_deadline.is_some();
-                            let now = tokio::time::Instant::now();
-                            let effective_cutoff = match fork_deadline {
+                            let plan = match fork_deadline {
                                 Some(deadline) => deadline
                                     .checked_sub(FORK_RENAME_PUBLICATION_HEADROOM)
-                                    .filter(|cutoff| *cutoff > now)
-                                    .and_then(|cutoff| {
-                                        let remaining = cutoff.saturating_duration_since(now);
-                                        if !rename_uses_set_title_for_mint && remaining < bound {
-                                            // Never shorten legacy `/rename` below its full bound
-                                            // on a fork: an early timeout could let late `/rename`
-                                            // chunks reach the fork's first prompt.
-                                            None
-                                        } else {
-                                            Some(cutoff.min(now + bound))
-                                        }
+                                    .map(|cutoff| MintRenamePlan {
+                                        bound,
+                                        fork_cutoff: Some(cutoff),
+                                        use_set_title: rename_uses_set_title_for_mint,
                                     }),
-                                None => Some(now + bound),
+                                None => Some(MintRenamePlan {
+                                    bound,
+                                    fork_cutoff: None,
+                                    use_set_title: rename_uses_set_title_for_mint,
+                                }),
                             };
-                            match effective_cutoff {
-                                Some(cutoff) => {
+                            match plan {
+                                Some(plan) => {
                                     Self::rename_minted_session(
                                         &cx,
                                         &dispatch_gate_for_init,
                                         &unavailable_for_init,
                                         id.clone(),
                                         &key_for_mint,
-                                        cutoff,
-                                        rename_uses_set_title_for_mint,
-                                        is_fork,
+                                        plan,
                                     )
                                     .await;
                                 }

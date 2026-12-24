@@ -2399,6 +2399,8 @@ impl TaskStore for MemoryTaskStore {
         let mut total_tokens = None::<u64>;
         let mut input_tokens = None::<u64>;
         let mut output_tokens = None::<u64>;
+        let all_input_present = rows.iter().all(|row| row.input_tokens.is_some());
+        let all_output_present = rows.iter().all(|row| row.output_tokens.is_some());
         let mut thought_tokens = None::<u64>;
         let mut cached_read_tokens = None::<u64>;
         let mut cached_write_tokens = None::<u64>;
@@ -2417,11 +2419,15 @@ impl TaskStore for MemoryTaskStore {
             if let Some(v) = row_total {
                 total_tokens = Some(total_tokens.unwrap_or(0) + v);
             }
-            if let Some(v) = row.input_tokens {
-                input_tokens = Some(input_tokens.unwrap_or(0) + v);
+            if all_input_present {
+                if let Some(v) = row.input_tokens {
+                    input_tokens = Some(input_tokens.unwrap_or(0) + v);
+                }
             }
-            if let Some(v) = row.output_tokens {
-                output_tokens = Some(output_tokens.unwrap_or(0) + v);
+            if all_output_present {
+                if let Some(v) = row.output_tokens {
+                    output_tokens = Some(output_tokens.unwrap_or(0) + v);
+                }
             }
             if let Some(v) = row.thought_tokens {
                 thought_tokens = Some(thought_tokens.unwrap_or(0) + v);

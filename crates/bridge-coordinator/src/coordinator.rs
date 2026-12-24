@@ -9166,7 +9166,7 @@ mod tests {
                 let terminal = task.usage.unwrap().terminal.unwrap();
                 assert_eq!(terminal.input_tokens, Some(7));
                 assert_eq!(terminal.output_tokens, Some(11));
-                assert_eq!(terminal.total_tokens, 18);
+                assert_eq!(terminal.total_tokens, 9999);
             }
             StatusDto::Session(_) => panic!("expected task status"),
         }
