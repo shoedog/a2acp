@@ -2984,6 +2984,10 @@ pub struct FileConfigSource {
     path: std::path::PathBuf,
     // Outer None is the generic, staged entrance; Some(None) freezes uncapped serve.
     served_policy: Option<Option<[u8; 32]>>,
+    // Exact bytes already loaded into the live startup registry, when known.
+    initial_bytes: Option<Vec<u8>>,
+    #[cfg(test)]
+    on_failure: Option<tokio::sync::mpsc::UnboundedSender<()>>,
 }
 
 enum ReloadSnapshot {
@@ -2997,13 +3001,34 @@ impl FileConfigSource {
         Self {
             path: path.into(),
             served_policy: None,
+            initial_bytes: None,
+            #[cfg(test)]
+            on_failure: None,
         }
     }
 
-    pub fn served(path: impl Into<std::path::PathBuf>, policy: Option<[u8; 32]>) -> Self {
+    pub fn served(
+        path: impl Into<std::path::PathBuf>,
+        policy: Option<[u8; 32]>,
+        initial_bytes: Vec<u8>,
+    ) -> Self {
         let mut source = Self::new(path);
         source.served_policy = Some(policy);
+        source.initial_bytes = Some(initial_bytes);
         source
+    }
+
+    #[cfg(test)]
+    fn with_initial_bytes(path: impl Into<std::path::PathBuf>, initial_bytes: Vec<u8>) -> Self {
+        let mut source = Self::new(path);
+        source.initial_bytes = Some(initial_bytes);
+        source
+    }
+
+    #[cfg(test)]
+    fn with_failure_signal(mut self, tx: tokio::sync::mpsc::UnboundedSender<()>) -> Self {
+        self.on_failure = Some(tx);
+        self
     }
 
     fn admit_snapshot(
@@ -3030,14 +3055,23 @@ impl FileConfigSource {
         }
     }
 
+    #[cfg(test)]
     async fn try_load_policy(
         path: &std::path::Path,
         frozen: Option<Option<[u8; 32]>>,
     ) -> ReloadSnapshot {
-        let Ok(raw) = tokio::fs::read_to_string(path).await else {
+        let raw_bytes = tokio::fs::read(path).await.ok();
+        Self::try_load_policy_bytes(raw_bytes.as_deref(), frozen)
+    }
+
+    fn try_load_policy_bytes(
+        raw_bytes: Option<&[u8]>,
+        frozen: Option<Option<[u8; 32]>>,
+    ) -> ReloadSnapshot {
+        let Some(raw) = raw_bytes.and_then(|bytes| std::str::from_utf8(bytes).ok()) else {
             return ReloadSnapshot::Failed;
         };
-        let cfg = match RegistryConfig::parse(&raw) {
+        let cfg = match RegistryConfig::parse(raw) {
             Ok(cfg) => cfg,
             Err(error) => {
                 tracing::error!(%error, "config reload refused; retaining last-good configuration");
@@ -3058,6 +3092,131 @@ impl FileConfigSource {
             }
         }
     }
+}
+
+fn is_relevant_config_event(ev: &notify::Event, filter_name: Option<&std::ffi::OsStr>) -> bool {
+    // Under parallel macOS FSEvents load, fseventsd may coalesce/drop events and emit
+    // `Flag::Rescan` with `[parent_dir]` in `ev.paths`. Never drop rescan signals based on path.
+    if ev.need_rescan() {
+        return true;
+    }
+    // Ignore read/open access noise and non-permission metadata (e.g. Spotlight/xattr/atime),
+    // while keeping `Access(Close(Write))` (Linux IN_CLOSE_WRITE) and permission/ownership
+    // metadata changes (`chmod`/`chown` recovery) so byte comparison suppresses redundant reloads.
+    if matches!(
+        ev.kind,
+        notify::EventKind::Access(
+            notify::event::AccessKind::Open(_)
+                | notify::event::AccessKind::Read
+                | notify::event::AccessKind::Close(
+                    notify::event::AccessMode::Read | notify::event::AccessMode::Execute
+                )
+        ) | notify::EventKind::Modify(notify::event::ModifyKind::Metadata(
+            notify::event::MetadataKind::Extended
+                | notify::event::MetadataKind::Other
+                | notify::event::MetadataKind::AccessTime
+        ))
+    ) {
+        return false;
+    }
+    match filter_name {
+        Some(name) => ev.paths.is_empty() || ev.paths.iter().any(|p| p.file_name() == Some(name)),
+        None => true,
+    }
+}
+
+/// Wait for `debounce` of quiet on `raw_rx`, bounded by `max_wait`.
+///
+/// Returns `true` if a signal was consumed right as the clock crossed `max_wait` and must be
+/// carried into the next reload pass rather than dropped.
+async fn wait_quiet_debounce(
+    raw_rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+    debounce: std::time::Duration,
+    max_wait: std::time::Duration,
+) -> bool {
+    wait_quiet_debounce_with_clock(raw_rx, debounce, max_wait, tokio::time::Instant::now).await
+}
+
+async fn wait_quiet_debounce_with_clock(
+    raw_rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+    debounce: std::time::Duration,
+    max_wait: std::time::Duration,
+    mut now_fn: impl FnMut() -> tokio::time::Instant,
+) -> bool {
+    use std::future::Future;
+
+    if debounce.is_zero() || max_wait.is_zero() {
+        return false;
+    }
+    let start = now_fn();
+    let max_deadline = start + max_wait;
+    let mut deadline = (start + debounce).min(max_deadline);
+
+    let max_sleep = tokio::time::sleep_until(max_deadline);
+    tokio::pin!(max_sleep);
+    let quiet_sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(quiet_sleep);
+    let mut rx_closed = false;
+
+    std::future::poll_fn(|cx| loop {
+        let now = now_fn();
+        // Absolute clock cap always takes precedence before polling timers or `raw_rx`.
+        // Checking `now >= max_deadline` directly avoids Tokio's 1 ms timer-wheel tick
+        // rounding from letting `raw_rx` consume signals at or after the cap.
+        if now >= max_deadline || max_sleep.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(false);
+        }
+
+        let quiet_ready = now >= deadline || quiet_sleep.as_mut().poll(cx).is_ready();
+
+        if !rx_closed {
+            // Recheck the absolute clock right before polling `raw_rx` in case this task was
+            // descheduled between the timer poll and channel poll.
+            if now_fn() >= max_deadline {
+                return std::task::Poll::Ready(false);
+            }
+
+            // Single non-blocking `poll_recv` (never parks the executor thread like
+            // `try_recv()` can when a sender has reserved a slot and been descheduled).
+            // At the quiet boundary, inspect the queue unconstrained so an exhausted Tokio
+            // task coop budget cannot falsely return Pending and skip a queued extension.
+            let recv_poll = if quiet_ready {
+                std::pin::Pin::new(&mut tokio::task::coop::unconstrained(std::future::poll_fn(
+                    |cx| raw_rx.poll_recv(cx),
+                )))
+                .poll(cx)
+            } else {
+                raw_rx.poll_recv(cx)
+            };
+
+            match recv_poll {
+                std::task::Poll::Ready(Some(())) => {
+                    let recv_now = now_fn();
+                    if recv_now >= max_deadline {
+                        // Signal was consumed as the clock crossed `max_deadline`: honor the
+                        // cap now AND carry the signal into the next reload pass.
+                        return std::task::Poll::Ready(true);
+                    }
+                    let next_deadline = (recv_now + debounce).min(max_deadline);
+                    if next_deadline > deadline {
+                        deadline = next_deadline;
+                        quiet_sleep.as_mut().reset(deadline);
+                    }
+                    continue;
+                }
+                std::task::Poll::Ready(None) => {
+                    rx_closed = true;
+                }
+                std::task::Poll::Pending => {}
+            }
+        }
+
+        if quiet_ready {
+            return std::task::Poll::Ready(false);
+        }
+        return std::task::Poll::Pending;
+    })
+    .await
 }
 
 #[async_trait::async_trait]
@@ -3090,9 +3249,19 @@ impl bridge_core::ports::ConfigSource for FileConfigSource {
 
         let (tx, rx) = tokio::sync::mpsc::channel::<RegistrySnapshot>(8);
 
+        // Seed deduplication from the exact startup bytes loaded into the live registry when
+        // provided (or fall back to the current on-disk bytes for standalone callers) BEFORE
+        // registering the watcher. A post-registration reconciliation read below catches any
+        // edit that landed between the startup/seed read and watcher registration.
+        let mut last_state: Option<Vec<u8>> = self
+            .initial_bytes
+            .clone()
+            .or_else(|| std::fs::read(&path).ok());
+
         // notify's callback runs on its own thread; bridge its events to async land
         // over an unbounded channel of "something changed" signals.
         let (raw_tx, mut raw_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let init_tx = raw_tx.clone();
         let filter_name = file_name.clone();
         // Create + REGISTER the watcher SYNCHRONOUSLY, before this function returns.
         // Registering inside the spawned task would race the caller: a `watch()`-then-
@@ -3101,21 +3270,7 @@ impl bridge_core::ports::ConfigSource for FileConfigSource {
         let watcher =
             match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
                 if let Ok(ev) = res {
-                    // Filter to events touching OUR file (by filename) when notify gives us
-                    // paths; if it gives none, treat it as a coarse signal and re-check by
-                    // path below. Robust to atomic-rename, which reports the target path in
-                    // the rename's `paths`.
-                    let relevant = match &filter_name {
-                        Some(name) => {
-                            ev.paths.is_empty()
-                                || ev
-                                    .paths
-                                    .iter()
-                                    .any(|p| p.file_name() == Some(name.as_os_str()))
-                        }
-                        None => true,
-                    };
-                    if relevant {
+                    if is_relevant_config_event(&ev, filter_name.as_deref()) {
                         let _ = raw_tx.send(());
                     }
                 }
@@ -3136,25 +3291,45 @@ impl bridge_core::ports::ConfigSource for FileConfigSource {
                 }
             }
         });
+        // Always enqueue one post-registration reconciliation check through the same 200 ms
+        // trailing-edge debounce loop — even if watcher setup failed — then drop `init_tx` so
+        // the stream closes cleanly after that attempt when `watcher` is `None`.
+        let _ = init_tx.send(());
+        drop(init_tx);
+
+        #[cfg(test)]
+        let on_failure = self.on_failure.clone();
 
         tokio::spawn(async move {
             // (c) Keep the watcher alive for the whole task — `notify` stops delivering
-            // events the instant it is dropped. `None` = init failed; the loop below then
-            // idles until the receiver is dropped.
+            // events the instant it is dropped. `None` = init failed; the loop below reconciles
+            // once and then terminates when `raw_rx` returns `None`.
             let _watcher = watcher;
 
+            let mut carry_signal = false;
             loop {
-                // Block until at least one change signal arrives.
-                if raw_rx.recv().await.is_none() {
+                // Block until at least one change signal arrives (or consume a signal carried
+                // across the previous pass's hard debounce cap).
+                if !std::mem::take(&mut carry_signal) && raw_rx.recv().await.is_none() {
                     break; // watcher dropped (only happens at task end) → stop.
                 }
-                // (b) Debounce: let a burst of events for one logical save settle, then
-                // drain the backlog so we re-load exactly once per settled edit.
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                while raw_rx.try_recv().is_ok() {}
+                // (b) Trailing-edge debounce: wait for 200 ms of quiet (capped at 2 s) so a
+                // burst of events or a save straddling the startup window settles before reading.
+                carry_signal = wait_quiet_debounce(
+                    &mut raw_rx,
+                    std::time::Duration::from_millis(200),
+                    std::time::Duration::from_secs(2),
+                )
+                .await;
 
-                // Re-load by PATH (not inode) so we pick up the freshly-renamed file.
-                match Self::try_load_policy(&path, frozen).await {
+                // Re-load by PATH (not inode) so we pick up the freshly-renamed file, and skip
+                // unchanged bytes (e.g. stale pre-startup FSEvents, rescans, or split events).
+                let current_state = tokio::fs::read(&path).await.ok();
+                if current_state == last_state {
+                    continue;
+                }
+                last_state = current_state;
+                match Self::try_load_policy_bytes(last_state.as_deref(), frozen) {
                     // (d) Keep-last-good: only emit on a successful parse.
                     ReloadSnapshot::Ready(snap) => {
                         if tx.send(snap).await.is_err() {
@@ -3164,6 +3339,10 @@ impl bridge_core::ports::ConfigSource for FileConfigSource {
                     ReloadSnapshot::GovernanceRefused => {}
                     ReloadSnapshot::Failed => {
                         tracing::warn!(path = %path.display(), "config reload failed; keeping last-good");
+                        #[cfg(test)]
+                        if let Some(tx) = &on_failure {
+                            let _ = tx.send(());
+                        }
                     }
                 }
             }
@@ -4492,6 +4671,407 @@ addr="127.0.0.1:8080"
             .expect("watch must still emit after a transient parse error")
             .expect("stream not ended");
         assert_eq!(snap.default.as_str(), "kiro");
+    }
+
+    #[test]
+    fn config_event_filter_keeps_rescan_write_and_permission_metadata_and_drops_read_noise() {
+        use std::ffi::OsStr;
+        use std::path::PathBuf;
+
+        let target = Some(OsStr::new("config.toml"));
+
+        let rescan = notify::Event::new(notify::EventKind::Other)
+            .add_path(PathBuf::from("/tmp/some-parent-dir"))
+            .set_flag(notify::event::Flag::Rescan);
+        assert!(
+            is_relevant_config_event(&rescan, target),
+            "Flag::Rescan with parent dir must never be dropped"
+        );
+
+        // Permission/ownership metadata and Linux IN_CLOSE_WRITE must be kept.
+        for kept in [
+            notify::Event::new(notify::EventKind::Modify(
+                notify::event::ModifyKind::Metadata(notify::event::MetadataKind::Any),
+            )),
+            notify::Event::new(notify::EventKind::Modify(
+                notify::event::ModifyKind::Metadata(notify::event::MetadataKind::Ownership),
+            )),
+            notify::Event::new(notify::EventKind::Modify(
+                notify::event::ModifyKind::Metadata(notify::event::MetadataKind::Permissions),
+            )),
+            notify::Event::new(notify::EventKind::Access(notify::event::AccessKind::Close(
+                notify::event::AccessMode::Write,
+            ))),
+            notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Name(
+                notify::event::RenameMode::To,
+            ))),
+        ] {
+            let ev = kept.add_path(PathBuf::from("/tmp/some-parent-dir/config.toml"));
+            assert!(
+                is_relevant_config_event(&ev, target),
+                "expected event to be kept: {ev:?}"
+            );
+        }
+
+        // Read/open access and non-permission metadata noise must be dropped.
+        for dropped in [
+            notify::Event::new(notify::EventKind::Access(notify::event::AccessKind::Open(
+                notify::event::AccessMode::Read,
+            ))),
+            notify::Event::new(notify::EventKind::Access(notify::event::AccessKind::Read)),
+            notify::Event::new(notify::EventKind::Access(notify::event::AccessKind::Close(
+                notify::event::AccessMode::Read,
+            ))),
+            notify::Event::new(notify::EventKind::Modify(
+                notify::event::ModifyKind::Metadata(notify::event::MetadataKind::Extended),
+            )),
+            notify::Event::new(notify::EventKind::Modify(
+                notify::event::ModifyKind::Metadata(notify::event::MetadataKind::AccessTime),
+            )),
+        ] {
+            let ev = dropped.add_path(PathBuf::from("/tmp/some-parent-dir/config.toml"));
+            assert!(
+                !is_relevant_config_event(&ev, target),
+                "expected noise event to be dropped: {ev:?}"
+            );
+        }
+
+        let unrelated = notify::Event::new(notify::EventKind::Modify(
+            notify::event::ModifyKind::Data(notify::event::DataChange::Content),
+        ))
+        .add_path(PathBuf::from("/tmp/some-parent-dir/.config.toml.tmp.1"));
+        assert!(!is_relevant_config_event(&unrelated, target));
+    }
+
+    #[tokio::test]
+    async fn watch_reconciles_edit_made_between_startup_read_and_watch_start() {
+        use bridge_core::ports::ConfigSource;
+        use futures::StreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a2a-bridge.toml");
+        // Disk already holds V2 while startup registry was built from V1.
+        std::fs::write(&path, V2_STRING).unwrap();
+
+        let src = FileConfigSource::with_initial_bytes(path, V1_STRING.as_bytes().to_vec());
+        let mut stream = src.watch();
+
+        let snap = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("watch must reconcile startup-to-watch edit without a second write")
+            .expect("stream not ended");
+        assert_eq!(snap.default.as_str(), "kiro");
+    }
+
+    #[tokio::test]
+    async fn watch_reconciles_rapid_post_start_edits_to_final_snapshot() {
+        use bridge_core::ports::ConfigSource;
+        use futures::StreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a2a-bridge.toml");
+        std::fs::write(&path, V1_STRING).unwrap();
+
+        let src = FileConfigSource::with_initial_bytes(path.clone(), V1_STRING.as_bytes().to_vec());
+        let mut stream = src.watch();
+
+        // Perform two rapid atomic renames after watch starts. Under OS event-delivery variance
+        // (e.g. macOS FSEvents latency under load), the watcher may coalesce both into V2 or emit
+        // the valid intermediate snapshot before V2; either way it must reconcile to V2 with no
+        // spurious trailing reloads. Timing assertions for trailing-edge debounce live in the
+        // deterministic paused-clock `wait_quiet_debounce_*` unit tests below.
+        let intermediate = "default = \"mid\"\n[[agents]]\nid = \"mid\"\ncmd = \"echo\"\n";
+        let tmp_mid = dir.path().join(".mid.tmp");
+        std::fs::write(&tmp_mid, intermediate).unwrap();
+        std::fs::rename(&tmp_mid, &path).unwrap();
+
+        let tmp_v2 = dir.path().join(".v2.tmp");
+        std::fs::write(&tmp_v2, V2_STRING).unwrap();
+        std::fs::rename(&tmp_v2, &path).unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut saw_final = false;
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let snap = tokio::time::timeout(remaining, stream.next())
+                .await
+                .expect("watcher must reconcile rapid post-start edits to final V2 snapshot")
+                .expect("stream not ended");
+            if snap.default.as_str() == "kiro" {
+                saw_final = true;
+                break;
+            }
+            assert_eq!(
+                snap.default.as_str(),
+                "mid",
+                "unexpected intermediate snapshot before V2"
+            );
+        }
+        assert!(saw_final, "watcher must reach final V2 snapshot");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(400), stream.next())
+                .await
+                .is_err(),
+            "no spurious reload should fire after V2 settles"
+        );
+    }
+
+    #[tokio::test]
+    async fn watch_deduplicates_unchanged_rewrite_and_reloads_after_invalid_revert() {
+        use bridge_core::ports::ConfigSource;
+        use futures::StreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a2a-bridge.toml");
+        std::fs::write(&path, V1_STRING).unwrap();
+
+        let (fail_tx, mut fail_rx) = tokio::sync::mpsc::unbounded_channel();
+        let src = FileConfigSource::with_initial_bytes(path.clone(), V1_STRING.as_bytes().to_vec())
+            .with_failure_signal(fail_tx);
+        let mut stream = src.watch();
+
+        // Rewriting identical V1 bytes must NOT emit a duplicate reload.
+        let tmp = dir.path().join(".same.tmp");
+        std::fs::write(&tmp, V1_STRING).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), stream.next())
+                .await
+                .is_err(),
+            "unchanged rewrite must be deduplicated"
+        );
+
+        // Transition V1 -> invalid -> V1: wait for the watcher's failure signal before reverting
+        // so we prove the intermediate invalid state was actually observed.
+        let tmp_bad = dir.path().join(".bad.tmp");
+        std::fs::write(&tmp_bad, "broken = = =").unwrap();
+        std::fs::rename(&tmp_bad, &path).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), fail_rx.recv())
+            .await
+            .expect("watcher must observe invalid config before revert")
+            .expect("failure channel open");
+
+        let tmp_v1 = dir.path().join(".v1.tmp");
+        std::fs::write(&tmp_v1, V1_STRING).unwrap();
+        std::fs::rename(&tmp_v1, &path).unwrap();
+        let snap = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("reverting to V1 after invalid content must re-emit")
+            .expect("stream not ended");
+        assert_eq!(snap.default.as_str(), "codex");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watch_recovers_after_permission_restore_without_content_rewrite() {
+        use bridge_core::ports::ConfigSource;
+        use futures::StreamExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            // Root bypasses mode 000 read refusal; skip gracefully in root containers.
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a2a-bridge.toml");
+        std::fs::write(&path, V1_STRING).unwrap();
+
+        let (fail_tx, mut fail_rx) = tokio::sync::mpsc::unbounded_channel();
+        let src = FileConfigSource::with_initial_bytes(path.clone(), V1_STRING.as_bytes().to_vec())
+            .with_failure_signal(fail_tx);
+        let mut stream = src.watch();
+
+        // Atomically install V2 with mode 000 (unreadable), wait deterministically until the
+        // watcher observes the read failure (setting last_state = None), then chmod 0644 only.
+        let tmp = dir.path().join(".unreadable.tmp");
+        std::fs::write(&tmp, V2_STRING).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), fail_rx.recv())
+            .await
+            .expect("watcher must observe unreadable mode-000 config before chmod recovery")
+            .expect("failure channel open");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let snap = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("permission restore (chmod 0644) must trigger reload without a second write")
+            .expect("stream not ended");
+        assert_eq!(snap.default.as_str(), "kiro");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_quiet_debounce_extends_on_timeout_boundary_event_and_honors_cap() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let debounce = std::time::Duration::from_millis(200);
+        let max_wait = std::time::Duration::from_millis(500);
+
+        // 1) Startup-straddling burst: events at 150 ms and 240 ms extend the 200 ms quiet
+        //    window to 440 ms rather than firing at 200 ms.
+        let started0 = tokio::time::Instant::now();
+        let mut fut0 = Box::pin(wait_quiet_debounce(&mut rx, debounce, max_wait));
+        assert!(futures::poll!(&mut fut0).is_pending());
+        tokio::time::advance(std::time::Duration::from_millis(150)).await;
+        tx.send(()).unwrap();
+        assert!(futures::poll!(&mut fut0).is_pending());
+        tokio::time::advance(std::time::Duration::from_millis(90)).await;
+        tx.send(()).unwrap();
+        assert!(futures::poll!(&mut fut0).is_pending());
+        (&mut fut0).await;
+        drop(fut0);
+        assert_eq!(
+            started0.elapsed(),
+            std::time::Duration::from_millis(440),
+            "trailing-edge debounce must settle 200 ms after the last event at 240 ms"
+        );
+
+        // 2) Exact quiet-timeout boundary: advance to t = 200 ms and queue an event BEFORE
+        //    polling `fut`. With `biased;` polling `quiet_sleep` before `raw_rx.recv()`, this
+        //    exercises the quiet-timeout boundary branch and extends the window to 400 ms.
+        let started1 = tokio::time::Instant::now();
+        let mut fut1 = Box::pin(wait_quiet_debounce(&mut rx, debounce, max_wait));
+        assert!(futures::poll!(&mut fut1).is_pending());
+        tokio::time::advance(debounce).await;
+        tx.send(()).unwrap();
+        assert!(
+            futures::poll!(&mut fut1).is_pending(),
+            "boundary event at quiet timeout must extend quiet window instead of finishing"
+        );
+        (&mut fut1).await;
+        drop(fut1);
+        assert_eq!(
+            started1.elapsed(),
+            std::time::Duration::from_millis(400),
+            "boundary event must extend quiet window by a full 200 ms"
+        );
+
+        // 3) Hard-cap precedence with events queued at expiry: keep extending up to `max_wait`,
+        //    then advance to exact `max_wait` and queue two events BEFORE polling. Start half a
+        //    millisecond into a timer tick so `max_sleep` (rounded up to the next 1 ms tick by
+        //    Tokio) is still Pending at exact `max_deadline`: the direct clock check must still
+        //    complete immediately at exact `max_wait` and leave BOTH queued events untouched in
+        //    `rx` for the next pass.
+        tokio::time::advance(std::time::Duration::from_micros(500)).await;
+        let started2 = tokio::time::Instant::now();
+        let mut fut2 = Box::pin(wait_quiet_debounce(&mut rx, debounce, max_wait));
+        assert!(futures::poll!(&mut fut2).is_pending());
+        tokio::time::advance(std::time::Duration::from_millis(150)).await;
+        tx.send(()).unwrap();
+        assert!(futures::poll!(&mut fut2).is_pending());
+        tokio::time::advance(std::time::Duration::from_millis(150)).await;
+        tx.send(()).unwrap();
+        assert!(futures::poll!(&mut fut2).is_pending());
+        // Clock is at +300 ms (halfway into a tick), quiet deadline is clamped to max_wait (+500 ms).
+        // Advance to exact +500 ms (before Tokio's next 1 ms timer tick) and queue two events.
+        tokio::time::advance(std::time::Duration::from_millis(200)).await;
+        tx.send(()).unwrap();
+        tx.send(()).unwrap();
+        assert!(
+            futures::poll!(&mut fut2).is_ready(),
+            "hard max_wait cap must complete at exact max_deadline even before Tokio's next 1 ms tick"
+        );
+        drop(fut2);
+        assert_eq!(started2.elapsed(), max_wait);
+        assert!(
+            rx.try_recv().is_ok() && rx.try_recv().is_ok() && rx.try_recv().is_err(),
+            "both events queued at the hard cap must remain available for the next pass"
+        );
+        // Re-align the paused clock onto an exact 1 ms tick boundary for the next subtest.
+        tokio::time::advance(std::time::Duration::from_micros(500)).await;
+
+        // 4) Exhausted Tokio task coop budget at the quiet boundary: drain a dummy channel in
+        //    the same poll until Tokio's budget hits zero, then poll `wait_quiet_debounce` at
+        //    t = 200 ms with a queued signal. It must still observe the signal and extend to 400 ms.
+        let started3 = tokio::time::Instant::now();
+        let mut fut3 = Box::pin(wait_quiet_debounce(&mut rx, debounce, max_wait));
+        assert!(futures::poll!(&mut fut3).is_pending());
+        tokio::time::advance(debounce).await;
+        tx.send(()).unwrap();
+        let (dtx, mut drx) = tokio::sync::mpsc::unbounded_channel();
+        for _ in 0..256 {
+            dtx.send(()).unwrap();
+        }
+        let pending_under_zero_budget = std::future::poll_fn(|cx| {
+            use std::future::Future;
+            let mut drained = 0usize;
+            while drx.poll_recv(cx).is_ready() {
+                drained += 1;
+            }
+            assert!(
+                drained > 0 && drained < 256,
+                "coop budget must be exhausted before polling wait_quiet_debounce"
+            );
+            std::task::Poll::Ready(fut3.as_mut().poll(cx).is_pending())
+        })
+        .await;
+        assert!(
+            pending_under_zero_budget,
+            "exhausted coop budget at quiet boundary must not bypass quiet-window extension"
+        );
+        let carried3 = (&mut fut3).await;
+        drop(fut3);
+        assert!(!carried3);
+        assert_eq!(
+            started3.elapsed(),
+            std::time::Duration::from_millis(400),
+            "quiet-boundary extension under exhausted budget must still settle at 400 ms"
+        );
+
+        // 5) Mid-poll deschedule crossing `max_deadline`:
+        //    (a) Clock crosses cap between top-of-loop check and pre-recv recheck -> stops
+        //        before consuming the signal (`carry = false`, signal stays in `rx`).
+        let base_a = tokio::time::Instant::now();
+        let mut step_a = 0usize;
+        let clock_a = move || {
+            let t = match step_a {
+                0 => base_a,
+                1 => base_a + std::time::Duration::from_millis(499),
+                _ => base_a + max_wait,
+            };
+            step_a += 1;
+            t
+        };
+        tx.send(()).unwrap();
+        let mut fut_a = Box::pin(wait_quiet_debounce_with_clock(
+            &mut rx, debounce, max_wait, clock_a,
+        ));
+        assert_eq!(
+            futures::poll!(&mut fut_a),
+            std::task::Poll::Ready(false),
+            "crossing cap before pre-recv recheck must stop without consuming signal"
+        );
+        drop(fut_a);
+        assert!(
+            rx.try_recv().is_ok() && rx.try_recv().is_err(),
+            "signal must remain in rx when cap is caught by pre-recv recheck"
+        );
+
+        //    (b) Clock crosses cap during `poll_recv` itself -> consumes signal and returns
+        //        `carry = true` so `watch()` runs a follow-up pass without losing the signal.
+        let base_b = tokio::time::Instant::now();
+        let mut step_b = 0usize;
+        let clock_b = move || {
+            let t = match step_b {
+                0 => base_b,
+                1 | 2 => base_b + std::time::Duration::from_millis(499),
+                _ => base_b + max_wait,
+            };
+            step_b += 1;
+            t
+        };
+        tx.send(()).unwrap();
+        let mut fut_b = Box::pin(wait_quiet_debounce_with_clock(
+            &mut rx, debounce, max_wait, clock_b,
+        ));
+        assert_eq!(
+            futures::poll!(&mut fut_b),
+            std::task::Poll::Ready(true),
+            "consuming a signal as the clock crosses max_deadline must return carry = true"
+        );
+        drop(fut_b);
+        assert!(rx.try_recv().is_err());
     }
 
     // -----------------------------------------------------------------------

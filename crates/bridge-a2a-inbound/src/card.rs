@@ -1,6 +1,6 @@
 // card.rs — A2A Agent Card advertising the bridge skills, plus version-pin guard.
 //
-// The a2a-lf 0.3.0 API uses:
+// The a2a-lf 0.4.4 API uses:
 //   - `AgentCard` { skills: Vec<AgentSkill>, supported_interfaces: Vec<AgentInterface>, … }
 //   - `AgentInterface::new(url, protocol_binding)` auto-sets protocol_version = a2a::VERSION
 //   - There is NO protocol_version field on AgentCard itself; it lives on each AgentInterface.
@@ -14,7 +14,7 @@ use a2a::{
 use bridge_core::error::BridgeError;
 
 /// The A2A protocol version this bridge is pinned to.
-/// Equals `a2a::VERSION` from the a2a-lf 0.3.0 crate (the A2A v1 wire protocol).
+/// Equals `a2a::VERSION` from the a2a-lf 0.4.4 crate (the A2A v1 wire protocol).
 pub const A2A_PINNED_VERSION: &str = VERSION;
 
 /// Build the AgentCard advertising the fixed skills (`code`, `delegate`,

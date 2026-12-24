@@ -175,7 +175,7 @@ guards, single-flight claims) actually live. The typestate seam is preserved for
 
 ## Protocol bindings
 
-- **A2A v1** via the official `a2a` crate (package `a2a-lf` `=0.3.0`). Methods: `SendMessage`,
+- **A2A v1** via the official `a2a` crate (package `a2a-lf` `=0.4.4`). Methods: `SendMessage`,
   `SendStreamingMessage`, `GetTask`, `CancelTask`, `SubscribeToTask`. Version pinned to
   `a2a::VERSION = "1.0"`; header `A2A-Version`. Agent Card served at
   `GET /.well-known/agent-card.json`.
