@@ -199,6 +199,12 @@ pub mod served_usage_snapshot {
         }
         .serialize(serializer)
     }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<UsageSnapshot, D::Error> {
+        UsageSnapshot::deserialize(deserializer)
+    }
 }
 
 /// Optional variant of [`served_usage_snapshot`] for `Option<UsageSnapshot>` DTO fields.
@@ -213,6 +219,12 @@ pub mod served_opt_usage_snapshot {
             Some(snapshot) => served_usage_snapshot::serialize(snapshot, serializer),
             None => serializer.serialize_none(),
         }
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<UsageSnapshot>, D::Error> {
+        Option::<UsageSnapshot>::deserialize(deserializer)
     }
 }
 
