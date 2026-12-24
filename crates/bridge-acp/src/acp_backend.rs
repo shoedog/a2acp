@@ -6910,14 +6910,14 @@ impl AcpBackend {
                             };
                             match plan {
                                 Some(plan) => {
-                                    Self::rename_minted_session(
+                                    Box::pin(Self::rename_minted_session(
                                         &cx,
                                         &dispatch_gate_for_init,
                                         &unavailable_for_init,
                                         id.clone(),
                                         &key_for_mint,
                                         plan,
-                                    )
+                                    ))
                                     .await;
                                 }
                                 None => {

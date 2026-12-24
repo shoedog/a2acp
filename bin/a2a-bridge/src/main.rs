@@ -14637,7 +14637,7 @@ while not finished.exists(): time.sleep(0.001)
     async fn review_history_workflow_without_checkpoint_or_out_archives_exact_revision() {
         if let Ok(raw) = std::env::var("A2A_TEST_REVIEW_ARGS") {
             let args: Vec<String> = serde_json::from_str(&raw).unwrap();
-            run_workflow_cmd(&args).await.unwrap();
+            Box::pin(run_workflow_cmd(&args)).await.unwrap();
             return;
         }
         let (root, source, clone, remote) = custody_fixture();
@@ -14781,7 +14781,7 @@ path = "{}"
                 assert!(custody_git(&launch_clone, &["status", "--porcelain"]).is_empty());
             } else {
                 // Cargo's nongit launch directory exercises the other source-selection case.
-                run_workflow_cmd(&command).await.unwrap();
+                Box::pin(run_workflow_cmd(&command)).await.unwrap();
             }
             if let Some(path) = out {
                 assert!(path.is_file());
