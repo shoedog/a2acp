@@ -2986,6 +2986,8 @@ pub struct FileConfigSource {
     served_policy: Option<Option<[u8; 32]>>,
     // Exact bytes already loaded into the live startup registry, when known.
     initial_bytes: Option<Vec<u8>>,
+    #[cfg(test)]
+    on_failure: Option<tokio::sync::mpsc::UnboundedSender<()>>,
 }
 
 enum ReloadSnapshot {
@@ -3000,6 +3002,8 @@ impl FileConfigSource {
             path: path.into(),
             served_policy: None,
             initial_bytes: None,
+            #[cfg(test)]
+            on_failure: None,
         }
     }
 
@@ -3019,6 +3023,12 @@ impl FileConfigSource {
         let mut source = Self::new(path);
         source.initial_bytes = Some(initial_bytes);
         source
+    }
+
+    #[cfg(test)]
+    fn with_failure_signal(mut self, tx: tokio::sync::mpsc::UnboundedSender<()>) -> Self {
+        self.on_failure = Some(tx);
+        self
     }
 
     fn admit_snapshot(
@@ -3157,6 +3167,7 @@ impl bridge_core::ports::ConfigSource for FileConfigSource {
         // notify's callback runs on its own thread; bridge its events to async land
         // over an unbounded channel of "something changed" signals.
         let (raw_tx, mut raw_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let init_tx = raw_tx.clone();
         let filter_name = file_name.clone();
         // Create + REGISTER the watcher SYNCHRONOUSLY, before this function returns.
         // Registering inside the spawned task would race the caller: a `watch()`-then-
@@ -3186,6 +3197,16 @@ impl bridge_core::ports::ConfigSource for FileConfigSource {
                 }
             }
         });
+        // Enqueue one post-registration reconciliation check through the same 200 ms debounce
+        // loop so any edit between startup/seed read and `w.watch()` is picked up without
+        // publishing a half-written in-place save.
+        if watcher.is_some() {
+            let _ = init_tx.send(());
+        }
+        drop(init_tx);
+
+        #[cfg(test)]
+        let on_failure = self.on_failure.clone();
 
         tokio::spawn(async move {
             // (c) Keep the watcher alive for the whole task — `notify` stops delivering
@@ -3193,21 +3214,14 @@ impl bridge_core::ports::ConfigSource for FileConfigSource {
             // idles until the receiver is dropped.
             let _watcher = watcher;
 
-            // Reconcile once after watcher registration so an edit made between startup parse
-            // (or seed read) and `w.watch()` is applied without requiring a second edit.
-            let mut initial_check = true;
             loop {
-                if initial_check {
-                    initial_check = false;
-                } else {
-                    // Block until at least one change signal arrives.
-                    if raw_rx.recv().await.is_none() {
-                        break; // watcher dropped (only happens at task end) → stop.
-                    }
-                    // (b) Debounce: let a burst of events for one logical save settle, then
-                    // drain the backlog so we re-load exactly once per settled edit.
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                // Block until at least one change signal arrives.
+                if raw_rx.recv().await.is_none() {
+                    break; // watcher dropped (only happens at task end) → stop.
                 }
+                // (b) Debounce: let a burst of events for one logical save settle, then
+                // drain the backlog so we re-load exactly once per settled edit.
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 while raw_rx.try_recv().is_ok() {}
 
                 // Re-load by PATH (not inode) so we pick up the freshly-renamed file, and skip
@@ -3227,6 +3241,10 @@ impl bridge_core::ports::ConfigSource for FileConfigSource {
                     ReloadSnapshot::GovernanceRefused => {}
                     ReloadSnapshot::Failed => {
                         tracing::warn!(path = %path.display(), "config reload failed; keeping last-good");
+                        #[cfg(test)]
+                        if let Some(tx) = &on_failure {
+                            let _ = tx.send(());
+                        }
                     }
                 }
             }
@@ -4648,6 +4666,39 @@ addr="127.0.0.1:8080"
     }
 
     #[tokio::test]
+    async fn watch_startup_reconciliation_debounces_in_progress_save() {
+        use bridge_core::ports::ConfigSource;
+        use futures::StreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a2a-bridge.toml");
+        // Intermediate valid prefix on disk when watch() starts (e.g., partial in-place save),
+        // replaced by final V2 40ms later — debounce must emit only V2, never the intermediate prefix.
+        let intermediate = "default = \"mid\"\n[[agents]]\nid = \"mid\"\ncmd = \"echo\"\n";
+        std::fs::write(&path, intermediate).unwrap();
+
+        let src = FileConfigSource::with_initial_bytes(path.clone(), V1_STRING.as_bytes().to_vec());
+        let mut stream = src.watch();
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let tmp = dir.path().join(".v2.tmp");
+        std::fs::write(&tmp, V2_STRING).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+
+        let snap = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("debounced startup reconciliation must emit final snapshot")
+            .expect("stream not ended");
+        assert_eq!(snap.default.as_str(), "kiro");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(400), stream.next())
+                .await
+                .is_err(),
+            "only the final debounced snapshot should be emitted"
+        );
+    }
+
+    #[tokio::test]
     async fn watch_deduplicates_unchanged_rewrite_and_reloads_after_invalid_revert() {
         use bridge_core::ports::ConfigSource;
         use futures::StreamExt;
@@ -4656,7 +4707,9 @@ addr="127.0.0.1:8080"
         let path = dir.path().join("a2a-bridge.toml");
         std::fs::write(&path, V1_STRING).unwrap();
 
-        let src = FileConfigSource::with_initial_bytes(path.clone(), V1_STRING.as_bytes().to_vec());
+        let (fail_tx, mut fail_rx) = tokio::sync::mpsc::unbounded_channel();
+        let src = FileConfigSource::with_initial_bytes(path.clone(), V1_STRING.as_bytes().to_vec())
+            .with_failure_signal(fail_tx);
         let mut stream = src.watch();
 
         // Rewriting identical V1 bytes must NOT emit a duplicate reload.
@@ -4670,11 +4723,15 @@ addr="127.0.0.1:8080"
             "unchanged rewrite must be deduplicated"
         );
 
-        // Transition V1 -> invalid -> V1: reverting back to V1 after observing invalid must reload.
+        // Transition V1 -> invalid -> V1: wait for the watcher's failure signal before reverting
+        // so we prove the intermediate invalid state was actually observed.
         let tmp_bad = dir.path().join(".bad.tmp");
         std::fs::write(&tmp_bad, "broken = = =").unwrap();
         std::fs::rename(&tmp_bad, &path).unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), fail_rx.recv())
+            .await
+            .expect("watcher must observe invalid config before revert")
+            .expect("failure channel open");
 
         let tmp_v1 = dir.path().join(".v1.tmp");
         std::fs::write(&tmp_v1, V1_STRING).unwrap();
@@ -4702,16 +4759,22 @@ addr="127.0.0.1:8080"
         let path = dir.path().join("a2a-bridge.toml");
         std::fs::write(&path, V1_STRING).unwrap();
 
-        let src = FileConfigSource::with_initial_bytes(path.clone(), V1_STRING.as_bytes().to_vec());
+        let (fail_tx, mut fail_rx) = tokio::sync::mpsc::unbounded_channel();
+        let src = FileConfigSource::with_initial_bytes(path.clone(), V1_STRING.as_bytes().to_vec())
+            .with_failure_signal(fail_tx);
         let mut stream = src.watch();
 
-        // Atomically install V2 with mode 000 (unreadable), let the failed read settle, then chmod 0644.
+        // Atomically install V2 with mode 000 (unreadable), wait deterministically until the
+        // watcher observes the read failure (setting last_state = None), then chmod 0644 only.
         let tmp = dir.path().join(".unreadable.tmp");
         std::fs::write(&tmp, V2_STRING).unwrap();
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o000)).unwrap();
         std::fs::rename(&tmp, &path).unwrap();
 
-        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), fail_rx.recv())
+            .await
+            .expect("watcher must observe unreadable mode-000 config before chmod recovery")
+            .expect("failure channel open");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
 
         let snap = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
