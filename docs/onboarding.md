@@ -131,10 +131,7 @@ Set `rename_new_sessions = true` on a `cmd = "codex-acp"` entry (host, `:ro` rea
 to stop the codex adapter from starting its title-generation thread. Left alone, the adapter starts a
 second codex thread after a new session's first turn, spends one model turn on it to generate a title,
 and never lets it go; that thread starts every process-backed MCP server in codex's own config, and the
-bridge has no id to close it with, so those processes live until the adapter exits. With the option on,
-the bridge sends the adapter's own slash command `/rename <name>` once to each agent session it mints,
-before the session serves a turn. The adapter answers it locally, without a model turn, and then skips
-title generation. The name is the bridge session key with every character outside `[A-Za-z0-9._:@-]`
+bridge has no id to close it with, so those processes live until the adapter exits. With the option on, the bridge names each newly minted agent session once before it serves a turn: it uses ACP `session/set_title` when the adapter advertises `sessionCapabilities.title`, and falls back to the adapter's `/rename <name>` slash command otherwise (one attempt; a rejected `session/set_title` never falls back to `/rename`). The adapter answers it locally, without a model turn, and then skips title generation. The name is the bridge session key with every character outside `[A-Za-z0-9._:@-]`
 replaced by `_`, cut to 96 characters; the thread appears under that name in codex's own session list.
 The rename is best-effort, a single attempt bounded at 5 s: one that is refused, unanswered or cut off
 is traced (`acp.session_rename_*`) and the same session is served as it is. A rename still unanswered

@@ -18,8 +18,8 @@ fn tokens() -> UsageSnapshot {
     UsageSnapshot {
         terminal: Some(TerminalUsage {
             total_tokens: 15,
-            input_tokens: 10,
-            output_tokens: 5,
+            input_tokens: Some(10),
+            output_tokens: Some(5),
             thought_tokens: None,
             cached_read_tokens: None,
             cached_write_tokens: None,
@@ -1807,4 +1807,95 @@ async fn resolved_raw_model_recorded_without_mutating_effective_model_or_billing
             "resolved_raw_model must persist before stream error/EOF (emit_error={emit_error}, use_polled={use_polled})"
         );
     }
+}
+
+#[tokio::test]
+async fn omitted_terminal_token_split_tracks_missing_count_distinct_from_explicit_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("accounting.sqlite");
+    let query = UsageQueryV1 {
+        group_by_agent: true,
+        ..Default::default()
+    };
+
+    {
+        let store = Arc::new(SqliteStore::open(&store_path).unwrap());
+        let service = AccountingV1::new(store.clone());
+        let owner = AttemptIdentity::initial().unwrap();
+        let attr = UsageAttributionV1 {
+            agent: "codex".into(),
+            effective_model: Some("gpt-6.2-sol".into()),
+            attempt_kind: "direct".into(),
+            ..Default::default()
+        };
+
+        // Attempt 1: total + output reported, input omitted (None).
+        let a1 = service
+            .start(&owner, AttemptId::mint().unwrap(), attr.clone())
+            .await
+            .unwrap();
+        store
+            .update_usage_attempt_v1(
+                a1.id(),
+                true,
+                Some(UsageSnapshot {
+                    terminal: Some(TerminalUsage {
+                        total_tokens: 321,
+                        input_tokens: None,
+                        output_tokens: Some(21),
+                        thought_tokens: None,
+                        cached_read_tokens: None,
+                        cached_write_tokens: None,
+                    }),
+                    ..Default::default()
+                }),
+                true,
+            )
+            .await
+            .unwrap();
+
+        // Attempt 2: explicit input=0, output=21.
+        let a2 = service
+            .start(&owner, AttemptId::mint().unwrap(), attr)
+            .await
+            .unwrap();
+        store
+            .update_usage_attempt_v1(
+                a2.id(),
+                true,
+                Some(UsageSnapshot {
+                    terminal: Some(TerminalUsage {
+                        total_tokens: 21,
+                        input_tokens: Some(0),
+                        output_tokens: Some(21),
+                        thought_tokens: None,
+                        cached_read_tokens: None,
+                        cached_write_tokens: None,
+                    }),
+                    ..Default::default()
+                }),
+                true,
+            )
+            .await
+            .unwrap();
+    }
+
+    // Reopen SQLite to verify persisted durability and summary projection.
+    let reopened = SqliteStore::open(&store_path).unwrap();
+    let summary = reopened.usage_summary_v1(&query).await.unwrap();
+    assert_eq!(summary.buckets.len(), 1);
+    let bucket = &summary.buckets[0];
+    assert_eq!(bucket.total_tokens.reported_sum, 342);
+    assert_eq!(bucket.total_tokens.missing_count, 0);
+    assert!(!bucket.total_tokens.partial);
+
+    // Input had 1 omitted (None) and 1 explicit Some(0).
+    assert_eq!(bucket.input_tokens.reported_sum, 0);
+    assert_eq!(bucket.input_tokens.missing_count, 1);
+    assert!(bucket.input_tokens.partial);
+
+    // Output was reported on both attempts.
+    assert_eq!(bucket.output_tokens.reported_sum, 42);
+    assert_eq!(bucket.output_tokens.missing_count, 0);
+    assert!(!bucket.output_tokens.partial);
 }

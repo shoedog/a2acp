@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AuthMethod, AuthMethodId, AuthenticateRequest, CancelNotification,
     CloseSessionRequest, CloseSessionResponse, ContentBlock, CreateTerminalRequest,
@@ -25,12 +26,10 @@ use agent_client_protocol::v1::schema::{
     RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigId, SessionConfigOption,
     SessionConfigValueId, SessionId as AgentSessionId, SessionModeState, SessionNotification,
     SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, SetSessionTitleRequest,
-    StopReason,
-    TerminalOutputRequest, TerminalOutputResponse, TextContent, ToolCallContent, ToolCallLocation,
-    ToolCallStatus, ToolKind, WaitForTerminalExitRequest, WaitForTerminalExitResponse,
-    WriteTextFileRequest, WriteTextFileResponse,
+    StopReason, TerminalOutputRequest, TerminalOutputResponse, TextContent, ToolCallContent,
+    ToolCallLocation, ToolCallStatus, ToolKind, WaitForTerminalExitRequest,
+    WaitForTerminalExitResponse, WriteTextFileRequest, WriteTextFileResponse,
 };
-use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::{ConnectionTo, SentRequest};
 use agent_client_protocol::{
     Agent, Client, ConnectTo, Error as AcpError, ErrorCode, JsonRpcMessage, JsonRpcRequest,
@@ -306,12 +305,32 @@ impl JsonRpcMessage for EvidenceAwarePromptRequest {
     }
 }
 
+/// Minimum headroom reserved before a fork's outer deadline so best-effort
+/// session naming (`session/set_title` or `/rename`) never starves publication
+/// of an otherwise ready fork.
+const FORK_RENAME_PUBLICATION_HEADROOM: std::time::Duration = std::time::Duration::from_millis(50);
+
+fn deserialize_tolerant_usage<'de, D>(
+    deserializer: D,
+) -> Result<Option<agent_client_protocol::v1::schema::Usage>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+#[doc(hidden)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageAwarePromptResponse {
     #[serde(flatten)]
     pub prompt: PromptResponse,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_tolerant_usage"
+    )]
     pub usage: Option<agent_client_protocol::v1::schema::Usage>,
 }
 
@@ -342,6 +361,7 @@ impl JsonRpcResponse for UsageAwarePromptResponse {
     }
 }
 
+#[doc(hidden)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct UsageAwarePromptRequest(pub PromptRequest);
@@ -1922,11 +1942,13 @@ impl TurnProgress {
             usage
                 .terminal
                 .as_ref()
-                .map_or(0, |value| value.input_tokens),
+                .and_then(|value| value.input_tokens)
+                .unwrap_or(0),
             usage
                 .terminal
                 .as_ref()
-                .map_or(0, |value| value.output_tokens),
+                .and_then(|value| value.output_tokens)
+                .unwrap_or(0),
             usage
                 .terminal
                 .as_ref()
@@ -3727,39 +3749,14 @@ impl AcpBackend {
     /// session during the exchange is dropped by the notification handler,
     /// never delivered to a turn.
     ///
-    /// Best effort, sent once and never retried. The request goes out under
-    /// the dispatch gate, so none is sent on a connection that is already
-    /// fenced, and its answer is awaited for at most `bound`. Emits the one
-    /// typed outcome and keeps nothing: the caller publishes the session
-    /// whatever that outcome is, and an answer that comes after the bound is
-    /// dropped with the request.
-    async fn await_rename_response<T>(
-        fut: impl std::future::Future<Output = Result<T, AcpError>>,
-        unavailable: &Arc<AtomicBool>,
-        owner_key_fingerprint: i64,
-        bound: Duration,
-    ) -> AcpTraceEvent {
-        match tokio::time::timeout(bound, fut).await {
-            // Retirement or escalation fails, starves or overtakes a
-            // request already on the wire. That is this bridge's own
-            // teardown, so whatever the adapter answered after it is not
-            // the adapter's verdict on the rename.
-            _ if unavailable.load(Ordering::SeqCst) => AcpTraceEvent::SessionRenameInterrupted {
-                owner_key_fingerprint,
-            },
-            Ok(Ok(_)) => AcpTraceEvent::SessionRenameAcknowledged {
-                owner_key_fingerprint,
-            },
-            Ok(Err(error)) => AcpTraceEvent::SessionRenameRejected {
-                owner_key_fingerprint,
-                rpc_code: Self::error_code_i64(error.code),
-            },
-            Err(_) => AcpTraceEvent::SessionRenameUnanswered {
-                owner_key_fingerprint,
-            },
-        }
-    }
-
+    /// Best effort, sent once and never retried. Uses `session/set_title` when
+    /// the adapter advertises `sessionCapabilities.title`, falling back to
+    /// `/rename <name>` otherwise. The request goes out under the dispatch
+    /// gate, so none is sent on a connection that is already fenced, and its
+    /// answer is awaited for at most `bound`. Emits the one typed outcome and
+    /// keeps nothing: the caller publishes the session whatever that outcome
+    /// is, and an answer that comes after the bound is dropped with the
+    /// request.
     async fn rename_minted_session(
         cx: &ConnectionTo<Agent>,
         dispatch_gate: &Arc<StdMutex<()>>,
@@ -3820,6 +3817,33 @@ impl AcpBackend {
             }
         };
         outcome.emit();
+    }
+
+    async fn await_rename_response<T>(
+        fut: impl std::future::Future<Output = Result<T, AcpError>>,
+        unavailable: &Arc<AtomicBool>,
+        owner_key_fingerprint: i64,
+        bound: Duration,
+    ) -> AcpTraceEvent {
+        match tokio::time::timeout(bound, fut).await {
+            // Retirement or escalation fails, starves or overtakes a
+            // request already on the wire. That is this bridge's own
+            // teardown, so whatever the adapter answered after it is not
+            // the adapter's verdict on the rename.
+            _ if unavailable.load(Ordering::SeqCst) => AcpTraceEvent::SessionRenameInterrupted {
+                owner_key_fingerprint,
+            },
+            Ok(Ok(_)) => AcpTraceEvent::SessionRenameAcknowledged {
+                owner_key_fingerprint,
+            },
+            Ok(Err(error)) => AcpTraceEvent::SessionRenameRejected {
+                owner_key_fingerprint,
+                rpc_code: Self::error_code_i64(error.code),
+            },
+            Err(_) => AcpTraceEvent::SessionRenameUnanswered {
+                owner_key_fingerprint,
+            },
+        }
     }
 
     #[cfg(test)]
@@ -6797,16 +6821,39 @@ impl AcpBackend {
                         // here finds the id with `abandoned_mint`, as it would during
                         // any earlier step.
                         if let Some(bound) = rename_bound_for_mint {
-                            Self::rename_minted_session(
-                                &cx,
-                                &dispatch_gate_for_init,
-                                &unavailable_for_init,
-                                id.clone(),
-                                &key_for_mint,
-                                bound,
-                                rename_uses_set_title_for_mint,
-                            )
-                            .await;
+                            let effective_bound = match fork_deadline {
+                                Some(deadline) => {
+                                    let remaining = deadline
+                                        .saturating_duration_since(tokio::time::Instant::now());
+                                    remaining
+                                        .checked_sub(FORK_RENAME_PUBLICATION_HEADROOM)
+                                        .filter(|headroom| !headroom.is_zero())
+                                        .map(|headroom| bound.min(headroom))
+                                }
+                                None => Some(bound),
+                            };
+                            match effective_bound {
+                                Some(bound) => {
+                                    Self::rename_minted_session(
+                                        &cx,
+                                        &dispatch_gate_for_init,
+                                        &unavailable_for_init,
+                                        id.clone(),
+                                        &key_for_mint,
+                                        bound,
+                                        rename_uses_set_title_for_mint,
+                                    )
+                                    .await;
+                                }
+                                None => {
+                                    AcpTraceEvent::SessionRenameSkipped {
+                                        owner_key_fingerprint: AcpTraceEvent::owner_key_fingerprint(
+                                            key_for_mint.as_str(),
+                                        ),
+                                    }
+                                    .emit();
+                                }
+                            }
                         }
 
                         // (6) Publish the id, recording with it the cwd that was actually
@@ -7968,8 +8015,8 @@ impl AcpBackend {
             cost: None,
             terminal: Some(bridge_core::orch::TerminalUsage {
                 total_tokens: usage.total_tokens,
-                input_tokens: usage.input_tokens.unwrap_or(0),
-                output_tokens: usage.output_tokens.unwrap_or(0),
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
                 thought_tokens: usage.thought_tokens,
                 cached_read_tokens: usage.cached_read_tokens,
                 cached_write_tokens: usage.cached_write_tokens,
@@ -9639,12 +9686,12 @@ mod tests {
 
     // ── SDK connection path (transport-generic, in-process fake agent) ──────────
 
+    use agent_client_protocol::schema::ProtocolVersion;
     use agent_client_protocol::v1::schema::{
         AgentCapabilities, AuthMethod, AuthMethodAgent, AuthMethodId, InitializeRequest,
         InitializeResponse, SessionCapabilities, SessionCloseCapabilities, SessionListCapabilities,
         SessionResumeCapabilities,
     };
-    use agent_client_protocol::schema::ProtocolVersion;
     use agent_client_protocol::{Agent, Channel};
 
     fn trace_source_violations(source: &str) -> Vec<String> {
@@ -10465,8 +10512,9 @@ mod tests {
                 .name("hung-agent")
                 .on_receive_request(
                     move |_req: InitializeRequest,
-                          _responder: agent_client_protocol::v1::Responder<InitializeResponse>,
+                          responder: agent_client_protocol::v1::Responder<InitializeResponse>,
                           _cx| async move {
+                        let _held = responder;
                         // Never respond; park forever so the channel stays open
                         // and the client's initialize request hangs.
                         std::future::pending::<()>().await;
@@ -13332,6 +13380,8 @@ mod tests {
         set_titles: Arc<Mutex<Vec<(String, String)>>>,
         /// When set, `session/set_title` responds with an internal error.
         reject_set_title: Arc<AtomicBool>,
+        /// When set, `session/set_title` parks the responder and never answers.
+        hang_set_title: Arc<AtomicBool>,
     }
 
     impl Recorder {
@@ -13427,6 +13477,7 @@ mod tests {
                 advertise_title: Arc::new(AtomicBool::new(false)),
                 set_titles: Arc::new(Mutex::new(Vec::new())),
                 reject_set_title: Arc::new(AtomicBool::new(false)),
+                hang_set_title: Arc::new(AtomicBool::new(false)),
             }
         }
 
@@ -13934,7 +13985,7 @@ mod tests {
                           responder: agent_client_protocol::v1::Responder<
                         agent_client_protocol::v1::schema::SetSessionTitleResponse,
                     >,
-                          _cx| {
+                          cx: ConnectionTo<Client>| {
                         let r = r_title.clone();
                         async move {
                             r.wire_log.lock().await.push("session/set_title");
@@ -13942,7 +13993,13 @@ mod tests {
                                 .lock()
                                 .await
                                 .push((req.session_id.0.to_string(), req.title.clone()));
-                            if r.reject_set_title.load(Ordering::SeqCst) {
+                            if r.hang_set_title.load(Ordering::SeqCst) {
+                                cx.spawn(async move {
+                                    std::future::pending::<()>().await;
+                                    drop(responder);
+                                    Ok(())
+                                })?;
+                            } else if r.reject_set_title.load(Ordering::SeqCst) {
                                 responder.respond_with_internal_error("set_title rejected")?;
                             } else {
                                 responder.respond(
@@ -17153,8 +17210,8 @@ mod tests {
                         && s.cost.is_none()
                         && s.terminal.as_ref().is_some_and(|usage|
                             usage.total_tokens == 321
-                                && usage.input_tokens == 300
-                                && usage.output_tokens == 21
+                                && usage.input_tokens == Some(300)
+                                && usage.output_tokens == Some(21)
                         )
             )
         });
@@ -20490,10 +20547,11 @@ mod tests {
                 )
                 .on_receive_request(
                     move |_req: agent_client_protocol::v1::schema::AuthenticateRequest,
-                          _responder: agent_client_protocol::v1::Responder<
+                          responder: agent_client_protocol::v1::Responder<
                         agent_client_protocol::v1::schema::AuthenticateResponse,
                     >,
                           _cx| async move {
+                        let _held = responder;
                         // Never respond: park forever holding the responder so the
                         // client's `authenticate` request hangs (channel stays open).
                         std::future::pending::<()>().await;
@@ -25646,5 +25704,120 @@ mod tests {
             "rejected session/set_title must not fall back to a /rename prompt"
         );
         trace.assert_one("WARN", "acp.session_rename_rejected");
+    }
+
+    #[test]
+    fn usage_aware_prompt_response_tolerates_malformed_and_partial_usage() {
+        // Missing totalTokens must not fail the completed turn.
+        let missing_total = UsageAwarePromptResponse::from_json(
+            "session/prompt",
+            serde_json::json!({
+                "stopReason": "end_turn",
+                "usage": { "inputTokens": 10, "outputTokens": 5 }
+            }),
+        )
+        .expect("malformed usage without totalTokens must degrade to None");
+        assert_eq!(missing_total.prompt.stop_reason, StopReason::EndTurn);
+        assert!(missing_total.usage.is_none());
+
+        // Non-object usage must not fail the completed turn.
+        let non_object = UsageAwarePromptResponse::from_json(
+            "session/prompt",
+            serde_json::json!({
+                "stopReason": "end_turn",
+                "usage": 0
+            }),
+        )
+        .expect("non-object usage must degrade to None");
+        assert_eq!(non_object.prompt.stop_reason, StopReason::EndTurn);
+        assert!(non_object.usage.is_none());
+
+        // Null and omitted usage both decode cleanly to None.
+        for payload in [
+            serde_json::json!({ "stopReason": "end_turn", "usage": null }),
+            serde_json::json!({ "stopReason": "end_turn" }),
+        ] {
+            let parsed = UsageAwarePromptResponse::from_json("session/prompt", payload)
+                .expect("null or omitted usage must succeed");
+            assert_eq!(parsed.prompt.stop_reason, StopReason::EndTurn);
+            assert!(parsed.usage.is_none());
+        }
+
+        // Omitted inputTokens stays None (never coerced to 0).
+        let partial = UsageAwarePromptResponse::from_json(
+            "session/prompt",
+            serde_json::json!({
+                "stopReason": "end_turn",
+                "usage": { "totalTokens": 321, "outputTokens": 21 }
+            }),
+        )
+        .expect("partial usage must decode");
+        let mapped = AcpBackend::map_prompt_response_usage(partial.usage.unwrap());
+        let term = mapped.terminal.unwrap();
+        assert_eq!(term.total_tokens, 321);
+        assert_eq!(term.input_tokens, None);
+        assert_eq!(term.output_tokens, Some(21));
+
+        // Explicit 0 stays Some(0), distinct from omitted None.
+        let explicit_zero = UsageAwarePromptResponse::from_json(
+            "session/prompt",
+            serde_json::json!({
+                "stopReason": "end_turn",
+                "usage": { "totalTokens": 21, "inputTokens": 0, "outputTokens": 21 }
+            }),
+        )
+        .expect("explicit zero usage must decode");
+        let term = AcpBackend::map_prompt_response_usage(explicit_zero.usage.unwrap())
+            .terminal
+            .unwrap();
+        assert_eq!(term.input_tokens, Some(0));
+        assert_eq!(term.output_tokens, Some(21));
+
+        // Missing stopReason must still error.
+        assert!(UsageAwarePromptResponse::from_json(
+            "session/prompt",
+            serde_json::json!({ "usage": { "totalTokens": 10 } }),
+        )
+        .is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn title_capability_advertised_with_rename_disabled_sends_nothing() {
+        let rec = Recorder::new("agent-sess-TITLE-OFF");
+        rec.advertise_title.store(true, Ordering::SeqCst);
+        let backend = connect_recording_with(rec.clone(), AcpConfig::default()).await;
+        let session = bkey("bridge TITLE/off");
+
+        backend
+            .ensure_session(&session)
+            .await
+            .expect("mint must succeed");
+        assert!(rec.set_titles.lock().await.is_empty());
+        assert!(rec.renames().await.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unanswered_session_set_title_ends_at_its_bound_and_publishes_session() {
+        let rec = Recorder::new("agent-sess-TITLE-HANG");
+        rec.advertise_title.store(true, Ordering::SeqCst);
+        rec.hang_set_title.store(true, Ordering::SeqCst);
+        let (backend, trace) = connect_renaming(
+            &rec,
+            AcpConfig {
+                rename_timeout: Duration::from_millis(40),
+                ..Default::default()
+            },
+        )
+        .await;
+        let session = bkey("bridge TITLE/hang");
+
+        let minted = tokio::time::timeout(Duration::from_secs(2), backend.ensure_session(&session))
+            .await
+            .expect("mint must not hang past rename_timeout")
+            .expect("unanswered session/set_title must still publish session");
+        assert_eq!(minted.0.as_ref(), "agent-sess-TITLE-HANG");
+        assert_eq!(rec.set_titles.lock().await.len(), 1);
+        assert!(rec.renames().await.is_empty());
+        trace.assert_one("WARN", "acp.session_rename_unanswered");
     }
 }

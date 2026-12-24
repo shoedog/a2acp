@@ -41,6 +41,12 @@ struct Fake {
     fork_delay_ms: std::sync::atomic::AtomicU64,
     /// Advertise `session/close` at `initialize`.
     advertise_close: bool,
+    /// Advertise `session/set_title` at `initialize`.
+    advertise_title: bool,
+    /// Park `session/set_title` responders without answering.
+    hang_title: std::sync::atomic::AtomicBool,
+    /// `(session_id, title)` pairs observed via `session/set_title`.
+    set_titles: Mutex<Vec<(String, String)>>,
     /// The next request of this kind (`"mode"`, `"model"` or `"effort"`) the adapter receives and
     /// never answers; one-shot.
     held_config: Mutex<Option<&'static str>>,
@@ -59,6 +65,9 @@ impl Fake {
             silent_forks: std::sync::atomic::AtomicUsize::new(0),
             fork_delay_ms: std::sync::atomic::AtomicU64::new(0),
             advertise_close: false,
+            advertise_title: false,
+            hang_title: std::sync::atomic::AtomicBool::new(false),
+            set_titles: Mutex::default(),
             held_config: Mutex::new(None),
         }
     }
@@ -124,7 +133,8 @@ async fn connect(fake: Fake) -> (Arc<Fake>, Arc<AcpBackend>) {
 async fn connect_with(fake: Fake, config: AcpConfig) -> (Arc<Fake>, Arc<AcpBackend>) {
     let rec = Arc::new(fake);
     let (client, agent) = Channel::duplex();
-    let (init, new, fork, mode, config_option, prompt, cancel, close) = (
+    let (init, new, fork, mode, config_option, prompt, cancel, close, title) = (
+        rec.clone(),
         rec.clone(),
         rec.clone(),
         rec.clone(),
@@ -150,10 +160,35 @@ async fn connect_with(fake: Fake, config: AcpConfig) -> (Arc<Fake>, Arc<AcpBacke
                         if rec.advertise_close {
                             session_caps = session_caps.close(SessionCloseCapabilities::new());
                         }
-                        if rec.advertise_fork || rec.advertise_close {
+                        if rec.advertise_title {
+                            session_caps = session_caps.title(SessionTitleCapabilities::new());
+                        }
+                        if rec.advertise_fork || rec.advertise_close || rec.advertise_title {
                             caps = caps.session_capabilities(session_caps);
                         }
                         r.respond(InitializeResponse::new(ProtocolVersion::V1).agent_capabilities(caps))?;
+                        Ok(())
+                    }
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                move |req: SetSessionTitleRequest,
+                      r: Responder<SetSessionTitleResponse>,
+                      cx: ConnectionTo<Client>| {
+                    let rec = title.clone();
+                    async move {
+                        let id = req.session_id.0.to_string();
+                        rec.log.lock().unwrap().push(format!("set_title:{id}"));
+                        rec.set_titles
+                            .lock()
+                            .unwrap()
+                            .push((id, req.title.clone()));
+                        if rec.hang_title.load(std::sync::atomic::Ordering::SeqCst) {
+                            hold_open(&cx, r)?;
+                        } else {
+                            r.respond(SetSessionTitleResponse::new(req.title))?;
+                        }
                         Ok(())
                     }
                 },
@@ -1083,4 +1118,51 @@ async fn issue275_fresh_configuration_timeout_releases_unpublished_session() {
         configure(&backend, &session, full_config()).await;
         assert_eq!(turn(&backend, &session).await, "answer from mint-1");
     }
+}
+
+#[tokio::test]
+async fn fork_clamps_unanswered_session_set_title_inside_fork_deadline() {
+    let mut fake = Fake::new(true);
+    fake.advertise_title = true;
+    let (fake, backend) = connect_with(
+        fake,
+        AcpConfig {
+            fork_timeout: Duration::from_millis(350),
+            rename_new_sessions: true,
+            rename_timeout: Duration::from_secs(5),
+            ..AcpConfig::default()
+        },
+    )
+    .await;
+
+    let source = key("source-title-clamp");
+    configure(&backend, &source, full_config()).await;
+    assert_eq!(turn(&backend, &source).await, "answer from mint-0");
+
+    // Required fork setup takes 200ms of the 350ms fork deadline, leaving ~150ms.
+    // An unanswered session/set_title (with 5s rename_timeout) must be clamped
+    // inside the remaining fork deadline so the fork publishes and serves its
+    // first turn instead of failing with fork_timeout.
+    fake.fork_delay_ms
+        .store(200, std::sync::atomic::Ordering::SeqCst);
+    fake.hang_title
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let target = key("fork-title-clamp");
+    configure(&backend, &target, full_config()).await;
+    backend
+        .fork_session(&source, &target)
+        .await
+        .expect("unanswered best-effort session/set_title must not abort a ready fork");
+
+    assert_eq!(
+        fake.entries("set_title:fork-0").len(),
+        1,
+        "one native session/set_title attempt must have been sent for the fork"
+    );
+    assert_eq!(
+        turn(&backend, &target).await,
+        "answer from fork-0",
+        "forked target must serve its first prompt without fallback to /rename"
+    );
 }

@@ -96,8 +96,10 @@ pub struct UsageCost {
 #[serde(rename_all = "camelCase")]
 pub struct TerminalUsage {
     pub total_tokens: u64,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thought_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

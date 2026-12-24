@@ -277,8 +277,8 @@ pub fn summarize_v1(
         let t = row.usage.terminal.as_ref();
         for (component, value) in [
             (&mut b.total_tokens, t.map(|t| t.total_tokens)),
-            (&mut b.input_tokens, t.map(|t| t.input_tokens)),
-            (&mut b.output_tokens, t.map(|t| t.output_tokens)),
+            (&mut b.input_tokens, t.and_then(|t| t.input_tokens)),
+            (&mut b.output_tokens, t.and_then(|t| t.output_tokens)),
             (&mut b.thought_tokens, t.and_then(|t| t.thought_tokens)),
             (
                 &mut b.cached_read_tokens,

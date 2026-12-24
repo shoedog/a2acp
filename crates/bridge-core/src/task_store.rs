@@ -2305,8 +2305,8 @@ impl TaskStore for MemoryTaskStore {
         match &row.finalization {
             TurnUsageFinalization::Usage(usage) => {
                 if let Some(term) = usage.terminal.as_ref() {
-                    entry.input_tokens = Some(term.input_tokens);
-                    entry.output_tokens = Some(term.output_tokens);
+                    entry.input_tokens = term.input_tokens;
+                    entry.output_tokens = term.output_tokens;
                     entry.thought_tokens = term.thought_tokens;
                     entry.cached_read_tokens = term.cached_read_tokens;
                     entry.cached_write_tokens = term.cached_write_tokens;
@@ -3959,8 +3959,8 @@ mod tests {
                     }),
                     terminal: Some(TerminalUsage {
                         total_tokens: input + output + 999,
-                        input_tokens: input,
-                        output_tokens: output,
+                        input_tokens: Some(input),
+                        output_tokens: Some(output),
                         thought_tokens: Some(3),
                         cached_read_tokens: None,
                         cached_write_tokens: Some(5),
@@ -3982,8 +3982,8 @@ mod tests {
             }),
             terminal: Some(TerminalUsage {
                 total_tokens: input + output,
-                input_tokens: input,
-                output_tokens: output,
+                input_tokens: Some(input),
+                output_tokens: Some(output),
                 thought_tokens: Some(1),
                 cached_read_tokens: Some(2),
                 cached_write_tokens: Some(3),

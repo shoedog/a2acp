@@ -3769,8 +3769,8 @@ impl Coordinator {
                 cost: agg.cost,
                 terminal: Some(TerminalUsage {
                     total_tokens: agg.input_tokens + agg.output_tokens,
-                    input_tokens: agg.input_tokens,
-                    output_tokens: agg.output_tokens,
+                    input_tokens: Some(agg.input_tokens),
+                    output_tokens: Some(agg.output_tokens),
                     thought_tokens: agg.thought_tokens,
                     cached_read_tokens: agg.cached_read_tokens,
                     cached_write_tokens: agg.cached_write_tokens,
@@ -7133,8 +7133,8 @@ mod tests {
                         cost: None,
                         terminal: Some(TerminalUsage {
                             total_tokens: 5,
-                            input_tokens: 2,
-                            output_tokens: 3,
+                            input_tokens: Some(2),
+                            output_tokens: Some(3),
                             thought_tokens: None,
                             cached_read_tokens: None,
                             cached_write_tokens: None,
@@ -7391,8 +7391,8 @@ mod tests {
                 cost: None,
                 terminal: Some(TerminalUsage {
                     total_tokens: 5,
-                    input_tokens: 2,
-                    output_tokens: 3,
+                    input_tokens: Some(2),
+                    output_tokens: Some(3),
                     thought_tokens: None,
                     cached_read_tokens: None,
                     cached_write_tokens: None,
@@ -9024,8 +9024,8 @@ mod tests {
                 }),
                 terminal: Some(TerminalUsage {
                     total_tokens: 9999,
-                    input_tokens: 7,
-                    output_tokens: 11,
+                    input_tokens: Some(7),
+                    output_tokens: Some(11),
                     thought_tokens: Some(3),
                     cached_read_tokens: Some(5),
                     cached_write_tokens: None,
@@ -9070,8 +9070,8 @@ mod tests {
                 assert_eq!(usage.cost.as_ref().unwrap().currency, "USD");
                 assert!((usage.cost.as_ref().unwrap().amount - 1.0).abs() < 0.000_001);
                 let terminal = usage.terminal.unwrap();
-                assert_eq!(terminal.input_tokens, 14);
-                assert_eq!(terminal.output_tokens, 22);
+                assert_eq!(terminal.input_tokens, Some(14));
+                assert_eq!(terminal.output_tokens, Some(22));
                 assert_eq!(terminal.thought_tokens, Some(6));
                 assert_eq!(terminal.cached_read_tokens, Some(10));
                 assert_eq!(terminal.cached_write_tokens, None);
@@ -9128,7 +9128,7 @@ mod tests {
             StatusDto::Task(task) => {
                 let usage = task.usage.unwrap();
                 assert!(usage.cost.is_none());
-                assert_eq!(usage.terminal.unwrap().input_tokens, 14);
+                assert_eq!(usage.terminal.unwrap().input_tokens, Some(14));
             }
             StatusDto::Session(_) => panic!("expected task status"),
         }
@@ -9161,8 +9161,8 @@ mod tests {
         match dto {
             StatusDto::Task(task) => {
                 let terminal = task.usage.unwrap().terminal.unwrap();
-                assert_eq!(terminal.input_tokens, 7);
-                assert_eq!(terminal.output_tokens, 11);
+                assert_eq!(terminal.input_tokens, Some(7));
+                assert_eq!(terminal.output_tokens, Some(11));
                 assert_eq!(terminal.total_tokens, 18);
             }
             StatusDto::Session(_) => panic!("expected task status"),
@@ -9237,7 +9237,7 @@ mod tests {
         match dto {
             StatusDto::Task(task) => {
                 assert_eq!(task.trace.unwrap().turns.unwrap().len(), 2);
-                assert_eq!(task.usage.unwrap().terminal.unwrap().input_tokens, 21);
+                assert_eq!(task.usage.unwrap().terminal.unwrap().input_tokens, Some(21));
             }
             StatusDto::Session(_) => panic!("expected task status"),
         }

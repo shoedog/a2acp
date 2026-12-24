@@ -1729,8 +1729,8 @@ mod tests {
         Update::Usage(UsageSnapshot {
             terminal: Some(bridge_core::orch::TerminalUsage {
                 total_tokens: 13,
-                input_tokens: 8,
-                output_tokens: 5,
+                input_tokens: Some(8),
+                output_tokens: Some(5),
                 thought_tokens: None,
                 cached_read_tokens: None,
                 cached_write_tokens: None,

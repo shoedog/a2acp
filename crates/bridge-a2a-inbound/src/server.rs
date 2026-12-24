@@ -10729,8 +10729,8 @@ mod tests {
                         }),
                         terminal: Some(TerminalUsage {
                             total_tokens: 99,
-                            input_tokens: 7,
-                            output_tokens: 11,
+                            input_tokens: Some(7),
+                            output_tokens: Some(11),
                             thought_tokens: None,
                             cached_read_tokens: None,
                             cached_write_tokens: None,
@@ -11340,7 +11340,7 @@ mod tests {
             match status {
                 StatusDto::Task(dto) => {
                     assert_eq!(dto.trace.unwrap().turns.unwrap().len(), 2);
-                    assert_eq!(dto.usage.unwrap().terminal.unwrap().input_tokens, 35);
+                    assert_eq!(dto.usage.unwrap().terminal.unwrap().input_tokens, Some(35));
                 }
                 StatusDto::Session(_) => panic!("expected task status"),
             }

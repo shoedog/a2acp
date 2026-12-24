@@ -397,8 +397,8 @@ mod tests {
             let usage = UsageSnapshot {
                 terminal: Some(TerminalUsage {
                     total_tokens: tokens,
-                    input_tokens: tokens,
-                    output_tokens: 0,
+                    input_tokens: Some(tokens),
+                    output_tokens: Some(0),
                     thought_tokens: None,
                     cached_read_tokens: None,
                     cached_write_tokens: None,

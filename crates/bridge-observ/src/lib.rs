@@ -616,8 +616,8 @@ impl PrometheusObserver {
             return;
         };
         for (kind, value) in [
-            ("input", *input_tokens),
-            ("output", *output_tokens),
+            ("input", input_tokens.unwrap_or(0)),
+            ("output", output_tokens.unwrap_or(0)),
             ("thought", thought_tokens.unwrap_or(0)),
             ("cached_read", cached_read_tokens.unwrap_or(0)),
             ("cached_write", cached_write_tokens.unwrap_or(0)),
@@ -957,8 +957,8 @@ mod obs_port_tests {
             }),
             terminal: Some(TerminalUsage {
                 total_tokens: 3,
-                input_tokens: 1,
-                output_tokens: 2,
+                input_tokens: Some(1),
+                output_tokens: Some(2),
                 thought_tokens: None,
                 cached_read_tokens: None,
                 cached_write_tokens: None,
@@ -1020,8 +1020,8 @@ mod obs_port_tests {
             cost: None,
             terminal: Some(TerminalUsage {
                 total_tokens: 3,
-                input_tokens: 1,
-                output_tokens: 2,
+                input_tokens: Some(1),
+                output_tokens: Some(2),
                 thought_tokens: None,
                 cached_read_tokens: None,
                 cached_write_tokens: None,
@@ -1109,8 +1109,8 @@ mod turn_log_observer_tests {
             }),
             terminal: Some(TerminalUsage {
                 total_tokens: 3,
-                input_tokens: 1,
-                output_tokens: 2,
+                input_tokens: Some(1),
+                output_tokens: Some(2),
                 thought_tokens: None,
                 cached_read_tokens: None,
                 cached_write_tokens: None,
@@ -1498,8 +1498,8 @@ mod prometheus_tests {
             }),
             terminal: Some(TerminalUsage {
                 total_tokens: 7,
-                input_tokens: 3,
-                output_tokens: 4,
+                input_tokens: Some(3),
+                output_tokens: Some(4),
                 thought_tokens: Some(1),
                 cached_read_tokens: Some(2),
                 cached_write_tokens: Some(0),

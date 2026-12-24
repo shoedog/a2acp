@@ -169,8 +169,8 @@ impl AgentBackend for ParityBackend {
             Ok(Update::Usage(UsageSnapshot {
                 terminal: Some(TerminalUsage {
                     total_tokens: 12,
-                    input_tokens: 8,
-                    output_tokens: 4,
+                    input_tokens: Some(8),
+                    output_tokens: Some(4),
                     thought_tokens: None,
                     cached_read_tokens: None,
                     cached_write_tokens: None,
