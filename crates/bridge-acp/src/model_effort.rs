@@ -1,6 +1,6 @@
 //! Pure capability-driven resolution of model and effort against advertised config options.
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory as Cat,
     SessionConfigSelectOptions,
 };
@@ -439,7 +439,7 @@ pub fn is_unsupported_effort_error(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::schema::v1::{SessionConfigSelectGroup, SessionConfigSelectOption};
+    use agent_client_protocol::v1::schema::{SessionConfigSelectGroup, SessionConfigSelectOption};
     use serde_json::json;
 
     fn strings(values: &[&str]) -> Vec<String> {

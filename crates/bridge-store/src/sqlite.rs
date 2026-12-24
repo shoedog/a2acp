@@ -2835,7 +2835,8 @@ impl SqliteStore {
                 cost_currency TEXT,
                 traceparent TEXT,
                 usage_finalized_ms INTEGER,
-                usage_finalization_kind TEXT NOT NULL DEFAULT 'pending'
+                usage_finalization_kind TEXT NOT NULL DEFAULT 'pending',
+                total_tokens INTEGER
             );
             CREATE INDEX IF NOT EXISTS idx_turn_log_completed ON turn_log(completed_ms);
             CREATE INDEX IF NOT EXISTS idx_turn_log_task ON turn_log(task_id, node);
@@ -3794,6 +3795,9 @@ fn migrate_tasks_columns(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
             "ALTER TABLE turn_log ADD COLUMN usage_finalization_kind TEXT NOT NULL DEFAULT 'pending';",
         )?;
     }
+    if !turn_existing.contains("total_tokens") {
+        conn.execute_batch("ALTER TABLE turn_log ADD COLUMN total_tokens INTEGER;")?;
+    }
 
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_tasks_artifact_retention
@@ -3851,6 +3855,7 @@ fn row_to_turn_log_row(
         traceparent: traceparent_from_string(row.get(24)?),
         usage_finalized_ms: row.get(25)?,
         usage_finalization_kind: row.get(26)?,
+        total_tokens: row.get::<_, Option<i64>>(27)?.map(|v| v as u64),
     })
 }
 
@@ -3858,7 +3863,8 @@ const TURN_LOG_SELECT: &str =
     "SELECT turn_id, session_id, task_id, workflow, node, attempt, agent, model, effort, mode,
         prompt_id, started_ms, completed_ms, latency_ms, ttft_ms, outcome, failure_class,
         input_tokens, output_tokens, thought_tokens, cached_read_tokens, cached_write_tokens,
-        cost_amount, cost_currency, traceparent, usage_finalized_ms, usage_finalization_kind
+        cost_amount, cost_currency, traceparent, usage_finalized_ms, usage_finalization_kind,
+        total_tokens
  FROM turn_log";
 
 fn insert_journal_event(
@@ -5682,20 +5688,22 @@ impl bridge_core::task_store::TaskStore for SqliteStore {
                             cost_amount=COALESCE(?7, cost_amount),
                             cost_currency=COALESCE(?8, cost_currency),
                             usage_finalized_ms=?9,
-                            usage_finalization_kind='usage'
+                            usage_finalization_kind='usage',
+                            total_tokens=COALESCE(?10, total_tokens)
                          WHERE turn_id=?1
                            AND completed_ms IS NOT NULL
                            AND usage_finalized_ms IS NULL",
                         rusqlite::params![
                             row.ctx.turn_id.as_str(),
-                            term.map(|t| t.input_tokens as i64),
-                            term.map(|t| t.output_tokens as i64),
+                            term.and_then(|t| t.input_tokens).map(|v| v as i64),
+                            term.and_then(|t| t.output_tokens).map(|v| v as i64),
                             term.and_then(|t| t.thought_tokens).map(|v| v as i64),
                             term.and_then(|t| t.cached_read_tokens).map(|v| v as i64),
                             term.and_then(|t| t.cached_write_tokens).map(|v| v as i64),
                             cost.map(|c| c.amount),
                             cost.map(|c| c.currency.as_str()),
                             persistence_ms,
+                            term.map(|t| t.total_tokens as i64),
                         ],
                     )
                     .map_err(|_| BridgeError::StoreFailure)?;
@@ -5710,6 +5718,7 @@ impl bridge_core::task_store::TaskStore for SqliteStore {
                          WHERE turn_id=?1
                            AND completed_ms IS NOT NULL
                            AND usage_finalized_ms IS NULL
+                           AND total_tokens IS NULL
                            AND input_tokens IS NULL
                            AND output_tokens IS NULL
                            AND thought_tokens IS NULL
@@ -5821,10 +5830,11 @@ impl bridge_core::task_store::TaskStore for SqliteStore {
             distinct_currency_count,
             min_cost_currency,
             at_ms,
+            total_tokens,
         ): (
             i64,
-            i64,
-            i64,
+            Option<i64>,
+            Option<i64>,
             Option<i64>,
             Option<i64>,
             Option<i64>,
@@ -5832,18 +5842,23 @@ impl bridge_core::task_store::TaskStore for SqliteStore {
             i64,
             Option<String>,
             Option<i64>,
+            Option<i64>,
         ) = conn
             .query_row(
                 "SELECT COUNT(*),
-                    COALESCE(SUM(input_tokens),0),
-                    COALESCE(SUM(output_tokens),0),
+                    CASE WHEN COUNT(input_tokens) = COUNT(*) THEN SUM(input_tokens) ELSE NULL END,
+                    CASE WHEN COUNT(output_tokens) = COUNT(*) THEN SUM(output_tokens) ELSE NULL END,
                     SUM(thought_tokens),
                     SUM(cached_read_tokens),
                     SUM(cached_write_tokens),
                     SUM(cost_amount),
                     COUNT(DISTINCT cost_currency),
                     MIN(cost_currency),
-                    MAX(completed_ms)
+                    MAX(completed_ms),
+                    SUM(COALESCE(total_tokens,
+                        CASE WHEN input_tokens IS NOT NULL OR output_tokens IS NOT NULL
+                             THEN COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)
+                             ELSE NULL END))
              FROM turn_log WHERE task_id=?1",
                 rusqlite::params![task.as_str()],
                 |row| {
@@ -5858,6 +5873,7 @@ impl bridge_core::task_store::TaskStore for SqliteStore {
                         row.get(7)?,
                         row.get(8)?,
                         row.get(9)?,
+                        row.get(10)?,
                     ))
                 },
             )
@@ -5880,8 +5896,9 @@ impl bridge_core::task_store::TaskStore for SqliteStore {
 
         Ok(Some(bridge_core::task_store::TaskUsageAgg {
             rows: rows as u64,
-            input_tokens: input_tokens as u64,
-            output_tokens: output_tokens as u64,
+            total_tokens: total_tokens.map(|v| v as u64),
+            input_tokens: input_tokens.map(|v| v as u64),
+            output_tokens: output_tokens.map(|v| v as u64),
             thought_tokens: thought_tokens.map(|v| v as u64),
             cached_read_tokens: cached_read_tokens.map(|v| v as u64),
             cached_write_tokens: cached_write_tokens.map(|v| v as u64),
@@ -18372,8 +18389,8 @@ mod tests {
             }),
             terminal: Some(TerminalUsage {
                 total_tokens: input + output,
-                input_tokens: input,
-                output_tokens: output,
+                input_tokens: Some(input),
+                output_tokens: Some(output),
                 thought_tokens: Some(1),
                 cached_read_tokens: Some(2),
                 cached_write_tokens: Some(3),
@@ -18424,8 +18441,8 @@ mod tests {
                     }),
                     terminal: Some(TerminalUsage {
                         total_tokens: 999,
-                        input_tokens: input,
-                        output_tokens: output,
+                        input_tokens: Some(input),
+                        output_tokens: Some(output),
                         thought_tokens: Some(1),
                         cached_read_tokens: Some(2),
                         cached_write_tokens: None,
@@ -21802,8 +21819,8 @@ mod tests {
                     }),
                     terminal: Some(TerminalUsage {
                         total_tokens: 12,
-                        input_tokens: 5,
-                        output_tokens: 7,
+                        input_tokens: Some(5),
+                        output_tokens: Some(7),
                         thought_tokens: Some(1),
                         cached_read_tokens: Some(2),
                         cached_write_tokens: Some(3),
@@ -21878,8 +21895,8 @@ mod tests {
                     }),
                     terminal: Some(TerminalUsage {
                         total_tokens: 12,
-                        input_tokens: 6,
-                        output_tokens: 6,
+                        input_tokens: Some(6),
+                        output_tokens: Some(6),
                         thought_tokens: Some(2),
                         cached_read_tokens: Some(0),
                         cached_write_tokens: None,
@@ -21902,8 +21919,8 @@ mod tests {
                     }),
                     terminal: Some(TerminalUsage {
                         total_tokens: 200,
-                        input_tokens: 100,
-                        output_tokens: 100,
+                        input_tokens: Some(100),
+                        output_tokens: Some(100),
                         thought_tokens: None,
                         cached_read_tokens: None,
                         cached_write_tokens: None,
@@ -22041,8 +22058,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(agg.rows, 513);
-        assert_eq!(agg.input_tokens, 1026);
-        assert_eq!(agg.output_tokens, 1539);
+        assert_eq!(agg.input_tokens, Some(1026));
+        assert_eq!(agg.output_tokens, Some(1539));
         assert_eq!(agg.thought_tokens, Some(513));
         assert_eq!(agg.cached_read_tokens, Some(1026));
         assert_eq!(agg.cached_write_tokens, None);
@@ -22079,9 +22096,166 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        assert_eq!(agg.input_tokens, 7);
-        assert_eq!(agg.output_tokens, 10);
+        assert_eq!(agg.input_tokens, Some(7));
+        assert_eq!(agg.output_tokens, Some(10));
         assert!(agg.cost.is_none());
+    }
+
+    #[tokio::test]
+    async fn sqlite_turn_log_usage_for_task_preserves_partial_split_and_reported_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("turn-log-partial.sqlite");
+        let task = TaskId::parse("task-partial").unwrap();
+
+        {
+            let store = SqliteStore::open(&db).unwrap();
+            let ctx = ctx_for("turn-partial", "ctx-p", "task-partial", 0);
+            store
+                .upsert_turn_finished(&sqlite_finished(ctx.clone(), 100))
+                .await
+                .unwrap();
+            store
+                .finalize_turn_usage(&TurnLogFinalized {
+                    ctx,
+                    finalization: TurnUsageFinalization::Usage(UsageSnapshot {
+                        terminal: Some(TerminalUsage {
+                            total_tokens: 321,
+                            input_tokens: None,
+                            output_tokens: Some(21),
+                            thought_tokens: None,
+                            cached_read_tokens: None,
+                            cached_write_tokens: None,
+                        }),
+                        at_ms: 100,
+                        ..Default::default()
+                    }),
+                })
+                .await
+                .unwrap();
+        }
+
+        let reopened = SqliteStore::open(&db).unwrap();
+        let agg = reopened
+            .turn_log_usage_for_task(&task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(agg.total_tokens, Some(321));
+        assert_eq!(agg.input_tokens, None);
+        assert_eq!(agg.output_tokens, Some(21));
+
+        // Adding a second turn with explicit input=0 must keep aggregate input_tokens=None
+        // because turn 1 omitted input_tokens (mixed completeness must not collapse to Some(0)).
+        let ctx2 = ctx_for("turn-zero", "ctx-p", "task-partial", 1);
+        reopened
+            .upsert_turn_finished(&sqlite_finished(ctx2.clone(), 200))
+            .await
+            .unwrap();
+        reopened
+            .finalize_turn_usage(&TurnLogFinalized {
+                ctx: ctx2,
+                finalization: TurnUsageFinalization::Usage(UsageSnapshot {
+                    terminal: Some(TerminalUsage {
+                        total_tokens: 21,
+                        input_tokens: Some(0),
+                        output_tokens: Some(21),
+                        thought_tokens: None,
+                        cached_read_tokens: None,
+                        cached_write_tokens: None,
+                    }),
+                    at_ms: 200,
+                    ..Default::default()
+                }),
+            })
+            .await
+            .unwrap();
+        let mixed = reopened
+            .turn_log_usage_for_task(&task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mixed.total_tokens, Some(342));
+        assert_eq!(mixed.input_tokens, None);
+        assert_eq!(mixed.output_tokens, Some(42));
+    }
+
+    #[tokio::test]
+    async fn sqlite_checkpoint_and_journal_partial_usage_stay_v053_rollback_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("workflow-partial-rollback.sqlite");
+        let task = TaskId::parse("task-wf-partial").unwrap();
+        let node = NodeId::parse("node-a").unwrap();
+        let partial = UsageSnapshot {
+            terminal: Some(TerminalUsage {
+                total_tokens: 321,
+                input_tokens: None,
+                output_tokens: Some(21),
+                thought_tokens: None,
+                cached_read_tokens: None,
+                cached_write_tokens: None,
+            }),
+            at_ms: 100,
+            ..Default::default()
+        };
+
+        {
+            let store = SqliteStore::open(&db).unwrap();
+            let mut rec = trec(task.as_str(), 100);
+            rec.status = TaskRecordStatus::Working;
+            store.create(&rec).await.unwrap();
+            let op = bridge_core::ids::OperationId::parse("op-wf-partial").unwrap();
+            store
+                .put_node_checkpoint_sequenced(&task, &node, &op, "ok", true, 100, Some(&partial))
+                .await
+                .unwrap();
+        }
+
+        // Verify raw persisted checkpoint usage_json and journal event_json
+        // decode under a v0.5.3 reader (which requires non-optional inputTokens/outputTokens).
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct V053Terminal {
+            #[allow(dead_code)]
+            total_tokens: u64,
+            #[allow(dead_code)]
+            input_tokens: u64,
+            #[allow(dead_code)]
+            output_tokens: u64,
+        }
+        #[derive(serde::Deserialize)]
+        struct V053Usage {
+            #[serde(default)]
+            terminal: Option<V053Terminal>,
+        }
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let cp_usage_json: String = conn
+            .query_row(
+                "SELECT usage_json FROM task_node_checkpoints WHERE task_id=?1 AND node_id=?2",
+                rusqlite::params![task.as_str(), node.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let parsed_cp: V053Usage = serde_json::from_str(&cp_usage_json)
+            .expect("v0.5.3 reader must decode checkpoint usage_json");
+        assert!(parsed_cp.terminal.is_none());
+
+        let event_json: String = conn
+            .query_row(
+                "SELECT event_json FROM task_journal WHERE task_id=?1 LIMIT 1",
+                rusqlite::params![task.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let ev_val: serde_json::Value = serde_json::from_str(&event_json).unwrap();
+        let parsed_ev_usage: V053Usage = serde_json::from_value(ev_val["usage"].clone())
+            .expect("v0.5.3 reader must decode journal NodeDone usage");
+        assert!(parsed_ev_usage.terminal.is_none());
+
+        // Current reader reopens and recovers exact partial TerminalUsage.
+        let reopened = SqliteStore::open(&db).unwrap();
+        let cps = reopened.node_checkpoints(&task).await.unwrap();
+        assert_eq!(cps.len(), 1);
+        assert_eq!(cps[0].3, Some(partial));
     }
 
     #[tokio::test]

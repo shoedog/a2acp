@@ -151,7 +151,7 @@ fn new_session_request_includes_substituted_mcp_servers() {
 // untagged block is caught here).
 #[test]
 fn prompt_request_params_are_wire_conformant() {
-    use agent_client_protocol::schema::v1::SessionId as AgentSessionId;
+    use agent_client_protocol::v1::schema::SessionId as AgentSessionId;
     use bridge_core::domain::Part;
 
     // The exact request value `prompt` transmits for a single text part.
@@ -212,7 +212,7 @@ fn prompt_request_params_are_wire_conformant() {
 // regression to a camelCase method or a renamed `modeId` field is caught here.
 #[test]
 fn set_mode_request_is_wire_conformant() {
-    use agent_client_protocol::schema::v1::SessionId as AgentSessionId;
+    use agent_client_protocol::v1::schema::SessionId as AgentSessionId;
 
     // The EXACT request value `ensure_session` transmits for a configured mode.
     let req = AcpBackend::set_mode_request(AgentSessionId::new("agent-sess-1"), "yolo");
@@ -267,7 +267,7 @@ fn set_mode_request_is_wire_conformant() {
 // session/set_config_option wire-golden for model/effort pinning.
 #[test]
 fn set_config_option_request_is_wire_conformant() {
-    use agent_client_protocol::schema::v1::SessionId as AgentSessionId;
+    use agent_client_protocol::v1::schema::SessionId as AgentSessionId;
 
     let req = AcpBackend::set_config_option_request(
         AgentSessionId::new("agent-sess-1"),
@@ -303,7 +303,7 @@ fn set_config_option_request_is_wire_conformant() {
 // session/set_model wire-golden for ACP models-state selection.
 #[test]
 fn set_model_request_is_wire_conformant() {
-    use agent_client_protocol::schema::v1::SessionId as AgentSessionId;
+    use agent_client_protocol::v1::schema::SessionId as AgentSessionId;
 
     let req =
         AcpBackend::set_model_request(AgentSessionId::new("agent-sess-1"), "gpt-5.6-sol[xhigh]");
@@ -331,6 +331,28 @@ fn set_model_request_is_wire_conformant() {
     );
 }
 
+// session/set_title wire-golden for ACP v1 native session naming.
+#[test]
+fn set_session_title_request_is_wire_conformant() {
+    use agent_client_protocol::v1::schema::SessionId as AgentSessionId;
+    use agent_client_protocol::JsonRpcMessage;
+    use bridge_core::ids::SessionId;
+
+    let key = SessionId::parse("ctx/title-wire").unwrap();
+    let req = AcpBackend::set_session_title_request(AgentSessionId::new("agent-sess-1"), &key);
+    assert_eq!(req.method(), "session/set_title");
+    let params: Value = serde_json::to_value(&req).expect("SetSessionTitleRequest serializes");
+
+    let expected_params = serde_json::json!({
+        "sessionId": "agent-sess-1",
+        "title": "ctx_title-wire"
+    });
+    assert_eq!(
+        params, expected_params,
+        "session/set_title params must be {{\"sessionId\":<id>,\"title\":<title>}}, got {params:?}"
+    );
+}
+
 // session/cancel wire-golden [Cl-M4] (ACP §11A). `session/cancel` is a JSON-RPC
 // NOTIFICATION — NOT a request — so the wire frame has a `method` and `params`
 // but NO `id` and no response, with `params:{ "sessionId": <agent id> }`. We
@@ -343,7 +365,7 @@ fn set_model_request_is_wire_conformant() {
 // frame (an `id` appearing) or a renamed/wrong sessionId field is caught here.
 #[test]
 fn cancel_notification_is_a_wire_conformant_notification() {
-    use agent_client_protocol::schema::v1::SessionId as AgentSessionId;
+    use agent_client_protocol::v1::schema::SessionId as AgentSessionId;
 
     // The EXACT notification value the backend transmits for an active session.
     let notif = AcpBackend::cancel_notification(AgentSessionId::new("agent-sess-1"));

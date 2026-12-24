@@ -350,8 +350,11 @@ fn resumed_cli_matches_each_prompt_to_exact_reported_usage() {
         assert!(row.dispatched && row.finalized);
         let usage = row.usage.terminal.as_ref().unwrap();
         assert_eq!(report["usage"]["totalTokens"], usage.total_tokens);
-        assert_eq!(report["usage"]["inputTokens"], usage.input_tokens);
-        assert_eq!(report["usage"]["outputTokens"], usage.output_tokens);
+        assert_eq!(report["usage"]["inputTokens"].as_u64(), usage.input_tokens);
+        assert_eq!(
+            report["usage"]["outputTokens"].as_u64(),
+            usage.output_tokens
+        );
     }
 }
 
@@ -466,8 +469,8 @@ fn eligible_rebuild_cli_preserves_owner_and_exact_provider_usage() {
                 assert!(row.finalized);
                 let usage = row.usage.terminal.as_ref().unwrap();
                 assert_eq!(reported["totalTokens"], usage.total_tokens);
-                assert_eq!(reported["inputTokens"], usage.input_tokens);
-                assert_eq!(reported["outputTokens"], usage.output_tokens);
+                assert_eq!(reported["inputTokens"].as_u64(), usage.input_tokens);
+                assert_eq!(reported["outputTokens"].as_u64(), usage.output_tokens);
             }
         }
     }

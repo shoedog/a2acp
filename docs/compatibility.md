@@ -35,13 +35,15 @@ emitted one `session/update` of kind `session_info_update` for the session. A se
 nothing behind after `session/close`; the control session in the same adapter process left one MCP server
 set behind.
 
-**The opt-in.** `rename_new_sessions = true` on a `cmd = "codex-acp"` entry makes the bridge send that
-prompt once for each agent session it mints, as the last step of session setup and before the session can
-serve a turn. The name is derived from the bridge session key (every character outside `[A-Za-z0-9._:@-]`
-becomes `_`, cut to 96 characters), and the thread appears under that name in codex's own session list. The
-option is off by default and relies entirely on the adapter's `/rename` command: the bridge does not detect
-the command from `available_commands_update`, and it does not use the `_session/rename` extension method
-that 2.2.2 adds and 1.13.1 lacks.
+**The opt-in.** `rename_new_sessions = true` on a `cmd = "codex-acp"` entry makes the bridge name each
+agent session it mints once, as the last step of session setup and before the session can serve a turn.
+When the adapter advertises ACP `sessionCapabilities.title`, the bridge sends `session/set_title` (one
+attempt, never falling back to `/rename` on rejection); otherwise it falls back to the adapter's `/rename`
+slash command (the bridge does not detect `/rename` from `available_commands_update`, and does not use the
+vendor `_session/rename` extension method). The name is derived from the bridge session key (every
+character outside `[A-Za-z0-9._:@-]` becomes `_`, cut to 96 characters), and the thread appears under that
+name in codex's own session list. The option is off by default; on a forked session the optional wait is
+clamped inside the fork's deadline so a slow rename never causes `fork_timeout`.
 
 Accepted limits:
 

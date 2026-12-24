@@ -7887,6 +7887,10 @@ async fn session_status(
                     .map(|r| r.pending(&ctx))
                     .unwrap_or_default(),
             });
+            if let Some(terminal) = s.usage.terminal.as_ref() {
+                result["usage"]["terminal"] =
+                    serde_json::to_value(terminal).expect("TerminalUsage serializes");
+            }
             if let Some(trace) = s.trace {
                 result["trace"] = serde_json::to_value(trace).expect("TraceRefs serializes");
             }
@@ -10729,8 +10733,8 @@ mod tests {
                         }),
                         terminal: Some(TerminalUsage {
                             total_tokens: 99,
-                            input_tokens: 7,
-                            output_tokens: 11,
+                            input_tokens: Some(7),
+                            output_tokens: Some(11),
                             thought_tokens: None,
                             cached_read_tokens: None,
                             cached_write_tokens: None,
@@ -11340,7 +11344,7 @@ mod tests {
             match status {
                 StatusDto::Task(dto) => {
                     assert_eq!(dto.trace.unwrap().turns.unwrap().len(), 2);
-                    assert_eq!(dto.usage.unwrap().terminal.unwrap().input_tokens, 35);
+                    assert_eq!(dto.usage.unwrap().terminal.unwrap().input_tokens, Some(35));
                 }
                 StatusDto::Session(_) => panic!("expected task status"),
             }
@@ -11412,6 +11416,75 @@ mod tests {
             let body = body_string(resp).await;
             let value: serde_json::Value = serde_json::from_str(&body).unwrap();
             assert_eq!(value["result"]["trace"]["turn"], "/turns/turn-warm-latest");
+            // Warm session without terminal usage omits `usage.terminal`.
+            assert!(value["result"]["usage"].get("terminal").is_none());
+        }
+
+        #[tokio::test]
+        async fn session_status_projects_partial_terminal_usage() {
+            let store = Arc::new(MemoryTaskStore::new());
+            let srv =
+                build_with_task_store_and_trace(store, Arc::new(AlwaysGrant), trace_cfg(false));
+            let ctx = ContextId::parse("ctx-warm-partial-usage").unwrap();
+
+            warm_session_for_trace(&srv, &ctx).await;
+            let turn = srv
+                .coordinator()
+                .session_manager
+                .checkout_existing_turn(&ctx)
+                .await
+                .unwrap();
+            srv.coordinator()
+                .session_manager
+                .record_usage(
+                    &ctx,
+                    turn.generation,
+                    &turn.op,
+                    UsageSnapshot {
+                        terminal: Some(TerminalUsage {
+                            total_tokens: 321,
+                            input_tokens: None,
+                            output_tokens: Some(21),
+                            thought_tokens: None,
+                            cached_read_tokens: None,
+                            cached_write_tokens: None,
+                        }),
+                        at_ms: 42,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            srv.coordinator()
+                .session_manager
+                .finish_turn(&ctx, turn.generation, &turn.op)
+                .await;
+
+            let resp = router(srv)
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/")
+                        .header("content-type", "application/json")
+                        .header(SVC_PARAM_VERSION, A2A_PINNED_VERSION)
+                        .header("authorization", "Bearer ok")
+                        .body(jsonrpc_body(
+                            "SessionStatus",
+                            json!({ "contextId": "ctx-warm-partial-usage" }),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = body_string(resp).await;
+            let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(value["result"]["usage"]["terminal"]["totalTokens"], 321);
+            assert_eq!(value["result"]["usage"]["terminal"]["outputTokens"], 21);
+            assert!(value["result"]["usage"]["terminal"]
+                .get("inputTokens")
+                .is_none());
+            assert!(value["result"]["usage"].get("terminal_partial").is_none());
         }
 
         #[tokio::test]

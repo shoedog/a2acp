@@ -179,7 +179,7 @@ guards, single-flight claims) actually live. The typestate seam is preserved for
   `SendStreamingMessage`, `GetTask`, `CancelTask`, `SubscribeToTask`. Version pinned to
   `a2a::VERSION = "1.0"`; header `A2A-Version`. Agent Card served at
   `GET /.well-known/agent-card.json`.
-- **ACP** via `agent-client-protocol` `=1.0.1` (Apache-2.0,
+- **ACP** via `agent-client-protocol` `=5.10.0` (Apache-2.0,
   `github.com/agentclientprotocol/rust-sdk`) — the official SDK drives the full
   conformant lifecycle: `initialize` → `authenticate` → `session/new` →
   `session/set_mode` → `session/set_config_option` (model + effort) →
@@ -238,7 +238,7 @@ addr = "127.0.0.1:8080"
 | `auth_method` | no | Auth method id for `authenticate` (defaults to ChatGPT-style auth when advertised, else the first advertised method); `"none"` skips client-driven `authenticate` entirely for agents already authenticated out-of-band |
 | `pre_authenticated` | no | Skip `authenticate` because credentials are already ambient (for example, `codex login` or a mounted `auth.json`); cannot be combined with `auth_method` |
 | `host_fallback_eligible` | no | Default `false`. Marks only an unsandboxed `kind="acp"` entry as an allowed target for a locally confirmed trusted-own-repo read-only fallback plan; it never asserts content trust or starts a fallback. |
-| `rename_new_sessions` | no | Default `false`; rejected unless `cmd` is `codex-acp` (host or container). The bridge sends the adapter's `/rename <name>` slash command once to each agent session it mints, so the adapter skips the title-generation thread it otherwise starts after the session's first turn, along with that thread's extra model turn and MCP server processes. Best-effort (one attempt, bounded at 5 s; the same session is served whatever comes of it) and tied to the tested adapter versions: see [docs/compatibility.md](docs/compatibility.md#codex-acp-title-generation-thread-and-rename_new_sessions--2026-10-13). |
+| `rename_new_sessions` | no | Default `false`; rejected unless `cmd` is `codex-acp` (host or container). The bridge names each newly minted agent session once (using native `session/set_title` when advertised under `sessionCapabilities.title`, falling back to `/rename <name>` otherwise). Title-thread suppression was measured on `/rename`; verify native `session/set_title` suppression on a new adapter version before relying on it. Best-effort (one attempt, bounded at 5 s and clamped inside fork deadlines; no fallback on rejection; the same session is served whatever comes of it): see [docs/compatibility.md](docs/compatibility.md#codex-acp-title-generation-thread-and-rename_new_sessions--2026-10-13). |
 | `description`, `tags`, `version` | no | Seamed for future per-entry Agent Cards |
 
 Model/effort resolution details, the effort-level-per-model table, and the `kind="api"` fields

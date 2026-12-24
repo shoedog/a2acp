@@ -96,8 +96,10 @@ pub struct UsageCost {
 #[serde(rename_all = "camelCase")]
 pub struct TerminalUsage {
     pub total_tokens: u64,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thought_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -106,14 +108,124 @@ pub struct TerminalUsage {
     pub cached_write_tokens: Option<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct UsageSnapshot {
     pub used: Option<u64>,
     pub size: Option<u64>,
     pub cost: Option<UsageCost>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<TerminalUsage>,
     pub at_ms: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct UsageSnapshotWire {
+    used: Option<u64>,
+    size: Option<u64>,
+    cost: Option<UsageCost>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal: Option<TerminalUsage>,
+    /// Additive persistence field used only when `terminal` omits `input_tokens`
+    /// or `output_tokens`. Prior binaries (`<= v0.5.3`) require non-optional splits
+    /// on `terminal`, so placing partial terminal usage here keeps every durable
+    /// SQLite table (usage ledger, checkpoints, journals, candidate progress)
+    /// readable after an operator rollback while newer binaries recover exact splits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal_partial: Option<TerminalUsage>,
+    at_ms: i64,
+}
+
+impl Serialize for UsageSnapshot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let (terminal, terminal_partial) = match &self.terminal {
+            Some(term) if term.input_tokens.is_none() || term.output_tokens.is_none() => {
+                (None, Some(term.clone()))
+            }
+            other => (other.clone(), None),
+        };
+        UsageSnapshotWire {
+            used: self.used,
+            size: self.size,
+            cost: self.cost.clone(),
+            terminal,
+            terminal_partial,
+            at_ms: self.at_ms,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for UsageSnapshot {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = UsageSnapshotWire::deserialize(deserializer)?;
+        Ok(Self {
+            used: wire.used,
+            size: wire.size,
+            cost: wire.cost,
+            terminal: wire.terminal.or(wire.terminal_partial),
+            at_ms: wire.at_ms,
+        })
+    }
+}
+
+/// Served status DTO serializer for [`UsageSnapshot`].
+///
+/// Unlike durable persistence (which routes partial splits to `terminal_partial`
+/// for `v0.5.3` rollback compatibility), served status responses (`StatusDto`,
+/// MCP `status`) always emit `usage.terminal` directly so clients keep reading
+/// `usage.terminal.totalTokens` while unknown splits are omitted inside it.
+pub mod served_usage_snapshot {
+    use super::*;
+
+    #[derive(Serialize)]
+    struct ServedUsageSnapshot<'a> {
+        used: Option<u64>,
+        size: Option<u64>,
+        cost: &'a Option<UsageCost>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        terminal: &'a Option<TerminalUsage>,
+        at_ms: i64,
+    }
+
+    pub fn serialize<S: serde::Serializer>(
+        value: &UsageSnapshot,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        ServedUsageSnapshot {
+            used: value.used,
+            size: value.size,
+            cost: &value.cost,
+            terminal: &value.terminal,
+            at_ms: value.at_ms,
+        }
+        .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<UsageSnapshot, D::Error> {
+        UsageSnapshot::deserialize(deserializer)
+    }
+}
+
+/// Optional variant of [`served_usage_snapshot`] for `Option<UsageSnapshot>` DTO fields.
+pub mod served_opt_usage_snapshot {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(
+        value: &Option<UsageSnapshot>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(snapshot) => served_usage_snapshot::serialize(snapshot, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<UsageSnapshot>, D::Error> {
+        Option::<UsageSnapshot>::deserialize(deserializer)
+    }
 }
 
 impl UsageSnapshot {

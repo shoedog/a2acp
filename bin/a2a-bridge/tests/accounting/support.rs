@@ -214,8 +214,8 @@ pub fn usage() -> bridge_core::orch::UsageSnapshot {
     bridge_core::orch::UsageSnapshot {
         terminal: Some(bridge_core::orch::TerminalUsage {
             total_tokens: 15,
-            input_tokens: 10,
-            output_tokens: 5,
+            input_tokens: Some(10),
+            output_tokens: Some(5),
             thought_tokens: Some(2),
             cached_read_tokens: Some(3),
             cached_write_tokens: Some(4),

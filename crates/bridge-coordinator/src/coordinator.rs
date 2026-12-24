@@ -624,6 +624,7 @@ pub struct SessionStatusDto {
     pub generation: u64,
     pub idle_age_ms: u128,
     pub capabilities: AgentSessionCaps,
+    #[serde(with = "bridge_core::orch::served_usage_snapshot")]
     pub usage: UsageSnapshot,
     pub over_threshold: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -638,7 +639,10 @@ pub struct TaskStatusDto {
     pub result: Option<String>,
     pub error: Option<String>,
     pub updated_ms: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        with = "bridge_core::orch::served_opt_usage_snapshot"
+    )]
     pub usage: Option<UsageSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace: Option<TraceRefs>,
@@ -3763,12 +3767,15 @@ impl Coordinator {
         }
 
         if let Some(agg) = self.task_store.turn_log_usage_for_task(&rec.id).await? {
+            let total_tokens = agg
+                .total_tokens
+                .unwrap_or_else(|| agg.input_tokens.unwrap_or(0) + agg.output_tokens.unwrap_or(0));
             dto.usage = Some(UsageSnapshot {
                 used: None,
                 size: None,
                 cost: agg.cost,
                 terminal: Some(TerminalUsage {
-                    total_tokens: agg.input_tokens + agg.output_tokens,
+                    total_tokens,
                     input_tokens: agg.input_tokens,
                     output_tokens: agg.output_tokens,
                     thought_tokens: agg.thought_tokens,
@@ -7133,8 +7140,8 @@ mod tests {
                         cost: None,
                         terminal: Some(TerminalUsage {
                             total_tokens: 5,
-                            input_tokens: 2,
-                            output_tokens: 3,
+                            input_tokens: Some(2),
+                            output_tokens: Some(3),
                             thought_tokens: None,
                             cached_read_tokens: None,
                             cached_write_tokens: None,
@@ -7391,8 +7398,8 @@ mod tests {
                 cost: None,
                 terminal: Some(TerminalUsage {
                     total_tokens: 5,
-                    input_tokens: 2,
-                    output_tokens: 3,
+                    input_tokens: Some(2),
+                    output_tokens: Some(3),
                     thought_tokens: None,
                     cached_read_tokens: None,
                     cached_write_tokens: None,
@@ -8952,7 +8959,11 @@ mod tests {
             Err(BridgeError::InvalidRequest { .. })
         ));
 
-        let dto = fixture.coordinator.status(None, Some(id)).await.unwrap();
+        let dto = fixture
+            .coordinator
+            .status(None, Some(id.clone()))
+            .await
+            .unwrap();
         let value = serde_json::to_value(dto).unwrap();
         assert_eq!(value["kind"], "task");
         assert_eq!(value["status"], "working");
@@ -8974,7 +8985,11 @@ mod tests {
             .await
             .unwrap();
 
-        let dto = fixture.coordinator.status(None, Some(id)).await.unwrap();
+        let dto = fixture
+            .coordinator
+            .status(None, Some(id.clone()))
+            .await
+            .unwrap();
 
         match dto {
             StatusDto::Task(task) => {
@@ -9024,8 +9039,8 @@ mod tests {
                 }),
                 terminal: Some(TerminalUsage {
                     total_tokens: 9999,
-                    input_tokens: 7,
-                    output_tokens: 11,
+                    input_tokens: Some(7),
+                    output_tokens: Some(11),
                     thought_tokens: Some(3),
                     cached_read_tokens: Some(5),
                     cached_write_tokens: None,
@@ -9060,7 +9075,11 @@ mod tests {
                 .unwrap();
         }
 
-        let dto = fixture.coordinator.status(None, Some(id)).await.unwrap();
+        let dto = fixture
+            .coordinator
+            .status(None, Some(id.clone()))
+            .await
+            .unwrap();
 
         match dto {
             StatusDto::Task(task) => {
@@ -9070,8 +9089,8 @@ mod tests {
                 assert_eq!(usage.cost.as_ref().unwrap().currency, "USD");
                 assert!((usage.cost.as_ref().unwrap().amount - 1.0).abs() < 0.000_001);
                 let terminal = usage.terminal.unwrap();
-                assert_eq!(terminal.input_tokens, 14);
-                assert_eq!(terminal.output_tokens, 22);
+                assert_eq!(terminal.input_tokens, Some(14));
+                assert_eq!(terminal.output_tokens, Some(22));
                 assert_eq!(terminal.thought_tokens, Some(6));
                 assert_eq!(terminal.cached_read_tokens, Some(10));
                 assert_eq!(terminal.cached_write_tokens, None);
@@ -9122,13 +9141,17 @@ mod tests {
             .await
             .unwrap();
 
-        let dto = fixture.coordinator.status(None, Some(id)).await.unwrap();
+        let dto = fixture
+            .coordinator
+            .status(None, Some(id.clone()))
+            .await
+            .unwrap();
 
         match dto {
             StatusDto::Task(task) => {
                 let usage = task.usage.unwrap();
                 assert!(usage.cost.is_none());
-                assert_eq!(usage.terminal.unwrap().input_tokens, 14);
+                assert_eq!(usage.terminal.unwrap().input_tokens, Some(14));
             }
             StatusDto::Session(_) => panic!("expected task status"),
         }
@@ -9156,17 +9179,37 @@ mod tests {
             .await
             .unwrap();
 
-        let dto = fixture.coordinator.status(None, Some(id)).await.unwrap();
+        let dto = fixture
+            .coordinator
+            .status(None, Some(id.clone()))
+            .await
+            .unwrap();
 
         match dto {
             StatusDto::Task(task) => {
                 let terminal = task.usage.unwrap().terminal.unwrap();
-                assert_eq!(terminal.input_tokens, 7);
-                assert_eq!(terminal.output_tokens, 11);
-                assert_eq!(terminal.total_tokens, 18);
+                assert_eq!(terminal.input_tokens, Some(7));
+                assert_eq!(terminal.output_tokens, Some(11));
+                assert_eq!(terminal.total_tokens, 9999);
             }
             StatusDto::Session(_) => panic!("expected task status"),
         }
+
+        // Adding a second finished turn with no usage keeps the task's known
+        // total under `usage.terminal.totalTokens` while omitting unknown splits
+        // inside `usage.terminal` (never moving to `terminal_partial` on status DTOs).
+        let (_ctx2, finished2, _usage2) = dto_turn_ctx("turn-no-usage", id.as_str(), 20);
+        fixture
+            .task_store
+            .upsert_turn_finished(&finished2)
+            .await
+            .unwrap();
+        let mixed_dto = fixture.coordinator.status(None, Some(id)).await.unwrap();
+        let json = serde_json::to_value(&mixed_dto).unwrap();
+        assert_eq!(json["usage"]["terminal"]["totalTokens"], 9999);
+        assert!(json["usage"]["terminal"].get("inputTokens").is_none());
+        assert!(json["usage"]["terminal"].get("outputTokens").is_none());
+        assert!(json["usage"].get("terminal_partial").is_none());
     }
 
     #[tokio::test]
@@ -9237,7 +9280,7 @@ mod tests {
         match dto {
             StatusDto::Task(task) => {
                 assert_eq!(task.trace.unwrap().turns.unwrap().len(), 2);
-                assert_eq!(task.usage.unwrap().terminal.unwrap().input_tokens, 21);
+                assert_eq!(task.usage.unwrap().terminal.unwrap().input_tokens, Some(21));
             }
             StatusDto::Session(_) => panic!("expected task status"),
         }

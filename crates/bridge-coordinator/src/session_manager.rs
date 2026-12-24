@@ -9700,8 +9700,8 @@ mod tests {
                     cost: None,
                     terminal: Some(bridge_core::orch::TerminalUsage {
                         total_tokens: 321,
-                        input_tokens: 300,
-                        output_tokens: 21,
+                        input_tokens: Some(300),
+                        output_tokens: Some(21),
                         thought_tokens: None,
                         cached_read_tokens: None,
                         cached_write_tokens: None,

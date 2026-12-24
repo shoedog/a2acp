@@ -84,7 +84,11 @@ pub enum FrameKind {
         node: String,
         ok: bool,
         output: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "bridge_core::orch::served_opt_usage_snapshot"
+        )]
         usage: Option<bridge_core::orch::UsageSnapshot>,
         #[serde(skip_serializing_if = "Option::is_none")]
         terminal_json: Option<String>,
@@ -8333,5 +8337,37 @@ mod frame_tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn node_finished_sse_frame_serializes_partial_usage_under_served_terminal_key() {
+        let partial = bridge_core::orch::UsageSnapshot {
+            terminal: Some(bridge_core::orch::TerminalUsage {
+                total_tokens: 321,
+                input_tokens: None,
+                output_tokens: Some(21),
+                thought_tokens: None,
+                cached_read_tokens: None,
+                cached_write_tokens: None,
+            }),
+            at_ms: 100,
+            ..Default::default()
+        };
+        let event = OrchEventKind::NodeFinished {
+            node: "n".into(),
+            ok: true,
+            output: "ok".into(),
+            usage: Some(partial),
+            terminal_json: None,
+            policy_trigger_json: None,
+        };
+        for phase in [Phase::Live, Phase::Snapshot] {
+            let frame = project_orch_frame(&event, phase, 5).unwrap();
+            let wire = serde_json::to_value(&frame).unwrap();
+            assert_eq!(wire["usage"]["terminal"]["totalTokens"], 321);
+            assert_eq!(wire["usage"]["terminal"]["outputTokens"], 21);
+            assert!(wire["usage"]["terminal"].get("inputTokens").is_none());
+            assert!(wire["usage"].get("terminal_partial").is_none());
+        }
     }
 }

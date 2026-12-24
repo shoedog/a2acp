@@ -211,8 +211,8 @@ impl AgentBackend for Provider {
                 Ok(Update::Usage(bridge_core::orch::UsageSnapshot {
                     terminal: Some(bridge_core::orch::TerminalUsage {
                         total_tokens: 15,
-                        input_tokens: 10,
-                        output_tokens: 5,
+                        input_tokens: Some(10),
+                        output_tokens: Some(5),
                         thought_tokens: None,
                         cached_read_tokens: None,
                         cached_write_tokens: None,
