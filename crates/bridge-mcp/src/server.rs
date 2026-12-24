@@ -81,14 +81,18 @@ where
                     None
                 };
                 if let Some(reply) = reply {
-                    let mut buf =
-                        serde_json::to_vec(&reply).map_err(|_| BridgeError::FrameError)?;
+                    let mut buf = match serde_json::to_vec(&reply) {
+                        Ok(buf) => buf,
+                        Err(_) => {
+                            coord.shutdown().await;
+                            return Err(BridgeError::FrameError);
+                        }
+                    };
                     buf.push(b'\n');
-                    write
-                        .write_all(&buf)
-                        .await
-                        .map_err(|_| BridgeError::FrameError)?;
-                    let _ = write.flush().await;
+                    if write.write_all(&buf).await.is_err() || write.flush().await.is_err() {
+                        coord.shutdown().await;
+                        return Err(BridgeError::FrameError);
+                    }
                 }
             }
         }
@@ -131,7 +135,7 @@ async fn dispatch(id: &Value, params: &Value, coord: &Coordinator) -> Value {
             (Err(e), _) | (_, Err(e)) => Err(e),
         },
         "continue" => match (
-            OpParams::from_mcp_args(&args),
+            OpParams::from_mcp_args_for_continue(&args),
             bridge_coordinator::params::attempt_identity_from_mcp_args(&args),
         ) {
             (Ok(p), Ok(identity)) => {
@@ -219,6 +223,13 @@ async fn dispatch(id: &Value, params: &Value, coord: &Coordinator) -> Value {
                 .cancel_task(task)
                 .await
                 .map(|cancelled| json!({ "cancelled": cancelled })),
+            Err(e) => Err(e),
+        },
+        "handoff_preview" => match parse_ctx(&args) {
+            Ok(ctx) => coord
+                .handoff_preview(&ctx)
+                .await
+                .map(|seed| json!({ "seed": seed })),
             Err(e) => Err(e),
         },
         other => return transport::iserror(id, format!("unknown tool {other}")),

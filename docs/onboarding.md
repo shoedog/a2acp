@@ -444,6 +444,10 @@ can discard that history. An export over 128 KiB or 2,048 recorded events is ref
 
 For unary or streaming sends, set `message.metadata["a2a-bridge.handoff_from"]`, an explicit
 `a2a-bridge.agent` and an unused `message.contextId`. You can also specify `a2a-bridge.model`.
+On `a2a-bridge mcp`, call `handoff_preview` with `context` to inspect the seed and `run` with
+`handoff_from`, an explicit unused `context`, and an explicit compatible `agent` (plus optional
+`model`/`effort`). All tool calls on one `a2a-bridge mcp` process share one dedicated MCP caller
+identity isolated from A2A callers; `handoff_from` is refused under an installed budget policy.
 The source must be idle, owned by the same caller and free of pending injections or seeds.
 The target inherits its working directory. Launcher, sandbox and mounts, configured directories,
 mode, MCP configuration and authentication posture must match. Different launchers such as
@@ -509,8 +513,12 @@ a2a-bridge submit --input claim-2.md --fork-from packet                    # the
   claude-agent-acp 0.119.2, codex-acp 2.17.0, OpenCode 1.19.6 and Antigravity (`agy`) 1.6.2 advertise it.
 - The key names a local session, so it is never forwarded: delegation sends no request metadata to a peer, and a
   request that would route to a peer is refused (`fork_backend_unsupported`) before anything is sent.
-- Not covered: forking from the MCP surface (a follow-up), forking inside a workflow node, and lineage across a
-  bridge restart beyond what context persistence already keeps.
+- On `a2a-bridge mcp`, pass `fork_from` to `run` with an optional unused `context` (allocated and
+  returned in `context` when omitted), optional `agent` (inherits the source's agent when omitted),
+  and optional `model`/`effort`/`mode`/`cwd` overrides layered on top of the source's config.
+  Refusals return `isError: true` with `"fork refused: <reason>"` using the same stable codes above.
+- Not covered: forking inside a workflow node, and lineage across a bridge restart beyond what
+  context persistence already keeps.
 
 ### Workflow node selections
 

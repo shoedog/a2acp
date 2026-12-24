@@ -561,9 +561,13 @@ async fn initialize_echoes_version_and_lists_tools() {
     assert_eq!(replies.len(), 2);
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
     assert!(replies[0]["result"]["capabilities"]["tools"].is_object());
-    let names: Vec<&str> = replies[1]["result"]["tools"]
-        .as_array()
-        .unwrap()
+    let tools = replies[1]["result"]["tools"].as_array().unwrap();
+    let run_props = &tools[0]["inputSchema"]["properties"];
+    assert!(run_props.get("fork_from").is_some());
+    assert!(run_props.get("handoff_from").is_some());
+    assert_eq!(tools[8]["name"], "handoff_preview");
+    assert_eq!(tools[8]["inputSchema"]["required"], json!(["context"]));
+    let names: Vec<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
@@ -577,9 +581,79 @@ async fn initialize_echoes_version_and_lists_tools() {
             "run_workflow",
             "status",
             "clear",
-            "cancel_task"
+            "cancel_task",
+            "handoff_preview"
         ]
     );
+}
+
+#[tokio::test]
+async fn continue_and_run_workflow_reject_disallowed_fork_handoff_and_session_fields() {
+    let fixture = fixture();
+    let mut reqs = initialize_reqs();
+    reqs.push(req(
+        2,
+        "tools/call",
+        json!({
+            "name": "continue",
+            "arguments": with_attempt_identity(json!({
+                "input": "next",
+                "context": "ctx-1",
+                "agent": "codex"
+            }))
+        }),
+    ));
+    reqs.push(req(
+        3,
+        "tools/call",
+        json!({
+            "name": "continue",
+            "arguments": with_attempt_identity(json!({
+                "input": "next",
+                "context": "ctx-1",
+                "fork_from": "ctx-0"
+            }))
+        }),
+    ));
+    reqs.push(req(
+        4,
+        "tools/call",
+        json!({
+            "name": "run_workflow",
+            "arguments": with_attempt_identity(json!({
+                "workflow": "code-review",
+                "input": "---\ntask-type: freeform\n---\nreview",
+                "fork_from": "ctx-0"
+            }))
+        }),
+    ));
+    reqs.push(req(
+        5,
+        "tools/call",
+        json!({
+            "name": "run_workflow",
+            "arguments": with_attempt_identity(json!({
+                "workflow": "code-review",
+                "input": "---\ntask-type: freeform\n---\nreview",
+                "handoff_from": "ctx-0"
+            }))
+        }),
+    ));
+
+    let replies = run_session(fixture.coord.clone(), reqs).await;
+    assert_eq!(replies.len(), 5);
+    for reply in &replies[1..] {
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+    }
+    assert!(
+        replies[3]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("fork_backend_unsupported"),
+        "{}",
+        replies[3]
+    );
+    assert_eq!(fixture.backend.prompts(), 0);
 }
 
 #[tokio::test]
@@ -656,6 +730,8 @@ async fn tools_call_inject_queues_for_existing_context() {
                 skill: None,
                 input: "hello".into(),
                 context: None,
+                fork_from: None,
+                handoff_from: None,
                 agent: Some(AgentId::parse("codex").unwrap()),
                 model: None,
                 effort: None,
