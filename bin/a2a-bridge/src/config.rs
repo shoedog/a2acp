@@ -3125,17 +3125,30 @@ fn is_relevant_config_event(ev: &notify::Event, filter_name: Option<&std::ffi::O
     }
 }
 
+/// Wait for `debounce` of quiet on `raw_rx`, bounded by `max_wait`.
+///
+/// Returns `true` if a signal was consumed right as the clock crossed `max_wait` and must be
+/// carried into the next reload pass rather than dropped.
 async fn wait_quiet_debounce(
     raw_rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
     debounce: std::time::Duration,
     max_wait: std::time::Duration,
-) {
+) -> bool {
+    wait_quiet_debounce_with_clock(raw_rx, debounce, max_wait, tokio::time::Instant::now).await
+}
+
+async fn wait_quiet_debounce_with_clock(
+    raw_rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+    debounce: std::time::Duration,
+    max_wait: std::time::Duration,
+    mut now_fn: impl FnMut() -> tokio::time::Instant,
+) -> bool {
     use std::future::Future;
 
     if debounce.is_zero() || max_wait.is_zero() {
-        return;
+        return false;
     }
-    let start = tokio::time::Instant::now();
+    let start = now_fn();
     let max_deadline = start + max_wait;
     let mut deadline = (start + debounce).min(max_deadline);
 
@@ -3146,22 +3159,45 @@ async fn wait_quiet_debounce(
     let mut rx_closed = false;
 
     std::future::poll_fn(|cx| loop {
-        let now = tokio::time::Instant::now();
+        let now = now_fn();
         // Absolute clock cap always takes precedence before polling timers or `raw_rx`.
         // Checking `now >= max_deadline` directly avoids Tokio's 1 ms timer-wheel tick
         // rounding from letting `raw_rx` consume signals at or after the cap.
         if now >= max_deadline || max_sleep.as_mut().poll(cx).is_ready() {
-            return std::task::Poll::Ready(());
+            return std::task::Poll::Ready(false);
         }
 
         let quiet_ready = now >= deadline || quiet_sleep.as_mut().poll(cx).is_ready();
 
         if !rx_closed {
-            // Single non-blocking `poll_recv` (never blocks/parks the executor thread like
+            // Recheck the absolute clock right before polling `raw_rx` in case this task was
+            // descheduled between the timer poll and channel poll.
+            if now_fn() >= max_deadline {
+                return std::task::Poll::Ready(false);
+            }
+
+            // Single non-blocking `poll_recv` (never parks the executor thread like
             // `try_recv()` can when a sender has reserved a slot and been descheduled).
-            match raw_rx.poll_recv(cx) {
+            // At the quiet boundary, inspect the queue unconstrained so an exhausted Tokio
+            // task coop budget cannot falsely return Pending and skip a queued extension.
+            let recv_poll = if quiet_ready {
+                std::pin::Pin::new(&mut tokio::task::coop::unconstrained(std::future::poll_fn(
+                    |cx| raw_rx.poll_recv(cx),
+                )))
+                .poll(cx)
+            } else {
+                raw_rx.poll_recv(cx)
+            };
+
+            match recv_poll {
                 std::task::Poll::Ready(Some(())) => {
-                    let next_deadline = (tokio::time::Instant::now() + debounce).min(max_deadline);
+                    let recv_now = now_fn();
+                    if recv_now >= max_deadline {
+                        // Signal was consumed as the clock crossed `max_deadline`: honor the
+                        // cap now AND carry the signal into the next reload pass.
+                        return std::task::Poll::Ready(true);
+                    }
+                    let next_deadline = (recv_now + debounce).min(max_deadline);
                     if next_deadline > deadline {
                         deadline = next_deadline;
                         quiet_sleep.as_mut().reset(deadline);
@@ -3176,11 +3212,11 @@ async fn wait_quiet_debounce(
         }
 
         if quiet_ready {
-            return std::task::Poll::Ready(());
+            return std::task::Poll::Ready(false);
         }
         return std::task::Poll::Pending;
     })
-    .await;
+    .await
 }
 
 #[async_trait::async_trait]
@@ -3270,14 +3306,16 @@ impl bridge_core::ports::ConfigSource for FileConfigSource {
             // once and then terminates when `raw_rx` returns `None`.
             let _watcher = watcher;
 
+            let mut carry_signal = false;
             loop {
-                // Block until at least one change signal arrives.
-                if raw_rx.recv().await.is_none() {
+                // Block until at least one change signal arrives (or consume a signal carried
+                // across the previous pass's hard debounce cap).
+                if !std::mem::take(&mut carry_signal) && raw_rx.recv().await.is_none() {
                     break; // watcher dropped (only happens at task end) → stop.
                 }
                 // (b) Trailing-edge debounce: wait for 200 ms of quiet (capped at 2 s) so a
                 // burst of events or a save straddling the startup window settles before reading.
-                wait_quiet_debounce(
+                carry_signal = wait_quiet_debounce(
                     &mut raw_rx,
                     std::time::Duration::from_millis(200),
                     std::time::Duration::from_secs(2),
@@ -4940,6 +4978,100 @@ addr="127.0.0.1:8080"
             rx.try_recv().is_ok() && rx.try_recv().is_ok() && rx.try_recv().is_err(),
             "both events queued at the hard cap must remain available for the next pass"
         );
+        // Re-align the paused clock onto an exact 1 ms tick boundary for the next subtest.
+        tokio::time::advance(std::time::Duration::from_micros(500)).await;
+
+        // 4) Exhausted Tokio task coop budget at the quiet boundary: drain a dummy channel in
+        //    the same poll until Tokio's budget hits zero, then poll `wait_quiet_debounce` at
+        //    t = 200 ms with a queued signal. It must still observe the signal and extend to 400 ms.
+        let started3 = tokio::time::Instant::now();
+        let mut fut3 = Box::pin(wait_quiet_debounce(&mut rx, debounce, max_wait));
+        assert!(futures::poll!(&mut fut3).is_pending());
+        tokio::time::advance(debounce).await;
+        tx.send(()).unwrap();
+        let (dtx, mut drx) = tokio::sync::mpsc::unbounded_channel();
+        for _ in 0..256 {
+            dtx.send(()).unwrap();
+        }
+        let pending_under_zero_budget = std::future::poll_fn(|cx| {
+            use std::future::Future;
+            let mut drained = 0usize;
+            while drx.poll_recv(cx).is_ready() {
+                drained += 1;
+            }
+            assert!(
+                drained > 0 && drained < 256,
+                "coop budget must be exhausted before polling wait_quiet_debounce"
+            );
+            std::task::Poll::Ready(fut3.as_mut().poll(cx).is_pending())
+        })
+        .await;
+        assert!(
+            pending_under_zero_budget,
+            "exhausted coop budget at quiet boundary must not bypass quiet-window extension"
+        );
+        let carried3 = (&mut fut3).await;
+        drop(fut3);
+        assert!(!carried3);
+        assert_eq!(
+            started3.elapsed(),
+            std::time::Duration::from_millis(400),
+            "quiet-boundary extension under exhausted budget must still settle at 400 ms"
+        );
+
+        // 5) Mid-poll deschedule crossing `max_deadline`:
+        //    (a) Clock crosses cap between top-of-loop check and pre-recv recheck -> stops
+        //        before consuming the signal (`carry = false`, signal stays in `rx`).
+        let base_a = tokio::time::Instant::now();
+        let mut step_a = 0usize;
+        let clock_a = move || {
+            let t = match step_a {
+                0 => base_a,
+                1 => base_a + std::time::Duration::from_millis(499),
+                _ => base_a + max_wait,
+            };
+            step_a += 1;
+            t
+        };
+        tx.send(()).unwrap();
+        let mut fut_a = Box::pin(wait_quiet_debounce_with_clock(
+            &mut rx, debounce, max_wait, clock_a,
+        ));
+        assert_eq!(
+            futures::poll!(&mut fut_a),
+            std::task::Poll::Ready(false),
+            "crossing cap before pre-recv recheck must stop without consuming signal"
+        );
+        drop(fut_a);
+        assert!(
+            rx.try_recv().is_ok() && rx.try_recv().is_err(),
+            "signal must remain in rx when cap is caught by pre-recv recheck"
+        );
+
+        //    (b) Clock crosses cap during `poll_recv` itself -> consumes signal and returns
+        //        `carry = true` so `watch()` runs a follow-up pass without losing the signal.
+        let base_b = tokio::time::Instant::now();
+        let mut step_b = 0usize;
+        let clock_b = move || {
+            let t = match step_b {
+                0 => base_b,
+                1 | 2 => base_b + std::time::Duration::from_millis(499),
+                _ => base_b + max_wait,
+            };
+            step_b += 1;
+            t
+        };
+        tx.send(()).unwrap();
+        let mut fut_b = Box::pin(wait_quiet_debounce_with_clock(
+            &mut rx, debounce, max_wait, clock_b,
+        ));
+        assert_eq!(
+            futures::poll!(&mut fut_b),
+            std::task::Poll::Ready(true),
+            "consuming a signal as the clock crosses max_deadline must return carry = true"
+        );
+        drop(fut_b);
+        assert!(rx.try_recv().is_err());
     }
 
     // -----------------------------------------------------------------------
