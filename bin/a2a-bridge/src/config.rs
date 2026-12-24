@@ -3197,12 +3197,10 @@ impl bridge_core::ports::ConfigSource for FileConfigSource {
                 }
             }
         });
-        // Enqueue one post-registration reconciliation check through the same 200 ms debounce
-        // loop so any edit between startup/seed read and `w.watch()` is picked up without
-        // publishing a half-written in-place save.
-        if watcher.is_some() {
-            let _ = init_tx.send(());
-        }
+        // Always enqueue one post-registration reconciliation check through the same 200 ms
+        // trailing-edge debounce loop — even if watcher setup failed — then drop `init_tx` so
+        // the stream closes cleanly after that attempt when `watcher` is `None`.
+        let _ = init_tx.send(());
         drop(init_tx);
 
         #[cfg(test)]
@@ -3210,8 +3208,8 @@ impl bridge_core::ports::ConfigSource for FileConfigSource {
 
         tokio::spawn(async move {
             // (c) Keep the watcher alive for the whole task — `notify` stops delivering
-            // events the instant it is dropped. `None` = init failed; the loop below then
-            // idles until the receiver is dropped.
+            // events the instant it is dropped. `None` = init failed; the loop below reconciles
+            // once and then terminates when `raw_rx` returns `None`.
             let _watcher = watcher;
 
             loop {
@@ -3219,9 +3217,27 @@ impl bridge_core::ports::ConfigSource for FileConfigSource {
                 if raw_rx.recv().await.is_none() {
                     break; // watcher dropped (only happens at task end) → stop.
                 }
-                // (b) Debounce: let a burst of events for one logical save settle, then
-                // drain the backlog so we re-load exactly once per settled edit.
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                // (b) Trailing-edge debounce: wait for 200 ms of quiet (capped at 2 s) so a
+                // burst of events or a save straddling the startup window settles before reading.
+                let debounce = std::time::Duration::from_millis(200);
+                let max_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+                let mut deadline = tokio::time::Instant::now() + debounce;
+                loop {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(remaining, raw_rx.recv()).await {
+                        Ok(Some(())) => {
+                            deadline = (tokio::time::Instant::now() + debounce).min(max_deadline);
+                        }
+                        Ok(None) => {
+                            tokio::time::sleep_until(deadline).await;
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
                 while raw_rx.try_recv().is_ok() {}
 
                 // Re-load by PATH (not inode) so we pick up the freshly-renamed file, and skip
@@ -4672,18 +4688,25 @@ addr="127.0.0.1:8080"
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a2a-bridge.toml");
-        // Intermediate valid prefix on disk when watch() starts (e.g., partial in-place save),
-        // replaced by final V2 40ms later — debounce must emit only V2, never the intermediate prefix.
-        let intermediate = "default = \"mid\"\n[[agents]]\nid = \"mid\"\ncmd = \"echo\"\n";
-        std::fs::write(&path, intermediate).unwrap();
+        // Start with V1 on disk; write a valid intermediate snapshot near the end of the
+        // initial 200 ms startup window (at 150 ms) and finish with V2 after the original
+        // 200 ms deadline (at 240 ms). Trailing-edge debounce must restart on the 150 ms
+        // event and emit ONLY V2, never the intermediate snapshot.
+        std::fs::write(&path, V1_STRING).unwrap();
 
         let src = FileConfigSource::with_initial_bytes(path.clone(), V1_STRING.as_bytes().to_vec());
         let mut stream = src.watch();
 
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-        let tmp = dir.path().join(".v2.tmp");
-        std::fs::write(&tmp, V2_STRING).unwrap();
-        std::fs::rename(&tmp, &path).unwrap();
+        let intermediate = "default = \"mid\"\n[[agents]]\nid = \"mid\"\ncmd = \"echo\"\n";
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let tmp_mid = dir.path().join(".mid.tmp");
+        std::fs::write(&tmp_mid, intermediate).unwrap();
+        std::fs::rename(&tmp_mid, &path).unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+        let tmp_v2 = dir.path().join(".v2.tmp");
+        std::fs::write(&tmp_v2, V2_STRING).unwrap();
+        std::fs::rename(&tmp_v2, &path).unwrap();
 
         let snap = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
             .await
