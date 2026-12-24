@@ -3130,6 +3130,8 @@ async fn wait_quiet_debounce(
     debounce: std::time::Duration,
     max_wait: std::time::Duration,
 ) {
+    use std::future::Future;
+
     if debounce.is_zero() || max_wait.is_zero() {
         return;
     }
@@ -3141,52 +3143,44 @@ async fn wait_quiet_debounce(
     tokio::pin!(max_sleep);
     let quiet_sleep = tokio::time::sleep_until(deadline);
     tokio::pin!(quiet_sleep);
+    let mut rx_closed = false;
 
-    loop {
-        tokio::select! {
-            biased;
-            // Absolute cap always takes precedence — never poll or consume `raw_rx` at or
-            // after `max_deadline` so trailing events remain queued for the next pass.
-            _ = &mut max_sleep => {
-                break;
-            }
-            // Quiet window expired before `max_deadline`: recheck the clock against the cap,
-            // then extend the quiet window if a boundary event is already queued.
-            _ = &mut quiet_sleep => {
-                let now = tokio::time::Instant::now();
-                if now >= max_deadline {
-                    break;
-                }
-                if raw_rx.try_recv().is_ok() {
-                    deadline = (now + debounce).min(max_deadline);
-                    quiet_sleep.as_mut().reset(deadline);
+    std::future::poll_fn(|cx| loop {
+        let now = tokio::time::Instant::now();
+        // Absolute clock cap always takes precedence before polling timers or `raw_rx`.
+        // Checking `now >= max_deadline` directly avoids Tokio's 1 ms timer-wheel tick
+        // rounding from letting `raw_rx` consume signals at or after the cap.
+        if now >= max_deadline || max_sleep.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(());
+        }
+
+        let quiet_ready = now >= deadline || quiet_sleep.as_mut().poll(cx).is_ready();
+
+        if !rx_closed {
+            // Single non-blocking `poll_recv` (never blocks/parks the executor thread like
+            // `try_recv()` can when a sender has reserved a slot and been descheduled).
+            match raw_rx.poll_recv(cx) {
+                std::task::Poll::Ready(Some(())) => {
+                    let next_deadline = (tokio::time::Instant::now() + debounce).min(max_deadline);
+                    if next_deadline > deadline {
+                        deadline = next_deadline;
+                        quiet_sleep.as_mut().reset(deadline);
+                    }
                     continue;
                 }
-                break;
-            }
-            // Event arrived before both deadlines: consume one signal and reset the trailing
-            // quiet window (capped at `max_deadline`). No drain-until-empty loop, so a rapid
-            // producer cannot starve `max_sleep`.
-            msg = raw_rx.recv() => {
-                match msg {
-                    Some(()) => {
-                        let next_deadline = (tokio::time::Instant::now() + debounce).min(max_deadline);
-                        if next_deadline > deadline {
-                            deadline = next_deadline;
-                            quiet_sleep.as_mut().reset(deadline);
-                        }
-                    }
-                    None => {
-                        // Sender dropped (e.g. watcher init failed after enqueueing startup
-                        // reconciliation): finish the remaining quiet window (<= max_deadline)
-                        // so the caller still reconciles once before exiting.
-                        quiet_sleep.await;
-                        break;
-                    }
+                std::task::Poll::Ready(None) => {
+                    rx_closed = true;
                 }
+                std::task::Poll::Pending => {}
             }
         }
-    }
+
+        if quiet_ready {
+            return std::task::Poll::Ready(());
+        }
+        return std::task::Poll::Pending;
+    })
+    .await;
 }
 
 #[async_trait::async_trait]
@@ -4916,9 +4910,12 @@ addr="127.0.0.1:8080"
         );
 
         // 3) Hard-cap precedence with events queued at expiry: keep extending up to `max_wait`,
-        //    then advance to exact `max_wait` and queue two events BEFORE polling. `max_sleep`
-        //    must take priority, complete at exact `max_wait`, and leave BOTH queued events
-        //    untouched in `rx` for the next pass.
+        //    then advance to exact `max_wait` and queue two events BEFORE polling. Start half a
+        //    millisecond into a timer tick so `max_sleep` (rounded up to the next 1 ms tick by
+        //    Tokio) is still Pending at exact `max_deadline`: the direct clock check must still
+        //    complete immediately at exact `max_wait` and leave BOTH queued events untouched in
+        //    `rx` for the next pass.
+        tokio::time::advance(std::time::Duration::from_micros(500)).await;
         let started2 = tokio::time::Instant::now();
         let mut fut2 = Box::pin(wait_quiet_debounce(&mut rx, debounce, max_wait));
         assert!(futures::poll!(&mut fut2).is_pending());
@@ -4928,14 +4925,14 @@ addr="127.0.0.1:8080"
         tokio::time::advance(std::time::Duration::from_millis(150)).await;
         tx.send(()).unwrap();
         assert!(futures::poll!(&mut fut2).is_pending());
-        // Clock is at 300 ms, quiet deadline is clamped to max_wait (500 ms). Advance to exact
-        // 500 ms and queue two events before polling again.
+        // Clock is at +300 ms (halfway into a tick), quiet deadline is clamped to max_wait (+500 ms).
+        // Advance to exact +500 ms (before Tokio's next 1 ms timer tick) and queue two events.
         tokio::time::advance(std::time::Duration::from_millis(200)).await;
         tx.send(()).unwrap();
         tx.send(()).unwrap();
         assert!(
             futures::poll!(&mut fut2).is_ready(),
-            "hard max_wait cap must complete immediately even when events are queued at expiry"
+            "hard max_wait cap must complete at exact max_deadline even before Tokio's next 1 ms tick"
         );
         drop(fut2);
         assert_eq!(started2.elapsed(), max_wait);
