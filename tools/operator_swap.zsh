@@ -354,7 +354,7 @@ printf '%s\n' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
   | "$release_bin" mcp --config "$mcp_dir/a2a-bridge.toml" > "$swap_dir/mcp-live.json" 2> "$swap_dir/mcp-live.err"
-jq -se --arg v "$expected_version" '.[0].result.serverInfo.version == $v and (.[1].result.tools | length) == 8' "$swap_dir/mcp-live.json"
+jq -se --arg v "$expected_version" '.[0].result.serverInfo.version == $v and (.[1].result.tools | length) == 9' "$swap_dir/mcp-live.json"
 
 shasum -a 256 "$release_bin" "$live_cfg" "$HOME/.local/bin/a2a-bridge" "$HOME/.local/bin/a2a-bridge-operator" | tee "$swap_dir/hashes"
 echo "Operator swap to v${expected_version} complete (PID ${new_pid})."

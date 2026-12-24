@@ -63,8 +63,8 @@ async fn mcp_subcommand_handshake_and_tool_call_over_real_pipes() {
     assert_eq!(frames[0]["id"], 1);
     assert_eq!(frames[0]["result"]["protocolVersion"], "2024-11-05");
     assert_eq!(frames[1]["id"], 2);
-    // Slice 9 added the `inject` + `permit` tools (6 -> 8).
-    assert_eq!(frames[1]["result"]["tools"].as_array().unwrap().len(), 8);
+    // MCP tools: run, continue, inject, permit, run_workflow, status, clear, cancel_task, handoff_preview (9).
+    assert_eq!(frames[1]["result"]["tools"].as_array().unwrap().len(), 9);
     assert_eq!(frames[2]["id"], 3);
     assert_eq!(frames[2]["result"]["isError"], true);
 

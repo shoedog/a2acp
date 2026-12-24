@@ -16,6 +16,8 @@ pub struct OpParams {
     pub skill: Option<String>,
     pub input: String,
     pub context: Option<ContextId>,
+    pub fork_from: Option<ContextId>,
+    pub handoff_from: Option<ContextId>,
     pub agent: Option<AgentId>,
     pub model: Option<String>,
     pub effort: Option<Effort>,
@@ -158,7 +160,9 @@ impl OpParams {
             workflow: string_field(v, "workflow").map(str::to_string),
             skill: string_field(v, "skill").map(str::to_string),
             input,
-            context: parse_context(string_field(v, "context"))?,
+            context: parse_optional_context_field(v, "context")?,
+            fork_from: parse_optional_context_field(v, "fork_from")?,
+            handoff_from: parse_optional_context_field(v, "handoff_from")?,
             agent: parse_agent(string_field(v, "agent"))?,
             model: string_field(v, "model").map(str::to_string),
             effort: parse_effort(string_field(v, "effort"))?,
@@ -167,9 +171,49 @@ impl OpParams {
         })
     }
 
-    /// FIX-7: the run_workflow form rejects per-agent overrides.
+    /// The `continue` form accepts only `context`, `input`, and optional `model`/`effort`
+    /// (plus attempt identity) and rejects fields that cannot change on a retained session.
+    pub fn from_mcp_args_for_continue(v: &serde_json::Value) -> Result<Self, BridgeError> {
+        let p = Self::from_mcp_args(v)?;
+        if p.fork_from.is_some() {
+            return Err(BridgeError::InvalidRequest { field: "fork_from" });
+        }
+        if p.handoff_from.is_some() {
+            return Err(BridgeError::InvalidRequest {
+                field: "handoff_from",
+            });
+        }
+        if p.agent.is_some()
+            || p.mode.is_some()
+            || p.cwd.is_some()
+            || p.workflow.is_some()
+            || p.skill.is_some()
+            || has_non_null_field(v, "agent")
+            || has_non_null_field(v, "mode")
+            || has_non_null_field(v, "cwd")
+            || has_non_null_field(v, "workflow")
+            || has_non_null_field(v, "skill")
+        {
+            return Err(BridgeError::InvalidRequest {
+                field: "agent/mode/cwd/workflow/skill (continue only accepts model/effort)",
+            });
+        }
+        Ok(p)
+    }
+
+    /// FIX-7: the run_workflow form rejects per-agent overrides and session fork/handoff.
     pub fn from_mcp_args_for_workflow(v: &serde_json::Value) -> Result<Self, BridgeError> {
         let p = Self::from_mcp_args(v)?;
+        if p.fork_from.is_some() {
+            return Err(BridgeError::ForkRefused {
+                reason: bridge_core::error::ForkRefusal::BackendUnsupported,
+            });
+        }
+        if p.handoff_from.is_some() {
+            return Err(BridgeError::InvalidRequest {
+                field: "handoff_from",
+            });
+        }
         if p.agent.is_some() || p.model.is_some() || p.effort.is_some() || p.mode.is_some() {
             return Err(BridgeError::InvalidRequest {
                 field: "agent/model/effort/mode (run_workflow ignores overrides)",
@@ -185,6 +229,8 @@ impl OpParams {
     pub fn from_cli_flags(args: &[String], input: String) -> Result<Self, BridgeError> {
         let mut positionals = Vec::new();
         let mut context = None;
+        let mut fork_from = None;
+        let mut handoff_from = None;
         let mut agent = None;
         let mut model = None;
         let mut effort = None;
@@ -197,6 +243,12 @@ impl OpParams {
             match args[idx].as_str() {
                 "--context" => {
                     context = Some(cli_value(args, &mut idx, "context")?.to_string());
+                }
+                "--fork-from" => {
+                    fork_from = Some(cli_value(args, &mut idx, "fork_from")?.to_string());
+                }
+                "--handoff-from" => {
+                    handoff_from = Some(cli_value(args, &mut idx, "handoff_from")?.to_string());
                 }
                 "--agent" => {
                     agent = Some(cli_value(args, &mut idx, "agent")?.to_string());
@@ -243,6 +295,8 @@ impl OpParams {
             skill: (!run_workflow_shape).then_some(route).flatten(),
             input,
             context: parse_context(context.as_deref())?,
+            fork_from: parse_context_field(fork_from.as_deref(), "fork_from")?,
+            handoff_from: parse_context_field(handoff_from.as_deref(), "handoff_from")?,
             agent: parse_agent(agent.as_deref())?,
             model,
             effort: parse_effort(effort.as_deref())?,
@@ -261,6 +315,14 @@ impl OpParams {
             skill: metadata_string(md, "a2a-bridge.skill").map(str::to_string),
             input,
             context: parse_context(metadata_string(md, "a2a-bridge.context"))?,
+            fork_from: parse_context_field(
+                metadata_string(md, "a2a-bridge.fork_from"),
+                "a2a-bridge.fork_from",
+            )?,
+            handoff_from: parse_context_field(
+                metadata_string(md, "a2a-bridge.handoff_from"),
+                "a2a-bridge.handoff_from",
+            )?,
             agent: parse_agent(metadata_string(md, "a2a-bridge.agent"))?,
             model: metadata_string(md, "a2a-bridge.model").map(str::to_string),
             effort: parse_effort(metadata_string(md, "a2a-bridge.effort"))?,
@@ -375,6 +437,23 @@ fn string_field<'a>(v: &'a serde_json::Value, field: &str) -> Option<&'a str> {
     v.get(field).and_then(|x| x.as_str())
 }
 
+fn has_non_null_field(v: &serde_json::Value, field: &str) -> bool {
+    v.get(field).is_some_and(|x| !x.is_null())
+}
+
+fn parse_optional_context_field(
+    v: &serde_json::Value,
+    field: &'static str,
+) -> Result<Option<ContextId>, BridgeError> {
+    match v.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(raw)) => ContextId::parse(raw)
+            .map(Some)
+            .map_err(|_| BridgeError::InvalidRequest { field }),
+        Some(_) => Err(BridgeError::InvalidRequest { field }),
+    }
+}
+
 fn parse_inject_mode(v: &serde_json::Value) -> Result<InjectMode, BridgeError> {
     if v.get("append").and_then(|x| x.as_bool()).unwrap_or(false) {
         return Ok(InjectMode::AppendNextTurn);
@@ -394,9 +473,16 @@ fn metadata_string<'a>(
 }
 
 fn parse_context(raw: Option<&str>) -> Result<Option<ContextId>, BridgeError> {
+    parse_context_field(raw, "context")
+}
+
+fn parse_context_field(
+    raw: Option<&str>,
+    field: &'static str,
+) -> Result<Option<ContextId>, BridgeError> {
     raw.map(ContextId::parse)
         .transpose()
-        .map_err(|_| BridgeError::InvalidRequest { field: "context" })
+        .map_err(|_| BridgeError::InvalidRequest { field })
 }
 
 fn parse_agent(raw: Option<&str>) -> Result<Option<AgentId>, BridgeError> {
@@ -434,6 +520,8 @@ mod tests {
             skill: None,
             input: input.to_string(),
             context: None,
+            fork_from: None,
+            handoff_from: None,
             agent: None,
             model: None,
             effort: None,
@@ -471,6 +559,74 @@ mod tests {
 
         let ok = serde_json::json!({"workflow":"code-review","input":"x"});
         assert!(OpParams::from_mcp_args_for_workflow(&ok).is_ok());
+    }
+
+    #[test]
+    fn mcp_fork_handoff_and_continue_arg_validation() {
+        let ok_fork = serde_json::json!({"input":"hi","fork_from":"ctx-src"});
+        let p = OpParams::from_mcp_args(&ok_fork).unwrap();
+        assert_eq!(p.fork_from.as_ref().map(ContextId::as_str), Some("ctx-src"));
+        assert!(p.handoff_from.is_none());
+
+        let ok_handoff = serde_json::json!({"input":"hi","handoff_from":"ctx-src","context":"ctx-dst","agent":"target","fork_from":null});
+        let p = OpParams::from_mcp_args(&ok_handoff).unwrap();
+        assert!(p.fork_from.is_none());
+        assert_eq!(
+            p.handoff_from.as_ref().map(ContextId::as_str),
+            Some("ctx-src")
+        );
+
+        for bad in [
+            serde_json::json!({"input":"hi","fork_from":123}),
+            serde_json::json!({"input":"hi","fork_from":""}),
+            serde_json::json!({"input":"hi","handoff_from":true}),
+            serde_json::json!({"input":"hi","handoff_from":""}),
+            serde_json::json!({"input":"hi","context":42}),
+        ] {
+            assert!(
+                matches!(
+                    OpParams::from_mcp_args(&bad),
+                    Err(BridgeError::InvalidRequest { .. })
+                ),
+                "must reject {bad}"
+            );
+        }
+
+        let cont_ok = serde_json::json!({"input":"next","context":"ctx-1","model":"m2","effort":"high","workflow":null});
+        assert!(OpParams::from_mcp_args_for_continue(&cont_ok).is_ok());
+        for bad in [
+            serde_json::json!({"input":"next","context":"ctx-1","agent":"codex"}),
+            serde_json::json!({"input":"next","context":"ctx-1","mode":"read-only"}),
+            serde_json::json!({"input":"next","context":"ctx-1","cwd":"/tmp/repo"}),
+            serde_json::json!({"input":"next","context":"ctx-1","fork_from":"ctx-0"}),
+            serde_json::json!({"input":"next","context":"ctx-1","handoff_from":"ctx-0"}),
+            serde_json::json!({"input":"next","context":"ctx-1","agent":123}),
+        ] {
+            assert!(
+                matches!(
+                    OpParams::from_mcp_args_for_continue(&bad),
+                    Err(BridgeError::InvalidRequest { .. })
+                ),
+                "continue must reject {bad}"
+            );
+        }
+
+        assert!(matches!(
+            OpParams::from_mcp_args_for_workflow(
+                &serde_json::json!({"workflow":"code-review","input":"x","fork_from":"ctx-0"})
+            ),
+            Err(BridgeError::ForkRefused {
+                reason: bridge_core::error::ForkRefusal::BackendUnsupported
+            })
+        ));
+        assert!(matches!(
+            OpParams::from_mcp_args_for_workflow(
+                &serde_json::json!({"workflow":"code-review","input":"x","handoff_from":"ctx-0"})
+            ),
+            Err(BridgeError::InvalidRequest {
+                field: "handoff_from"
+            })
+        ));
     }
 
     #[test]

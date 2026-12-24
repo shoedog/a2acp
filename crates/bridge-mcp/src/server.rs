@@ -131,7 +131,7 @@ async fn dispatch(id: &Value, params: &Value, coord: &Coordinator) -> Value {
             (Err(e), _) | (_, Err(e)) => Err(e),
         },
         "continue" => match (
-            OpParams::from_mcp_args(&args),
+            OpParams::from_mcp_args_for_continue(&args),
             bridge_coordinator::params::attempt_identity_from_mcp_args(&args),
         ) {
             (Ok(p), Ok(identity)) => {
@@ -219,6 +219,13 @@ async fn dispatch(id: &Value, params: &Value, coord: &Coordinator) -> Value {
                 .cancel_task(task)
                 .await
                 .map(|cancelled| json!({ "cancelled": cancelled })),
+            Err(e) => Err(e),
+        },
+        "handoff_preview" => match parse_ctx(&args) {
+            Ok(ctx) => coord
+                .handoff_preview(&ctx)
+                .await
+                .map(|seed| json!({ "seed": seed })),
             Err(e) => Err(e),
         },
         other => return transport::iserror(id, format!("unknown tool {other}")),

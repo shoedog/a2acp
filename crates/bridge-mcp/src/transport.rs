@@ -69,12 +69,14 @@ pub fn tool_schemas() -> Vec<Value> {
     vec![
         json!({
             "name": "run",
-            "description": "Prompt a warm agent and return the collected turn output.",
+            "description": "Prompt a warm agent and return the collected turn output. Optionally branch an idle warm context via fork_from (ACP session/fork) or hand off an idle warm context to a different compatible ACP agent via handoff_from (mutually exclusive).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "input": { "type": "string" },
                     "context": { "type": "string" },
+                    "fork_from": { "type": "string" },
+                    "handoff_from": { "type": "string" },
                     "agent": { "type": "string" },
                     "model": { "type": "string" },
                     "effort": { "type": "string" },
@@ -199,6 +201,17 @@ pub fn tool_schemas() -> Vec<Value> {
                     "task_id": { "type": "string" }
                 },
                 "required": ["task_id"]
+            }
+        }),
+        json!({
+            "name": "handoff_preview",
+            "description": "Preview the extractive cross-provider handoff seed for an idle warm context without starting a turn.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "context": { "type": "string" }
+                },
+                "required": ["context"]
             }
         }),
     ]
