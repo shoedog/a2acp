@@ -108,51 +108,65 @@ pub struct TerminalUsage {
     pub cached_write_tokens: Option<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct UsageSnapshot {
     pub used: Option<u64>,
     pub size: Option<u64>,
     pub cost: Option<UsageCost>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<TerminalUsage>,
     pub at_ms: i64,
 }
 
-#[derive(Serialize, Deserialize)]
-struct UsageSnapshotWire {
-    used: Option<u64>,
-    size: Option<u64>,
-    cost: Option<UsageCost>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    terminal: Option<TerminalUsage>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    terminal_partial: Option<TerminalUsage>,
-    at_ms: i64,
-}
+/// Rollback-safe persistence codec for durable `UsageAttemptV1` records.
+///
+/// Prior binaries (`<= v0.5.3`) require non-optional `inputTokens` and `outputTokens`
+/// on `terminal`. When either split is omitted, this codec writes `terminal: None`
+/// alongside an additive `terminal_partial` field so rolled-back binaries can still
+/// decode the entire ledger while newer binaries recover the exact partial splits.
+/// Served DTOs (`StatusDto`, MCP `status`) continue to use `UsageSnapshot`'s standard
+/// `terminal` key directly.
+pub(crate) mod rollback_safe_usage_snapshot {
+    use super::*;
 
-impl Serialize for UsageSnapshot {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let (terminal, terminal_partial) = match &self.terminal {
+    #[derive(Serialize, Deserialize)]
+    struct UsageSnapshotWire {
+        used: Option<u64>,
+        size: Option<u64>,
+        cost: Option<UsageCost>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal: Option<TerminalUsage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        terminal_partial: Option<TerminalUsage>,
+        at_ms: i64,
+    }
+
+    pub fn serialize<S: serde::Serializer>(
+        value: &UsageSnapshot,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let (terminal, terminal_partial) = match &value.terminal {
             Some(term) if term.input_tokens.is_none() || term.output_tokens.is_none() => {
                 (None, Some(term.clone()))
             }
             other => (other.clone(), None),
         };
         UsageSnapshotWire {
-            used: self.used,
-            size: self.size,
-            cost: self.cost.clone(),
+            used: value.used,
+            size: value.size,
+            cost: value.cost.clone(),
             terminal,
             terminal_partial,
-            at_ms: self.at_ms,
+            at_ms: value.at_ms,
         }
         .serialize(serializer)
     }
-}
 
-impl<'de> Deserialize<'de> for UsageSnapshot {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<UsageSnapshot, D::Error> {
         let wire = UsageSnapshotWire::deserialize(deserializer)?;
-        Ok(Self {
+        Ok(UsageSnapshot {
             used: wire.used,
             size: wire.size,
             cost: wire.cost,

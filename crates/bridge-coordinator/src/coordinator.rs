@@ -8955,7 +8955,11 @@ mod tests {
             Err(BridgeError::InvalidRequest { .. })
         ));
 
-        let dto = fixture.coordinator.status(None, Some(id)).await.unwrap();
+        let dto = fixture
+            .coordinator
+            .status(None, Some(id.clone()))
+            .await
+            .unwrap();
         let value = serde_json::to_value(dto).unwrap();
         assert_eq!(value["kind"], "task");
         assert_eq!(value["status"], "working");
@@ -8977,7 +8981,11 @@ mod tests {
             .await
             .unwrap();
 
-        let dto = fixture.coordinator.status(None, Some(id)).await.unwrap();
+        let dto = fixture
+            .coordinator
+            .status(None, Some(id.clone()))
+            .await
+            .unwrap();
 
         match dto {
             StatusDto::Task(task) => {
@@ -9063,7 +9071,11 @@ mod tests {
                 .unwrap();
         }
 
-        let dto = fixture.coordinator.status(None, Some(id)).await.unwrap();
+        let dto = fixture
+            .coordinator
+            .status(None, Some(id.clone()))
+            .await
+            .unwrap();
 
         match dto {
             StatusDto::Task(task) => {
@@ -9125,7 +9137,11 @@ mod tests {
             .await
             .unwrap();
 
-        let dto = fixture.coordinator.status(None, Some(id)).await.unwrap();
+        let dto = fixture
+            .coordinator
+            .status(None, Some(id.clone()))
+            .await
+            .unwrap();
 
         match dto {
             StatusDto::Task(task) => {
@@ -9159,7 +9175,11 @@ mod tests {
             .await
             .unwrap();
 
-        let dto = fixture.coordinator.status(None, Some(id)).await.unwrap();
+        let dto = fixture
+            .coordinator
+            .status(None, Some(id.clone()))
+            .await
+            .unwrap();
 
         match dto {
             StatusDto::Task(task) => {
@@ -9170,6 +9190,22 @@ mod tests {
             }
             StatusDto::Session(_) => panic!("expected task status"),
         }
+
+        // Adding a second finished turn with no usage keeps the task's known
+        // total under `usage.terminal.totalTokens` while omitting unknown splits
+        // inside `usage.terminal` (never moving to `terminal_partial` on status DTOs).
+        let (_ctx2, finished2, _usage2) = dto_turn_ctx("turn-no-usage", id.as_str(), 20);
+        fixture
+            .task_store
+            .upsert_turn_finished(&finished2)
+            .await
+            .unwrap();
+        let mixed_dto = fixture.coordinator.status(None, Some(id)).await.unwrap();
+        let json = serde_json::to_value(&mixed_dto).unwrap();
+        assert_eq!(json["usage"]["terminal"]["totalTokens"], 9999);
+        assert!(json["usage"]["terminal"].get("inputTokens").is_none());
+        assert!(json["usage"]["terminal"].get("outputTokens").is_none());
+        assert!(json["usage"].get("terminal_partial").is_none());
     }
 
     #[tokio::test]
