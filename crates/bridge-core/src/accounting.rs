@@ -155,7 +155,6 @@ pub struct UsageAttemptV1 {
     pub utc_day: i64,
     pub dispatched: bool,
     pub finalized: bool,
-    #[serde(with = "crate::orch::rollback_safe_usage_snapshot")]
     pub usage: UsageSnapshot,
     pub cost_invalid: bool,
 }

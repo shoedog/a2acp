@@ -22180,6 +22180,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sqlite_checkpoint_and_journal_partial_usage_stay_v053_rollback_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("workflow-partial-rollback.sqlite");
+        let task = TaskId::parse("task-wf-partial").unwrap();
+        let node = NodeId::parse("node-a").unwrap();
+        let partial = UsageSnapshot {
+            terminal: Some(TerminalUsage {
+                total_tokens: 321,
+                input_tokens: None,
+                output_tokens: Some(21),
+                thought_tokens: None,
+                cached_read_tokens: None,
+                cached_write_tokens: None,
+            }),
+            at_ms: 100,
+            ..Default::default()
+        };
+
+        {
+            let store = SqliteStore::open(&db).unwrap();
+            let mut rec = trec(task.as_str(), 100);
+            rec.status = TaskRecordStatus::Working;
+            store.create(&rec).await.unwrap();
+            let op = bridge_core::ids::OperationId::parse("op-wf-partial").unwrap();
+            store
+                .put_node_checkpoint_sequenced(&task, &node, &op, "ok", true, 100, Some(&partial))
+                .await
+                .unwrap();
+        }
+
+        // Verify raw persisted checkpoint usage_json and journal event_json
+        // decode under a v0.5.3 reader (which requires non-optional inputTokens/outputTokens).
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct V053Terminal {
+            #[allow(dead_code)]
+            total_tokens: u64,
+            #[allow(dead_code)]
+            input_tokens: u64,
+            #[allow(dead_code)]
+            output_tokens: u64,
+        }
+        #[derive(serde::Deserialize)]
+        struct V053Usage {
+            #[serde(default)]
+            terminal: Option<V053Terminal>,
+        }
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let cp_usage_json: String = conn
+            .query_row(
+                "SELECT usage_json FROM task_node_checkpoints WHERE task_id=?1 AND node_id=?2",
+                rusqlite::params![task.as_str(), node.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let parsed_cp: V053Usage = serde_json::from_str(&cp_usage_json)
+            .expect("v0.5.3 reader must decode checkpoint usage_json");
+        assert!(parsed_cp.terminal.is_none());
+
+        let event_json: String = conn
+            .query_row(
+                "SELECT event_json FROM task_journal WHERE task_id=?1 LIMIT 1",
+                rusqlite::params![task.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let ev_val: serde_json::Value = serde_json::from_str(&event_json).unwrap();
+        let parsed_ev_usage: V053Usage = serde_json::from_value(ev_val["usage"].clone())
+            .expect("v0.5.3 reader must decode journal NodeDone usage");
+        assert!(parsed_ev_usage.terminal.is_none());
+
+        // Current reader reopens and recovers exact partial TerminalUsage.
+        let reopened = SqliteStore::open(&db).unwrap();
+        let cps = reopened.node_checkpoints(&task).await.unwrap();
+        assert_eq!(cps.len(), 1);
+        assert_eq!(cps[0].3, Some(partial));
+    }
+
+    #[tokio::test]
     async fn sqlite_latest_turn_log_row_for_session_returns_latest() {
         let store = SqliteStore::open_in_memory().unwrap();
         write_sqlite_turn(

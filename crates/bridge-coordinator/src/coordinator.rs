@@ -624,6 +624,7 @@ pub struct SessionStatusDto {
     pub generation: u64,
     pub idle_age_ms: u128,
     pub capabilities: AgentSessionCaps,
+    #[serde(with = "bridge_core::orch::served_usage_snapshot")]
     pub usage: UsageSnapshot,
     pub over_threshold: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -638,7 +639,10 @@ pub struct TaskStatusDto {
     pub result: Option<String>,
     pub error: Option<String>,
     pub updated_ms: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        with = "bridge_core::orch::served_opt_usage_snapshot"
+    )]
     pub usage: Option<UsageSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace: Option<TraceRefs>,
