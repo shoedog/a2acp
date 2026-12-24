@@ -2333,7 +2333,7 @@ impl Coordinator {
             None
         };
         if let Some(attempt) = attempt.as_mut() {
-            attempt.usage = match (&pin, &bound) {
+            let usage_result = match (&pin, &bound) {
                 (Some(pin), _) => {
                     self.prepare_usage_selection_with_billing(
                         attempt.identity.clone(),
@@ -2343,7 +2343,7 @@ impl Coordinator {
                         None,
                         pin.billing_snapshot(),
                     )
-                    .await?
+                    .await
                 }
                 (None, Some(bound)) => {
                     self.prepare_usage_selection_with_billing(
@@ -2357,7 +2357,7 @@ impl Coordinator {
                         None,
                         bound.billing_snapshot(),
                     )
-                    .await?
+                    .await
                 }
                 (None, None) => {
                     if self.registry.supports_admitted_resolution() {
@@ -2372,7 +2372,7 @@ impl Coordinator {
                             None,
                             None,
                         )
-                        .await?
+                        .await
                     } else {
                         self.prepare_usage(
                             attempt.identity.clone(),
@@ -2382,8 +2382,14 @@ impl Coordinator {
                             "direct",
                             None,
                         )
-                        .await?
+                        .await
                     }
+                }
+            };
+            attempt.usage = match usage_result {
+                Ok(usage) => usage,
+                Err(error) => {
+                    return Err(Self::settle_preparation_failure(Some(attempt), error).await);
                 }
             };
         }
@@ -2555,7 +2561,7 @@ impl Coordinator {
             .retained_selection(&ctx, &selection)
             .await;
         if let Some(attempt) = attempt.as_mut() {
-            attempt.usage = self
+            attempt.usage = match self
                 .prepare_usage_selection_with_billing(
                     attempt.identity.clone(),
                     pin.as_ref().map_or_else(
@@ -2567,7 +2573,13 @@ impl Coordinator {
                     None,
                     pin.as_ref().and_then(|p| p.billing_snapshot()),
                 )
-                .await?;
+                .await
+            {
+                Ok(usage) => usage,
+                Err(error) => {
+                    return Err(Self::settle_preparation_failure(Some(attempt), error).await);
+                }
+            };
         }
         let checkout = match pin {
             Some(pin) => {

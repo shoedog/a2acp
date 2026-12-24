@@ -324,6 +324,7 @@ impl ParityFixture {
                     cmd: entry.cmd.clone(),
                     cwd: entry.cwd.clone().unwrap(),
                     session_cwd: entry.cwd.clone().unwrap(),
+                    mode: entry.mode.clone(),
                     mcp_delivery: "acp".into(),
                     ..Default::default()
                 },
@@ -922,6 +923,21 @@ async fn mcp_fork_adapter_unsupported_source_expired_and_no_fallback_replay() {
     assert_eq!(f.alt.prompts.load(Ordering::SeqCst), 2);
     assert_eq!(f.target.prompts.load(Ordering::SeqCst), 1);
 
+    // Positive control: under the exact same failing `alt` and fallback policy, an ordinary cold
+    // `run` DOES fall back from `alt` -> `source`, proving the fork/handoff non-replay above is active.
+    let cold_fallback = f
+        .run_mcp(vec![(
+            "run",
+            json!({ "input": "cold fallback control", "agent": "alt", "cwd": cwd }),
+        )])
+        .await;
+    assert_eq!(ok_json(&cold_fallback[0])["text"], "answer");
+    assert_eq!(
+        f.source.prompts.load(Ordering::SeqCst),
+        2,
+        "ordinary cold run must activate the alt -> source fallback chain"
+    );
+
     // 3. Reload retiring `alt`'s lease -> fork_source_expired.
     f.alt.fail_prompt.store(false, Ordering::SeqCst);
     let mut updated_alt = (*f
@@ -1052,6 +1068,122 @@ async fn mcp_pipe_disconnect_during_fork_runs_shutdown_and_releases_sessions() {
             .await
             .is_none(),
         "forked warm session must be released on BrokenPipe shutdown"
+    );
+    assert!(f.alt.releases.load(Ordering::SeqCst) >= 2);
+}
+
+#[tokio::test]
+async fn mcp_flush_broken_pipe_after_buffered_write_runs_shutdown_and_releases_sessions() {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct FailOnFlushWriter {
+        fail_after_writes: usize,
+        writes: usize,
+        buf: Vec<u8>,
+    }
+
+    impl tokio::io::AsyncWrite for FailOnFlushWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.writes += 1;
+            self.buf.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            if self.writes >= self.fail_after_writes {
+                Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "flush broken pipe",
+                )))
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let f = ParityFixture::new(None);
+    let cwd = f.scope.display().to_string();
+    let (client_in, server_in) = tokio::io::duplex(64 * 1024);
+    let mut cw = client_in;
+    // Fail flush on the 3rd reply write (1 = initialize, 2 = seed run, 3 = fork run) while keeping stdin open.
+    let writer = FailOnFlushWriter {
+        fail_after_writes: 3,
+        writes: 0,
+        buf: Vec::new(),
+    };
+    let coord = f.coord.clone();
+    let serve = tokio::spawn(async move { bridge_mcp::serve(server_in, writer, coord).await });
+
+    let id1 = AttemptIdentity::initial().unwrap();
+    let id2 = AttemptIdentity::initial().unwrap();
+    for frame in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "run",
+                "arguments": {
+                    "input": "seed",
+                    "context": "flush-src",
+                    "agent": "alt",
+                    "cwd": cwd,
+                    "execution_id": id1.execution_id.as_str(),
+                    "attempt_id": id1.attempt_id.as_str()
+                }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "run",
+                "arguments": {
+                    "input": "fork reply fails on flush",
+                    "fork_from": "flush-src",
+                    "context": "flush-fork",
+                    "execution_id": id2.execution_id.as_str(),
+                    "attempt_id": id2.attempt_id.as_str()
+                }
+            }
+        }),
+    ] {
+        cw.write_all(format!("{frame}\n").as_bytes()).await.unwrap();
+    }
+    // Keep stdin (`cw`) open to prove shutdown triggers on flush error rather than EOF.
+    let result = tokio::time::timeout(Duration::from_secs(5), serve)
+        .await
+        .expect("serve must exit immediately on flush BrokenPipe even with stdin open")
+        .unwrap();
+    drop(cw);
+    assert!(matches!(result, Err(BridgeError::FrameError)), "{result:?}");
+    assert!(
+        f.coord
+            .session_manager
+            .status(&ContextId::parse("flush-src").unwrap())
+            .await
+            .is_none(),
+        "source warm session must be released on flush BrokenPipe"
+    );
+    assert!(
+        f.coord
+            .session_manager
+            .status(&ContextId::parse("flush-fork").unwrap())
+            .await
+            .is_none(),
+        "forked warm session must be released on flush BrokenPipe"
     );
     assert!(f.alt.releases.load(Ordering::SeqCst) >= 2);
 }

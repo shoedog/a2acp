@@ -89,11 +89,10 @@ where
                         }
                     };
                     buf.push(b'\n');
-                    if write.write_all(&buf).await.is_err() {
+                    if write.write_all(&buf).await.is_err() || write.flush().await.is_err() {
                         coord.shutdown().await;
                         return Err(BridgeError::FrameError);
                     }
-                    let _ = write.flush().await;
                 }
             }
         }

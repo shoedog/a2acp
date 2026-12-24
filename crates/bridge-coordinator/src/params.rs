@@ -728,6 +728,17 @@ mod tests {
         assert_eq!(p.agent.as_ref().map(|a| a.as_str()), Some("kiro"));
         assert!(matches!(p.effort, Some(Effort::Medium)));
         assert_eq!(p.cwd.as_deref(), Some("/work/repo"));
+
+        for key in ["a2a-bridge.fork_from", "a2a-bridge.handoff_from"] {
+            for bad in [serde_json::Value::Null, serde_json::json!(123)] {
+                let mut md = serde_json::Map::new();
+                md.insert(key.to_owned(), bad);
+                assert!(matches!(
+                    OpParams::from_a2a_metadata(&md, "go".into()),
+                    Err(BridgeError::InvalidRequest { field }) if field == key
+                ));
+            }
+        }
     }
 
     fn liveness(md: serde_json::Value) -> Result<RequestLivenessParams, BridgeError> {
