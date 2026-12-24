@@ -154,6 +154,7 @@ impl Direct {
         );
     }
     fn edit_expect_applied(&self, caps: &str) {
+        while self.output.try_recv().is_ok() {}
         let base = fs::read_to_string(self.dir.path().join("base")).unwrap();
         self.write_config_atomic(&format!("{base}{caps}"));
         let _ = self.recv_output_containing("config reload applied");
@@ -299,9 +300,7 @@ async fn activated_entrypoints_and_policy_reload_controls() {
     let q = P.replace("turns=2", "turns=0");
     f.edit_expect_governance_refused(&q);
     f.edit_expect_governance_refused("");
-    unsafe {
-        libc::kill(f.child.id() as i32, libc::SIGHUP);
-    }
+    assert_eq!(unsafe { libc::kill(f.child.id() as i32, libc::SIGHUP) }, 0);
     assert_eq!(f.stderr().matches("governance reload refused").count(), 2);
     assert!(f
         .a2a("SendStreamingMessage", 2, "good")
@@ -476,9 +475,7 @@ async fn policy_reload_pending() {
     assert_eq!(f.prompts(), 1);
     f.edit_expect_governance_refused(&P.replace("turns=1", "turns=0"));
     f.edit_expect_governance_refused("");
-    unsafe {
-        libc::kill(f.child.id() as i32, libc::SIGHUP);
-    }
+    assert_eq!(unsafe { libc::kill(f.child.id() as i32, libc::SIGHUP) }, 0);
     assert_eq!(f.stderr().matches("governance reload refused").count(), 2);
     fs::remove_file(f.dir.path().join("prompts.block")).unwrap();
     assert!(pending.await.contains("answer"));
@@ -489,19 +486,10 @@ async fn policy_reload_pending() {
 async fn uncapped_reload_failures_keep_diagnostics_and_registry() {
     let f = Direct::new("serve", "");
     f.write_config_atomic("broken config");
-    let parse = f.recv_output_containing("config reload refused");
-    let fallback = f.recv_output_containing("config reload failed; keeping last-good");
-    assert!(parse.contains("config reload refused"), "{parse}");
-    assert!(
-        fallback.contains("config reload failed; keeping last-good"),
-        "{fallback}"
-    );
+    let _ = f.recv_output_containing("config reload refused");
+    let _ = f.recv_output_containing("config reload failed; keeping last-good");
     fs::remove_file(f.dir.path().join("config.toml")).unwrap();
-    let unreadable = f.recv_output_containing("config reload failed; keeping last-good");
-    assert!(
-        unreadable.contains("config reload failed; keeping last-good"),
-        "{unreadable}"
-    );
+    let _ = f.recv_output_containing("config reload failed; keeping last-good");
     assert!(f.a2a("SendMessage", 1, "good").await.contains("answer"));
     assert!(!f.stderr().contains("governance reload refused"));
 }

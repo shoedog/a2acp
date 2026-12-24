@@ -2984,6 +2984,8 @@ pub struct FileConfigSource {
     path: std::path::PathBuf,
     // Outer None is the generic, staged entrance; Some(None) freezes uncapped serve.
     served_policy: Option<Option<[u8; 32]>>,
+    // Exact bytes already loaded into the live startup registry, when known.
+    initial_bytes: Option<Vec<u8>>,
 }
 
 enum ReloadSnapshot {
@@ -2997,12 +2999,25 @@ impl FileConfigSource {
         Self {
             path: path.into(),
             served_policy: None,
+            initial_bytes: None,
         }
     }
 
-    pub fn served(path: impl Into<std::path::PathBuf>, policy: Option<[u8; 32]>) -> Self {
+    pub fn served(
+        path: impl Into<std::path::PathBuf>,
+        policy: Option<[u8; 32]>,
+        initial_bytes: Vec<u8>,
+    ) -> Self {
         let mut source = Self::new(path);
         source.served_policy = Some(policy);
+        source.initial_bytes = Some(initial_bytes);
+        source
+    }
+
+    #[cfg(test)]
+    fn with_initial_bytes(path: impl Into<std::path::PathBuf>, initial_bytes: Vec<u8>) -> Self {
+        let mut source = Self::new(path);
+        source.initial_bytes = Some(initial_bytes);
         source
     }
 
@@ -3075,11 +3090,22 @@ fn is_relevant_config_event(ev: &notify::Event, filter_name: Option<&std::ffi::O
     if ev.need_rescan() {
         return true;
     }
-    // Ignore metadata-only / access noise (e.g. Spotlight, APFS xattr/atime touches).
+    // Ignore read/open access noise and non-permission metadata (e.g. Spotlight/xattr/atime),
+    // while keeping `Access(Close(Write))` (Linux IN_CLOSE_WRITE) and permission/ownership
+    // metadata changes (`chmod`/`chown` recovery) so byte comparison suppresses redundant reloads.
     if matches!(
         ev.kind,
-        notify::EventKind::Access(_)
-            | notify::EventKind::Modify(notify::event::ModifyKind::Metadata(_))
+        notify::EventKind::Access(
+            notify::event::AccessKind::Open(_)
+                | notify::event::AccessKind::Read
+                | notify::event::AccessKind::Close(
+                    notify::event::AccessMode::Read | notify::event::AccessMode::Execute
+                )
+        ) | notify::EventKind::Modify(notify::event::ModifyKind::Metadata(
+            notify::event::MetadataKind::Extended
+                | notify::event::MetadataKind::Other
+                | notify::event::MetadataKind::AccessTime
+        ))
     ) {
         return false;
     }
@@ -3119,10 +3145,14 @@ impl bridge_core::ports::ConfigSource for FileConfigSource {
 
         let (tx, rx) = tokio::sync::mpsc::channel::<RegistrySnapshot>(8);
 
-        // Capture the initial on-disk bytes BEFORE registering the watcher so stale
-        // pre-startup FSEvents or split events for an unchanged file do not trigger duplicate
-        // reloads or duplicate refusal diagnostics.
-        let mut last_state: Option<Vec<u8>> = std::fs::read(&path).ok();
+        // Seed deduplication from the exact startup bytes loaded into the live registry when
+        // provided (or fall back to the current on-disk bytes for standalone callers) BEFORE
+        // registering the watcher. A post-registration reconciliation read below catches any
+        // edit that landed between the startup/seed read and watcher registration.
+        let mut last_state: Option<Vec<u8>> = self
+            .initial_bytes
+            .clone()
+            .or_else(|| std::fs::read(&path).ok());
 
         // notify's callback runs on its own thread; bridge its events to async land
         // over an unbounded channel of "something changed" signals.
@@ -3163,14 +3193,21 @@ impl bridge_core::ports::ConfigSource for FileConfigSource {
             // idles until the receiver is dropped.
             let _watcher = watcher;
 
+            // Reconcile once after watcher registration so an edit made between startup parse
+            // (or seed read) and `w.watch()` is applied without requiring a second edit.
+            let mut initial_check = true;
             loop {
-                // Block until at least one change signal arrives.
-                if raw_rx.recv().await.is_none() {
-                    break; // watcher dropped (only happens at task end) → stop.
+                if initial_check {
+                    initial_check = false;
+                } else {
+                    // Block until at least one change signal arrives.
+                    if raw_rx.recv().await.is_none() {
+                        break; // watcher dropped (only happens at task end) → stop.
+                    }
+                    // (b) Debounce: let a burst of events for one logical save settle, then
+                    // drain the backlog so we re-load exactly once per settled edit.
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 }
-                // (b) Debounce: let a burst of events for one logical save settle, then
-                // drain the backlog so we re-load exactly once per settled edit.
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 while raw_rx.try_recv().is_ok() {}
 
                 // Re-load by PATH (not inode) so we pick up the freshly-renamed file, and skip
@@ -4521,7 +4558,7 @@ addr="127.0.0.1:8080"
     }
 
     #[test]
-    fn config_event_filter_keeps_rescan_and_drops_metadata_noise() {
+    fn config_event_filter_keeps_rescan_write_and_permission_metadata_and_drops_read_noise() {
         use std::ffi::OsStr;
         use std::path::PathBuf;
 
@@ -4535,27 +4572,153 @@ addr="127.0.0.1:8080"
             "Flag::Rescan with parent dir must never be dropped"
         );
 
-        let metadata = notify::Event::new(notify::EventKind::Modify(
-            notify::event::ModifyKind::Metadata(notify::event::MetadataKind::Any),
-        ))
-        .add_path(PathBuf::from("/tmp/some-parent-dir/config.toml"));
-        assert!(!is_relevant_config_event(&metadata, target));
+        // Permission/ownership metadata and Linux IN_CLOSE_WRITE must be kept.
+        for kept in [
+            notify::Event::new(notify::EventKind::Modify(
+                notify::event::ModifyKind::Metadata(notify::event::MetadataKind::Any),
+            )),
+            notify::Event::new(notify::EventKind::Modify(
+                notify::event::ModifyKind::Metadata(notify::event::MetadataKind::Ownership),
+            )),
+            notify::Event::new(notify::EventKind::Modify(
+                notify::event::ModifyKind::Metadata(notify::event::MetadataKind::Permissions),
+            )),
+            notify::Event::new(notify::EventKind::Access(notify::event::AccessKind::Close(
+                notify::event::AccessMode::Write,
+            ))),
+            notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Name(
+                notify::event::RenameMode::To,
+            ))),
+        ] {
+            let ev = kept.add_path(PathBuf::from("/tmp/some-parent-dir/config.toml"));
+            assert!(
+                is_relevant_config_event(&ev, target),
+                "expected event to be kept: {ev:?}"
+            );
+        }
 
-        let access = notify::Event::new(notify::EventKind::Access(notify::event::AccessKind::Any))
-            .add_path(PathBuf::from("/tmp/some-parent-dir/config.toml"));
-        assert!(!is_relevant_config_event(&access, target));
+        // Read/open access and non-permission metadata noise must be dropped.
+        for dropped in [
+            notify::Event::new(notify::EventKind::Access(notify::event::AccessKind::Open(
+                notify::event::AccessMode::Read,
+            ))),
+            notify::Event::new(notify::EventKind::Access(notify::event::AccessKind::Read)),
+            notify::Event::new(notify::EventKind::Access(notify::event::AccessKind::Close(
+                notify::event::AccessMode::Read,
+            ))),
+            notify::Event::new(notify::EventKind::Modify(
+                notify::event::ModifyKind::Metadata(notify::event::MetadataKind::Extended),
+            )),
+            notify::Event::new(notify::EventKind::Modify(
+                notify::event::ModifyKind::Metadata(notify::event::MetadataKind::AccessTime),
+            )),
+        ] {
+            let ev = dropped.add_path(PathBuf::from("/tmp/some-parent-dir/config.toml"));
+            assert!(
+                !is_relevant_config_event(&ev, target),
+                "expected noise event to be dropped: {ev:?}"
+            );
+        }
 
         let unrelated = notify::Event::new(notify::EventKind::Modify(
             notify::event::ModifyKind::Data(notify::event::DataChange::Content),
         ))
         .add_path(PathBuf::from("/tmp/some-parent-dir/.config.toml.tmp.1"));
         assert!(!is_relevant_config_event(&unrelated, target));
+    }
 
-        let matching = notify::Event::new(notify::EventKind::Modify(
-            notify::event::ModifyKind::Name(notify::event::RenameMode::To),
-        ))
-        .add_path(PathBuf::from("/tmp/some-parent-dir/config.toml"));
-        assert!(is_relevant_config_event(&matching, target));
+    #[tokio::test]
+    async fn watch_reconciles_edit_made_between_startup_read_and_watch_start() {
+        use bridge_core::ports::ConfigSource;
+        use futures::StreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a2a-bridge.toml");
+        // Disk already holds V2 while startup registry was built from V1.
+        std::fs::write(&path, V2_STRING).unwrap();
+
+        let src = FileConfigSource::with_initial_bytes(path, V1_STRING.as_bytes().to_vec());
+        let mut stream = src.watch();
+
+        let snap = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("watch must reconcile startup-to-watch edit without a second write")
+            .expect("stream not ended");
+        assert_eq!(snap.default.as_str(), "kiro");
+    }
+
+    #[tokio::test]
+    async fn watch_deduplicates_unchanged_rewrite_and_reloads_after_invalid_revert() {
+        use bridge_core::ports::ConfigSource;
+        use futures::StreamExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a2a-bridge.toml");
+        std::fs::write(&path, V1_STRING).unwrap();
+
+        let src = FileConfigSource::with_initial_bytes(path.clone(), V1_STRING.as_bytes().to_vec());
+        let mut stream = src.watch();
+
+        // Rewriting identical V1 bytes must NOT emit a duplicate reload.
+        let tmp = dir.path().join(".same.tmp");
+        std::fs::write(&tmp, V1_STRING).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), stream.next())
+                .await
+                .is_err(),
+            "unchanged rewrite must be deduplicated"
+        );
+
+        // Transition V1 -> invalid -> V1: reverting back to V1 after observing invalid must reload.
+        let tmp_bad = dir.path().join(".bad.tmp");
+        std::fs::write(&tmp_bad, "broken = = =").unwrap();
+        std::fs::rename(&tmp_bad, &path).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+
+        let tmp_v1 = dir.path().join(".v1.tmp");
+        std::fs::write(&tmp_v1, V1_STRING).unwrap();
+        std::fs::rename(&tmp_v1, &path).unwrap();
+        let snap = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("reverting to V1 after invalid content must re-emit")
+            .expect("stream not ended");
+        assert_eq!(snap.default.as_str(), "codex");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn watch_recovers_after_permission_restore_without_content_rewrite() {
+        use bridge_core::ports::ConfigSource;
+        use futures::StreamExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            // Root bypasses mode 000 read refusal; skip gracefully in root containers.
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a2a-bridge.toml");
+        std::fs::write(&path, V1_STRING).unwrap();
+
+        let src = FileConfigSource::with_initial_bytes(path.clone(), V1_STRING.as_bytes().to_vec());
+        let mut stream = src.watch();
+
+        // Atomically install V2 with mode 000 (unreadable), let the failed read settle, then chmod 0644.
+        let tmp = dir.path().join(".unreadable.tmp");
+        std::fs::write(&tmp, V2_STRING).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let snap = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await
+            .expect("permission restore (chmod 0644) must trigger reload without a second write")
+            .expect("stream not ended");
+        assert_eq!(snap.default.as_str(), "kiro");
     }
 
     // -----------------------------------------------------------------------

@@ -11568,6 +11568,7 @@ async fn main() -> Result<(), BoxError> {
     let source = FileConfigSource::served(
         config_path.clone(),
         budget_policy.as_ref().map(|p| p.digest()),
+        raw.into_bytes(),
     );
     preflight_runtimes(&snapshot, None); // warn early if a sandbox runtime isn't responding at serve boot
                                          // Increment A before-first-use crash recovery: reap only DEAD
