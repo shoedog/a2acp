@@ -11635,8 +11635,16 @@ async fn main() -> Result<(), BoxError> {
                 let config_c = recover_config.clone();
                 let host_c = recover_host.clone();
                 run_blocking(move || recover_orphans(&snap_c, &config_c, &host_c, None)).await;
-                if let Err(e) = billing.apply(reg.as_ref(), snap).await {
-                    tracing::error!(error = ?e, "registry reconcile failed");
+                match billing.apply(reg.as_ref(), snap).await {
+                    Ok(()) => {
+                        tracing::info!(
+                            target: "a2a_bridge::config_reload",
+                            "config reload applied"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::error!(error = ?e, "registry reconcile failed");
+                    }
                 }
             }
         });

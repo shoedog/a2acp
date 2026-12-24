@@ -3030,14 +3030,23 @@ impl FileConfigSource {
         }
     }
 
+    #[cfg(test)]
     async fn try_load_policy(
         path: &std::path::Path,
         frozen: Option<Option<[u8; 32]>>,
     ) -> ReloadSnapshot {
-        let Ok(raw) = tokio::fs::read_to_string(path).await else {
+        let raw_bytes = tokio::fs::read(path).await.ok();
+        Self::try_load_policy_bytes(raw_bytes.as_deref(), frozen)
+    }
+
+    fn try_load_policy_bytes(
+        raw_bytes: Option<&[u8]>,
+        frozen: Option<Option<[u8; 32]>>,
+    ) -> ReloadSnapshot {
+        let Some(raw) = raw_bytes.and_then(|bytes| std::str::from_utf8(bytes).ok()) else {
             return ReloadSnapshot::Failed;
         };
-        let cfg = match RegistryConfig::parse(&raw) {
+        let cfg = match RegistryConfig::parse(raw) {
             Ok(cfg) => cfg,
             Err(error) => {
                 tracing::error!(%error, "config reload refused; retaining last-good configuration");
@@ -3057,6 +3066,26 @@ impl FileConfigSource {
                 ReloadSnapshot::Failed
             }
         }
+    }
+}
+
+fn is_relevant_config_event(ev: &notify::Event, filter_name: Option<&std::ffi::OsStr>) -> bool {
+    // Under parallel macOS FSEvents load, fseventsd may coalesce/drop events and emit
+    // `Flag::Rescan` with `[parent_dir]` in `ev.paths`. Never drop rescan signals based on path.
+    if ev.need_rescan() {
+        return true;
+    }
+    // Ignore metadata-only / access noise (e.g. Spotlight, APFS xattr/atime touches).
+    if matches!(
+        ev.kind,
+        notify::EventKind::Access(_)
+            | notify::EventKind::Modify(notify::event::ModifyKind::Metadata(_))
+    ) {
+        return false;
+    }
+    match filter_name {
+        Some(name) => ev.paths.is_empty() || ev.paths.iter().any(|p| p.file_name() == Some(name)),
+        None => true,
     }
 }
 
@@ -3090,6 +3119,11 @@ impl bridge_core::ports::ConfigSource for FileConfigSource {
 
         let (tx, rx) = tokio::sync::mpsc::channel::<RegistrySnapshot>(8);
 
+        // Capture the initial on-disk bytes BEFORE registering the watcher so stale
+        // pre-startup FSEvents or split events for an unchanged file do not trigger duplicate
+        // reloads or duplicate refusal diagnostics.
+        let mut last_state: Option<Vec<u8>> = std::fs::read(&path).ok();
+
         // notify's callback runs on its own thread; bridge its events to async land
         // over an unbounded channel of "something changed" signals.
         let (raw_tx, mut raw_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
@@ -3101,21 +3135,7 @@ impl bridge_core::ports::ConfigSource for FileConfigSource {
         let watcher =
             match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
                 if let Ok(ev) = res {
-                    // Filter to events touching OUR file (by filename) when notify gives us
-                    // paths; if it gives none, treat it as a coarse signal and re-check by
-                    // path below. Robust to atomic-rename, which reports the target path in
-                    // the rename's `paths`.
-                    let relevant = match &filter_name {
-                        Some(name) => {
-                            ev.paths.is_empty()
-                                || ev
-                                    .paths
-                                    .iter()
-                                    .any(|p| p.file_name() == Some(name.as_os_str()))
-                        }
-                        None => true,
-                    };
-                    if relevant {
+                    if is_relevant_config_event(&ev, filter_name.as_deref()) {
                         let _ = raw_tx.send(());
                     }
                 }
@@ -3153,8 +3173,14 @@ impl bridge_core::ports::ConfigSource for FileConfigSource {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 while raw_rx.try_recv().is_ok() {}
 
-                // Re-load by PATH (not inode) so we pick up the freshly-renamed file.
-                match Self::try_load_policy(&path, frozen).await {
+                // Re-load by PATH (not inode) so we pick up the freshly-renamed file, and skip
+                // unchanged bytes (e.g. stale pre-startup FSEvents, rescans, or split events).
+                let current_state = tokio::fs::read(&path).await.ok();
+                if current_state == last_state {
+                    continue;
+                }
+                last_state = current_state;
+                match Self::try_load_policy_bytes(last_state.as_deref(), frozen) {
                     // (d) Keep-last-good: only emit on a successful parse.
                     ReloadSnapshot::Ready(snap) => {
                         if tx.send(snap).await.is_err() {
@@ -4492,6 +4518,44 @@ addr="127.0.0.1:8080"
             .expect("watch must still emit after a transient parse error")
             .expect("stream not ended");
         assert_eq!(snap.default.as_str(), "kiro");
+    }
+
+    #[test]
+    fn config_event_filter_keeps_rescan_and_drops_metadata_noise() {
+        use std::ffi::OsStr;
+        use std::path::PathBuf;
+
+        let target = Some(OsStr::new("config.toml"));
+
+        let rescan = notify::Event::new(notify::EventKind::Other)
+            .add_path(PathBuf::from("/tmp/some-parent-dir"))
+            .set_flag(notify::event::Flag::Rescan);
+        assert!(
+            is_relevant_config_event(&rescan, target),
+            "Flag::Rescan with parent dir must never be dropped"
+        );
+
+        let metadata = notify::Event::new(notify::EventKind::Modify(
+            notify::event::ModifyKind::Metadata(notify::event::MetadataKind::Any),
+        ))
+        .add_path(PathBuf::from("/tmp/some-parent-dir/config.toml"));
+        assert!(!is_relevant_config_event(&metadata, target));
+
+        let access = notify::Event::new(notify::EventKind::Access(notify::event::AccessKind::Any))
+            .add_path(PathBuf::from("/tmp/some-parent-dir/config.toml"));
+        assert!(!is_relevant_config_event(&access, target));
+
+        let unrelated = notify::Event::new(notify::EventKind::Modify(
+            notify::event::ModifyKind::Data(notify::event::DataChange::Content),
+        ))
+        .add_path(PathBuf::from("/tmp/some-parent-dir/.config.toml.tmp.1"));
+        assert!(!is_relevant_config_event(&unrelated, target));
+
+        let matching = notify::Event::new(notify::EventKind::Modify(
+            notify::event::ModifyKind::Name(notify::event::RenameMode::To),
+        ))
+        .add_path(PathBuf::from("/tmp/some-parent-dir/config.toml"));
+        assert!(is_relevant_config_event(&matching, target));
     }
 
     // -----------------------------------------------------------------------

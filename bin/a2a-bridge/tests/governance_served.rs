@@ -6,8 +6,11 @@ use std::{
     io::{BufRead, BufReader, Write},
     os::unix::fs::PermissionsExt,
     process::{Child, Command, Stdio},
-    time::Duration,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, Instant},
 };
+
+const RELOAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Direct {
     dir: tempfile::TempDir,
@@ -15,12 +18,24 @@ struct Direct {
     output: std::sync::mpsc::Receiver<String>,
     url: String,
     peer: std::net::TcpListener,
+    edit_seq: AtomicUsize,
 }
 impl Direct {
     fn new(mode: &str, caps: &str) -> Self {
-        Self::seeded(mode, caps, false)
+        Self::spawn(mode, caps, false, None)
+    }
+    fn new_with_reload_log(mode: &str, caps: &str) -> Self {
+        Self::spawn(
+            mode,
+            caps,
+            false,
+            Some("warn,a2a_bridge::config_reload=info"),
+        )
     }
     fn seeded(mode: &str, caps: &str, recovery: bool) -> Self {
+        Self::spawn(mode, caps, recovery, None)
+    }
+    fn spawn(mode: &str, caps: &str, recovery: bool, rust_log: Option<&str>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let adapter = dir.path().join("fixture-acp");
         fs::write(&adapter, include_str!("accounting/fixtures/direct-acp")).unwrap();
@@ -58,19 +73,21 @@ impl Direct {
             .unwrap();
         }
         let stderr = fs::File::create(dir.path().join("stderr")).unwrap();
-        let mut child = Command::new(
+        let mut cmd = Command::new(
             std::env::var_os("A2A_GMIN5B_TEST_BINARY")
                 .unwrap_or_else(|| env!("CARGO_BIN_EXE_a2a-bridge").into()),
-        )
-        .args([mode, "--config", "config.toml"])
-        .current_dir(dir.path())
-        .env_remove("A2A_BRIDGE_MCP_CALL_DEPTH")
-        .env_remove("RUST_LOG")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(stderr)
-        .spawn()
-        .unwrap();
+        );
+        cmd.args([mode, "--config", "config.toml"])
+            .current_dir(dir.path())
+            .env_remove("A2A_BRIDGE_MCP_CALL_DEPTH")
+            .env_remove("RUST_LOG")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(stderr);
+        if let Some(filter) = rust_log {
+            cmd.env("RUST_LOG", filter);
+        }
+        let mut child = cmd.spawn().unwrap();
         let (tx, output) = std::sync::mpsc::channel();
         let stdout = child.stdout.take().unwrap();
         std::thread::spawn(move || {
@@ -88,6 +105,7 @@ impl Direct {
             output,
             url: format!("http://{addr}"),
             peer,
+            edit_seq: AtomicUsize::new(0),
         };
         if mode == "serve" {
             for _ in 0..400 {
@@ -113,10 +131,52 @@ impl Direct {
     fn stderr(&self) -> String {
         fs::read_to_string(self.dir.path().join("stderr")).unwrap()
     }
-    fn edit(&self, caps: &str) {
+    fn write_config_atomic(&self, contents: &str) {
+        let seq = self.edit_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp = self.dir.path().join(format!(".config.toml.tmp.{seq}"));
+        fs::write(&tmp, contents).unwrap();
+        fs::rename(&tmp, self.dir.path().join("config.toml")).unwrap();
+    }
+    fn edit_expect_governance_refused(&self, caps: &str) {
+        let before = self.stderr().matches("governance reload refused").count();
         let base = fs::read_to_string(self.dir.path().join("base")).unwrap();
-        fs::write(self.dir.path().join("config.toml"), format!("{base}{caps}")).unwrap();
-        std::thread::sleep(Duration::from_millis(650));
+        self.write_config_atomic(&format!("{base}{caps}"));
+        let deadline = Instant::now() + RELOAD_TIMEOUT;
+        while Instant::now() < deadline {
+            if self.stderr().matches("governance reload refused").count() > before {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!(
+            "timed out waiting for governance reload refusal (before={before}): {}",
+            self.stderr()
+        );
+    }
+    fn edit_expect_applied(&self, caps: &str) {
+        let base = fs::read_to_string(self.dir.path().join("base")).unwrap();
+        self.write_config_atomic(&format!("{base}{caps}"));
+        let _ = self.recv_output_containing("config reload applied");
+    }
+    fn recv_output_containing(&self, needle: &str) -> String {
+        let deadline = Instant::now() + RELOAD_TIMEOUT;
+        let mut seen = Vec::new();
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                panic!(
+                    "timed out waiting for stdout containing {needle:?}; seen={seen:?}; stderr={}",
+                    self.stderr()
+                );
+            };
+            match self.output.recv_timeout(remaining) {
+                Ok(line) if line.contains(needle) => return line,
+                Ok(line) => seen.push(line),
+                Err(error) => panic!(
+                    "stdout channel ended/timed out waiting for {needle:?}: {error}; seen={seen:?}; stderr={}",
+                    self.stderr()
+                ),
+            }
+        }
     }
     fn mcp(&mut self, tool: &str, n: u32) -> String {
         let mut args = json!({"input":"go", "text":"note", "context":"warm", "model":"good", "execution_id":format!("exec-{n:032}"), "attempt_id":format!("attempt-{n:032}")});
@@ -226,7 +286,7 @@ const P: &str = "\n[[governance.rules]]\nid='request'\nselector='each_request'\n
 
 #[tokio::test]
 async fn activated_entrypoints_and_policy_reload_controls() {
-    let f = Direct::new("serve", P);
+    let f = Direct::new_with_reload_log("serve", P);
     assert!(f.a2a("SendMessage", 1, "good").await.contains("answer"));
     f.assert_admissions(1);
     let base_path = f.dir.path().join("base");
@@ -237,8 +297,8 @@ async fn activated_entrypoints_and_policy_reload_controls() {
     )
     .unwrap();
     let q = P.replace("turns=2", "turns=0");
-    f.edit(&q);
-    f.edit("");
+    f.edit_expect_governance_refused(&q);
+    f.edit_expect_governance_refused("");
     unsafe {
         libc::kill(f.child.id() as i32, libc::SIGHUP);
     }
@@ -257,7 +317,7 @@ async fn activated_entrypoints_and_policy_reload_controls() {
     )
     .unwrap();
     let rules: Vec<_> = P.split("[[governance.rules]]").skip(1).collect();
-    f.edit(&format!(
+    f.edit_expect_applied(&format!(
         "[[governance.rules]]{}[[governance.rules]]{}",
         rules[1], rules[0]
     ));
@@ -282,7 +342,7 @@ async fn activated_entrypoints_and_policy_reload_controls() {
     assert!(zero.mcp("run", 1).contains("budget refused"));
     assert_eq!(zero.prompts(), 0);
     let uncapped = Direct::new("serve", "");
-    uncapped.edit(P);
+    uncapped.edit_expect_governance_refused(P);
     assert_eq!(
         uncapped
             .stderr()
@@ -414,8 +474,8 @@ async fn policy_reload_pending() {
     tokio::pin!(pending);
     tokio::select! { _ = &mut pending => panic!("fixture did not block"), _ = async { tokio::time::timeout(Duration::from_secs(5), async { while f.prompts() == 0 { tokio::time::sleep(Duration::from_millis(25)).await; } }).await.unwrap(); } => () }
     assert_eq!(f.prompts(), 1);
-    f.edit(&P.replace("turns=1", "turns=0"));
-    f.edit("");
+    f.edit_expect_governance_refused(&P.replace("turns=1", "turns=0"));
+    f.edit_expect_governance_refused("");
     unsafe {
         libc::kill(f.child.id() as i32, libc::SIGHUP);
     }
@@ -428,16 +488,16 @@ async fn policy_reload_pending() {
 #[tokio::test]
 async fn uncapped_reload_failures_keep_diagnostics_and_registry() {
     let f = Direct::new("serve", "");
-    fs::write(f.dir.path().join("config.toml"), "broken config").unwrap();
-    let parse = f.output.recv_timeout(Duration::from_secs(5)).unwrap();
-    let fallback = f.output.recv_timeout(Duration::from_secs(5)).unwrap();
+    f.write_config_atomic("broken config");
+    let parse = f.recv_output_containing("config reload refused");
+    let fallback = f.recv_output_containing("config reload failed; keeping last-good");
     assert!(parse.contains("config reload refused"), "{parse}");
     assert!(
         fallback.contains("config reload failed; keeping last-good"),
         "{fallback}"
     );
     fs::remove_file(f.dir.path().join("config.toml")).unwrap();
-    let unreadable = f.output.recv_timeout(Duration::from_secs(5)).unwrap();
+    let unreadable = f.recv_output_containing("config reload failed; keeping last-good");
     assert!(
         unreadable.contains("config reload failed; keeping last-good"),
         "{unreadable}"
