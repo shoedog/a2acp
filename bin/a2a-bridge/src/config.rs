@@ -3130,36 +3130,60 @@ async fn wait_quiet_debounce(
     debounce: std::time::Duration,
     max_wait: std::time::Duration,
 ) {
-    let max_deadline = tokio::time::Instant::now() + max_wait;
-    let mut deadline = (tokio::time::Instant::now() + debounce).min(max_deadline);
+    if debounce.is_zero() || max_wait.is_zero() {
+        return;
+    }
+    let start = tokio::time::Instant::now();
+    let max_deadline = start + max_wait;
+    let mut deadline = (start + debounce).min(max_deadline);
+
+    let max_sleep = tokio::time::sleep_until(max_deadline);
+    tokio::pin!(max_sleep);
+    let quiet_sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(quiet_sleep);
+
     loop {
-        let now = tokio::time::Instant::now();
-        let remaining = deadline.saturating_duration_since(now);
-        if remaining.is_zero() {
-            if now < max_deadline && raw_rx.try_recv().is_ok() {
-                while raw_rx.try_recv().is_ok() {}
-                deadline = (tokio::time::Instant::now() + debounce).min(max_deadline);
-                continue;
-            }
-            break;
-        }
-        match tokio::time::timeout(remaining, raw_rx.recv()).await {
-            Ok(Some(())) => {
-                while raw_rx.try_recv().is_ok() {}
-                deadline = (tokio::time::Instant::now() + debounce).min(max_deadline);
-            }
-            Ok(None) => {
-                tokio::time::sleep_until(deadline).await;
+        tokio::select! {
+            biased;
+            // Absolute cap always takes precedence — never poll or consume `raw_rx` at or
+            // after `max_deadline` so trailing events remain queued for the next pass.
+            _ = &mut max_sleep => {
                 break;
             }
-            Err(_) => {
+            // Quiet window expired before `max_deadline`: recheck the clock against the cap,
+            // then extend the quiet window if a boundary event is already queued.
+            _ = &mut quiet_sleep => {
                 let now = tokio::time::Instant::now();
-                if now < max_deadline && raw_rx.try_recv().is_ok() {
-                    while raw_rx.try_recv().is_ok() {}
-                    deadline = (tokio::time::Instant::now() + debounce).min(max_deadline);
+                if now >= max_deadline {
+                    break;
+                }
+                if raw_rx.try_recv().is_ok() {
+                    deadline = (now + debounce).min(max_deadline);
+                    quiet_sleep.as_mut().reset(deadline);
                     continue;
                 }
                 break;
+            }
+            // Event arrived before both deadlines: consume one signal and reset the trailing
+            // quiet window (capped at `max_deadline`). No drain-until-empty loop, so a rapid
+            // producer cannot starve `max_sleep`.
+            msg = raw_rx.recv() => {
+                match msg {
+                    Some(()) => {
+                        let next_deadline = (tokio::time::Instant::now() + debounce).min(max_deadline);
+                        if next_deadline > deadline {
+                            deadline = next_deadline;
+                            quiet_sleep.as_mut().reset(deadline);
+                        }
+                    }
+                    None => {
+                        // Sender dropped (e.g. watcher init failed after enqueueing startup
+                        // reconciliation): finish the remaining quiet window (<= max_deadline)
+                        // so the caller still reconciles once before exiting.
+                        quiet_sleep.await;
+                        break;
+                    }
+                }
             }
         }
     }
@@ -4708,42 +4732,55 @@ addr="127.0.0.1:8080"
     }
 
     #[tokio::test]
-    async fn watch_startup_reconciliation_debounces_in_progress_save() {
+    async fn watch_reconciles_rapid_post_start_edits_to_final_snapshot() {
         use bridge_core::ports::ConfigSource;
         use futures::StreamExt;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a2a-bridge.toml");
-        // Start with V1 on disk; write a valid intermediate snapshot near the end of the
-        // initial 200 ms startup window (at 150 ms) and finish with V2 after the original
-        // 200 ms deadline (at 240 ms). Trailing-edge debounce must restart on the 150 ms
-        // event and emit ONLY V2, never the intermediate snapshot.
         std::fs::write(&path, V1_STRING).unwrap();
 
         let src = FileConfigSource::with_initial_bytes(path.clone(), V1_STRING.as_bytes().to_vec());
         let mut stream = src.watch();
 
+        // Perform two rapid atomic renames after watch starts. Under OS event-delivery variance
+        // (e.g. macOS FSEvents latency under load), the watcher may coalesce both into V2 or emit
+        // the valid intermediate snapshot before V2; either way it must reconcile to V2 with no
+        // spurious trailing reloads. Timing assertions for trailing-edge debounce live in the
+        // deterministic paused-clock `wait_quiet_debounce_*` unit tests below.
         let intermediate = "default = \"mid\"\n[[agents]]\nid = \"mid\"\ncmd = \"echo\"\n";
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         let tmp_mid = dir.path().join(".mid.tmp");
         std::fs::write(&tmp_mid, intermediate).unwrap();
         std::fs::rename(&tmp_mid, &path).unwrap();
 
-        tokio::time::sleep(std::time::Duration::from_millis(90)).await;
         let tmp_v2 = dir.path().join(".v2.tmp");
         std::fs::write(&tmp_v2, V2_STRING).unwrap();
         std::fs::rename(&tmp_v2, &path).unwrap();
 
-        let snap = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
-            .await
-            .expect("debounced startup reconciliation must emit final snapshot")
-            .expect("stream not ended");
-        assert_eq!(snap.default.as_str(), "kiro");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut saw_final = false;
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let snap = tokio::time::timeout(remaining, stream.next())
+                .await
+                .expect("watcher must reconcile rapid post-start edits to final V2 snapshot")
+                .expect("stream not ended");
+            if snap.default.as_str() == "kiro" {
+                saw_final = true;
+                break;
+            }
+            assert_eq!(
+                snap.default.as_str(),
+                "mid",
+                "unexpected intermediate snapshot before V2"
+            );
+        }
+        assert!(saw_final, "watcher must reach final V2 snapshot");
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(400), stream.next())
                 .await
                 .is_err(),
-            "only the final debounced snapshot should be emitted"
+            "no spurious reload should fire after V2 settles"
         );
     }
 
@@ -4839,47 +4876,73 @@ addr="127.0.0.1:8080"
         let debounce = std::time::Duration::from_millis(200);
         let max_wait = std::time::Duration::from_millis(500);
 
-        let started = tokio::time::Instant::now();
-        let mut fut = Box::pin(wait_quiet_debounce(&mut rx, debounce, max_wait));
+        // 1) Startup-straddling burst: events at 150 ms and 240 ms extend the 200 ms quiet
+        //    window to 440 ms rather than firing at 200 ms.
+        let started0 = tokio::time::Instant::now();
+        let mut fut0 = Box::pin(wait_quiet_debounce(&mut rx, debounce, max_wait));
+        assert!(futures::poll!(&mut fut0).is_pending());
+        tokio::time::advance(std::time::Duration::from_millis(150)).await;
+        tx.send(()).unwrap();
+        assert!(futures::poll!(&mut fut0).is_pending());
+        tokio::time::advance(std::time::Duration::from_millis(90)).await;
+        tx.send(()).unwrap();
+        assert!(futures::poll!(&mut fut0).is_pending());
+        (&mut fut0).await;
+        drop(fut0);
+        assert_eq!(
+            started0.elapsed(),
+            std::time::Duration::from_millis(440),
+            "trailing-edge debounce must settle 200 ms after the last event at 240 ms"
+        );
 
-        // Poll once at t = 0 to arm the initial 200 ms timer, then advance the paused clock to
-        // the exact 200 ms boundary and queue an event before polling `fut` again. The timeout
-        // expires with a pending signal in `rx`, so `wait_quiet_debounce` must extend by 200 ms.
-        assert!(futures::poll!(&mut fut).is_pending());
+        // 2) Exact quiet-timeout boundary: advance to t = 200 ms and queue an event BEFORE
+        //    polling `fut`. With `biased;` polling `quiet_sleep` before `raw_rx.recv()`, this
+        //    exercises the quiet-timeout boundary branch and extends the window to 400 ms.
+        let started1 = tokio::time::Instant::now();
+        let mut fut1 = Box::pin(wait_quiet_debounce(&mut rx, debounce, max_wait));
+        assert!(futures::poll!(&mut fut1).is_pending());
         tokio::time::advance(debounce).await;
         tx.send(()).unwrap();
         assert!(
-            futures::poll!(&mut fut).is_pending(),
-            "boundary event must extend quiet window instead of finishing"
+            futures::poll!(&mut fut1).is_pending(),
+            "boundary event at quiet timeout must extend quiet window instead of finishing"
         );
-        // Let the extended 200 ms quiet window elapse without further events -> finishes at 400 ms.
-        (&mut fut).await;
-        drop(fut);
+        (&mut fut1).await;
+        drop(fut1);
         assert_eq!(
-            started.elapsed(),
+            started1.elapsed(),
             std::time::Duration::from_millis(400),
             "boundary event must extend quiet window by a full 200 ms"
         );
 
-        // Verify the max_wait cap bounds continuous boundary events without discarding trailing signals.
+        // 3) Hard-cap precedence with events queued at expiry: keep extending up to `max_wait`,
+        //    then advance to exact `max_wait` and queue two events BEFORE polling. `max_sleep`
+        //    must take priority, complete at exact `max_wait`, and leave BOTH queued events
+        //    untouched in `rx` for the next pass.
         let started2 = tokio::time::Instant::now();
         let mut fut2 = Box::pin(wait_quiet_debounce(&mut rx, debounce, max_wait));
-        let mut completed = false;
-        for _ in 0..4 {
-            tokio::select! {
-                _ = &mut fut2 => {
-                    completed = true;
-                    break;
-                }
-                _ = tokio::time::sleep(std::time::Duration::from_millis(150)) => {
-                    tx.send(()).unwrap();
-                }
-            }
-        }
-        if !completed {
-            (&mut fut2).await;
-        }
+        assert!(futures::poll!(&mut fut2).is_pending());
+        tokio::time::advance(std::time::Duration::from_millis(150)).await;
+        tx.send(()).unwrap();
+        assert!(futures::poll!(&mut fut2).is_pending());
+        tokio::time::advance(std::time::Duration::from_millis(150)).await;
+        tx.send(()).unwrap();
+        assert!(futures::poll!(&mut fut2).is_pending());
+        // Clock is at 300 ms, quiet deadline is clamped to max_wait (500 ms). Advance to exact
+        // 500 ms and queue two events before polling again.
+        tokio::time::advance(std::time::Duration::from_millis(200)).await;
+        tx.send(()).unwrap();
+        tx.send(()).unwrap();
+        assert!(
+            futures::poll!(&mut fut2).is_ready(),
+            "hard max_wait cap must complete immediately even when events are queued at expiry"
+        );
+        drop(fut2);
         assert_eq!(started2.elapsed(), max_wait);
+        assert!(
+            rx.try_recv().is_ok() && rx.try_recv().is_ok() && rx.try_recv().is_err(),
+            "both events queued at the hard cap must remain available for the next pass"
+        );
     }
 
     // -----------------------------------------------------------------------
