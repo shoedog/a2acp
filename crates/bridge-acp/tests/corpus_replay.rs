@@ -17,7 +17,7 @@
 // Both kiro-cli and codex-acp are MET (real captures): kiro-cli from `kiro-cli acp`
 // 2.5.0, codex-acp from zed-industries/codex-acp 0.15.0.
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     RequestPermissionOutcome, RequestPermissionRequest, SessionNotification, StopReason,
 };
 use bridge_acp::acp_backend::AcpBackend;

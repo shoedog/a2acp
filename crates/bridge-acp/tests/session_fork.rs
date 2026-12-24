@@ -4,8 +4,9 @@
 // `ForkSessionRequest`, so a request the backend got wrong on the wire would not reach it.
 
 use agent_client_protocol::{
-    schema::{v1::*, ProtocolVersion},
-    Agent, Channel, Client, ConnectionTo, Responder,
+    schema::ProtocolVersion,
+    v1::{schema::*, ConnectionTo, Responder},
+    Agent, Channel, Client,
 };
 use bridge_acp::acp_backend::{AcpBackend, AcpConfig, ContainerReap};
 use bridge_core::{
@@ -135,7 +136,7 @@ async fn connect_with(fake: Fake, config: AcpConfig) -> (Arc<Fake>, Arc<AcpBacke
     );
     tokio::spawn(async move {
         Agent
-            .builder()
+            .v1()
             .name("fork-agent")
             .on_receive_request(
                 move |_: InitializeRequest, r: Responder<InitializeResponse>, _| {
@@ -258,9 +259,14 @@ async fn connect_with(fake: Fake, config: AcpConfig) -> (Arc<Fake>, Arc<AcpBacke
                     let rec = config_option.clone();
                     async move {
                         let id = req.session_id.0.to_string();
+                        let value_str = match &req.value {
+                            SessionConfigOptionValue::ValueId { value } => value.0.to_string(),
+                            SessionConfigOptionValue::Boolean { value } => value.to_string(),
+                            other => panic!("unexpected config option value: {other:?}"),
+                        };
                         rec.log.lock().unwrap().push(format!(
                             "set_config:{id}:{}:{}",
-                            req.config_id.0, req.value.0
+                            req.config_id.0, value_str
                         ));
                         if rec.hold(req.config_id.0.as_ref()) {
                             hold_open(&cx, r)?;
@@ -268,8 +274,8 @@ async fn connect_with(fake: Fake, config: AcpConfig) -> (Arc<Fake>, Arc<AcpBacke
                         }
                         let mut state = rec.state.lock().unwrap();
                         let model = if req.config_id.0.as_ref() == "model" {
-                            state.get_mut(&id).unwrap().0 = req.value.0.to_string();
-                            req.value.0.to_string()
+                            state.get_mut(&id).unwrap().0 = value_str.clone();
+                            value_str
                         } else {
                             state.get(&id).unwrap().0.clone()
                         };

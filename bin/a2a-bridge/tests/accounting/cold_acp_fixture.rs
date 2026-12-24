@@ -1,9 +1,12 @@
 //! Offline ACP peer: unlike Recording, selection belongs to minted agent sessions.
 use agent_client_protocol::{
-    schema::{v1::*, ProtocolVersion},
-    Agent, Channel, Client, ConnectionTo, Responder,
+    schema::ProtocolVersion,
+    v1::{schema::*, ConnectionTo, Responder},
+    Agent, Channel, Client,
 };
-use bridge_acp::acp_backend::{AcpBackend, AcpConfig};
+use bridge_acp::acp_backend::{
+    AcpBackend, AcpConfig, UsageAwarePromptRequest, UsageAwarePromptResponse,
+};
 use bridge_core::{domain::EffectiveConfig, ports::AgentBackend};
 use serde_json::json;
 use std::{
@@ -53,7 +56,7 @@ impl ColdAcp {
             rec.clone(),
         );
         tokio::spawn(async move {
-            Agent.builder().name("cold-acp")
+            Agent.v1().name("cold-acp")
                 .on_receive_request(move |_: InitializeRequest, r: Responder<InitializeResponse>, _| async move {
                     let mut caps = AgentCapabilities::new();
                     if fork {
@@ -92,9 +95,13 @@ impl ColdAcp {
                     let rec = config.clone(); async move {
                         let mut sessions = rec.sessions.lock().unwrap();
                         let cfg = sessions.get_mut(req.session_id.0.as_ref()).unwrap();
+                        let value_str = match &req.value {
+                            SessionConfigOptionValue::ValueId { value } => value.0.as_ref(),
+                            other => panic!("unexpected config option value: {other:?}"),
+                        };
                         match req.config_id.0.as_ref() {
-                            "model" => cfg.model = Some(req.value.0.to_string()),
-                            "effort" => cfg.effort = Some(if req.value.0.as_ref() == "low" { bridge_core::domain::Effort::Low } else { bridge_core::domain::Effort::High }),
+                            "model" => cfg.model = Some(value_str.to_string()),
+                            "effort" => cfg.effort = Some(if value_str == "low" { bridge_core::domain::Effort::Low } else { bridge_core::domain::Effort::High }),
                             _ => panic!("unexpected config"),
                         }
                         r.respond(SetSessionConfigOptionResponse::new(options(cfg)))?; Ok(())
@@ -106,7 +113,8 @@ impl ColdAcp {
                         r.respond(SetSessionModeResponse::new())?; Ok(())
                     }
                 }, agent_client_protocol::on_receive_request!())
-                .on_receive_request(move |req: PromptRequest, r: Responder<PromptResponse>, cx: ConnectionTo<Client>| {
+                .on_receive_request(move |req: UsageAwarePromptRequest, r: Responder<UsageAwarePromptResponse>, cx: ConnectionTo<Client>| {
+                    let req = req.0;
                     let rec = prompt.clone(); async move {
                         rec.parts.lock().unwrap().push(serde_json::to_value(&req.prompt).unwrap());
                         let cfg = rec.sessions.lock().unwrap()[req.session_id.0.as_ref()].clone();
@@ -116,7 +124,7 @@ impl ColdAcp {
                         cx.spawn(async move {
                             if let Some(gate) = gate { let _ = gate.await; }
                             connection.send_notification(SessionNotification::new(req.session_id, SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new("answer"))))))?;
-                            r.respond(PromptResponse::new(StopReason::EndTurn).usage(Usage::new(15, 10, 5)))?; Ok(())
+                            r.respond(UsageAwarePromptResponse::new(StopReason::EndTurn).usage(Usage::new(15).input_tokens(10).output_tokens(5)))?; Ok(())
                         })?; Ok(())
                     }
                 }, agent_client_protocol::on_receive_request!())

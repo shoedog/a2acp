@@ -1,5 +1,5 @@
 // acp_backend.rs — AcpBackend: a conformant ACP *client* over the
-// `agent-client-protocol` SDK (=1.0.1). It drives `initialize`, lazy
+// `agent-client-protocol` SDK (=5.10.0). It drives `initialize`, lazy
 // `session/new`, streaming `session/prompt` (fan-in of `session/update`
 // notifications), and `session/cancel`.
 //
@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     AgentCapabilities, AuthMethod, AuthMethodId, AuthenticateRequest, CancelNotification,
     CloseSessionRequest, CloseSessionResponse, ContentBlock, CreateTerminalRequest,
     CreateTerminalResponse, EnvVariable, ForkSessionRequest, InitializeRequest, InitializeResponse,
@@ -24,15 +24,17 @@ use agent_client_protocol::schema::v1::{
     ReleaseTerminalResponse, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome, SessionConfigId, SessionConfigOption,
     SessionConfigValueId, SessionId as AgentSessionId, SessionModeState, SessionNotification,
-    SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, SetSessionTitleRequest,
+    StopReason,
     TerminalOutputRequest, TerminalOutputResponse, TextContent, ToolCallContent, ToolCallLocation,
     ToolCallStatus, ToolKind, WaitForTerminalExitRequest, WaitForTerminalExitResponse,
     WriteTextFileRequest, WriteTextFileResponse,
 };
 use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::{ConnectionTo, SentRequest};
 use agent_client_protocol::{
-    Agent, Client, ConnectTo, ConnectionTo, Error as AcpError, ErrorCode, JsonRpcMessage,
-    JsonRpcRequest, JsonRpcResponse, Lines, SentRequest, UntypedMessage,
+    Agent, Client, ConnectTo, Error as AcpError, ErrorCode, JsonRpcMessage, JsonRpcRequest,
+    JsonRpcResponse, Lines, UntypedMessage,
 };
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -181,7 +183,7 @@ impl JsonRpcMessage for PrefixCapabilitiesRequest {
         UntypedMessage::new(ATTESTED_PREFIX_CAPABILITIES_METHOD, self)
     }
 
-    fn parse_message(method: &str, params: &impl Serialize) -> Result<Self, AcpError> {
+    fn parse_message(method: &str, params: &serde_json::Value) -> Result<Self, AcpError> {
         if method != ATTESTED_PREFIX_CAPABILITIES_METHOD {
             return Err(AcpError::method_not_found());
         }
@@ -204,7 +206,7 @@ impl JsonRpcResponse for PrefixCapabilitiesResponse {
         serde_json::to_value(self).map_err(AcpError::into_internal_error)
     }
 
-    fn from_value(method: &str, value: serde_json::Value) -> Result<Self, AcpError> {
+    fn from_json(method: &str, value: serde_json::Value) -> Result<Self, AcpError> {
         if method != ATTESTED_PREFIX_CAPABILITIES_METHOD {
             return Err(AcpError::method_not_found());
         }
@@ -234,7 +236,7 @@ impl JsonRpcMessage for PrefixBeginTurnRequest {
         UntypedMessage::new(ATTESTED_PREFIX_BEGIN_TURN_METHOD, self)
     }
 
-    fn parse_message(method: &str, params: &impl Serialize) -> Result<Self, AcpError> {
+    fn parse_message(method: &str, params: &serde_json::Value) -> Result<Self, AcpError> {
         if method != ATTESTED_PREFIX_BEGIN_TURN_METHOD {
             return Err(AcpError::method_not_found());
         }
@@ -258,7 +260,7 @@ impl JsonRpcResponse for PrefixBeginTurnResponse {
         serde_json::to_value(self).map_err(AcpError::into_internal_error)
     }
 
-    fn from_value(method: &str, value: serde_json::Value) -> Result<Self, AcpError> {
+    fn from_json(method: &str, value: serde_json::Value) -> Result<Self, AcpError> {
         if method != ATTESTED_PREFIX_BEGIN_TURN_METHOD {
             return Err(AcpError::method_not_found());
         }
@@ -296,7 +298,7 @@ impl JsonRpcMessage for EvidenceAwarePromptRequest {
         UntypedMessage::new("session/prompt", self)
     }
 
-    fn parse_message(method: &str, params: &impl Serialize) -> Result<Self, AcpError> {
+    fn parse_message(method: &str, params: &serde_json::Value) -> Result<Self, AcpError> {
         if method != "session/prompt" {
             return Err(AcpError::method_not_found());
         }
@@ -304,8 +306,73 @@ impl JsonRpcMessage for EvidenceAwarePromptRequest {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageAwarePromptResponse {
+    #[serde(flatten)]
+    pub prompt: PromptResponse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<agent_client_protocol::v1::schema::Usage>,
+}
+
+impl UsageAwarePromptResponse {
+    pub fn new(stop_reason: StopReason) -> Self {
+        Self {
+            prompt: PromptResponse::new(stop_reason),
+            usage: None,
+        }
+    }
+
+    pub fn usage(mut self, usage: agent_client_protocol::v1::schema::Usage) -> Self {
+        self.usage = Some(usage);
+        self
+    }
+}
+
+impl JsonRpcResponse for UsageAwarePromptResponse {
+    fn into_json(self, _method: &str) -> Result<serde_json::Value, AcpError> {
+        serde_json::to_value(self).map_err(AcpError::into_internal_error)
+    }
+
+    fn from_json(method: &str, value: serde_json::Value) -> Result<Self, AcpError> {
+        if method != "session/prompt" {
+            return Err(AcpError::method_not_found());
+        }
+        agent_client_protocol::util::json_cast(&value)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct UsageAwarePromptRequest(pub PromptRequest);
+
+impl JsonRpcMessage for UsageAwarePromptRequest {
+    fn matches_method(method: &str) -> bool {
+        method == "session/prompt"
+    }
+
+    fn method(&self) -> &str {
+        "session/prompt"
+    }
+
+    fn to_untyped_message(&self) -> Result<UntypedMessage, AcpError> {
+        UntypedMessage::new("session/prompt", &self.0)
+    }
+
+    fn parse_message(method: &str, params: &serde_json::Value) -> Result<Self, AcpError> {
+        if method != "session/prompt" {
+            return Err(AcpError::method_not_found());
+        }
+        agent_client_protocol::util::json_cast_params(params).map(Self)
+    }
+}
+
+impl JsonRpcRequest for UsageAwarePromptRequest {
+    type Response = UsageAwarePromptResponse;
+}
+
 impl JsonRpcRequest for EvidenceAwarePromptRequest {
-    type Response = PromptResponse;
+    type Response = UsageAwarePromptResponse;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -331,7 +398,7 @@ impl JsonRpcMessage for ModelAwareNewSessionRequest {
         UntypedMessage::new(SESSION_NEW_METHOD, &self.0)
     }
 
-    fn parse_message(method: &str, params: &impl Serialize) -> Result<Self, AcpError> {
+    fn parse_message(method: &str, params: &serde_json::Value) -> Result<Self, AcpError> {
         if method != SESSION_NEW_METHOD {
             return Err(AcpError::method_not_found());
         }
@@ -363,7 +430,7 @@ impl JsonRpcMessage for ModelAwareForkSessionRequest {
         UntypedMessage::new(SESSION_FORK_METHOD, &self.0)
     }
 
-    fn parse_message(method: &str, params: &impl Serialize) -> Result<Self, AcpError> {
+    fn parse_message(method: &str, params: &serde_json::Value) -> Result<Self, AcpError> {
         if method != SESSION_FORK_METHOD {
             return Err(AcpError::method_not_found());
         }
@@ -419,7 +486,7 @@ impl JsonRpcResponse for ModelAwareNewSessionResponse {
         serde_json::to_value(self).map_err(AcpError::into_internal_error)
     }
 
-    fn from_value(method: &str, value: serde_json::Value) -> Result<Self, AcpError> {
+    fn from_json(method: &str, value: serde_json::Value) -> Result<Self, AcpError> {
         if method != SESSION_NEW_METHOD && method != SESSION_FORK_METHOD {
             return Err(AcpError::method_not_found());
         }
@@ -515,7 +582,7 @@ impl JsonRpcMessage for SetSessionModelRequest {
         UntypedMessage::new(SESSION_SET_MODEL_METHOD, self)
     }
 
-    fn parse_message(method: &str, params: &impl Serialize) -> Result<Self, AcpError> {
+    fn parse_message(method: &str, params: &serde_json::Value) -> Result<Self, AcpError> {
         if method != SESSION_SET_MODEL_METHOD {
             return Err(AcpError::method_not_found());
         }
@@ -542,7 +609,7 @@ impl JsonRpcResponse for SetSessionModelResponse {
         serde_json::to_value(self).map_err(AcpError::into_internal_error)
     }
 
-    fn from_value(method: &str, value: serde_json::Value) -> Result<Self, AcpError> {
+    fn from_json(method: &str, value: serde_json::Value) -> Result<Self, AcpError> {
         if method != SESSION_SET_MODEL_METHOD {
             return Err(AcpError::method_not_found());
         }
@@ -1346,7 +1413,7 @@ fn classify_prompt_provider_error(
     error: &AcpError,
 ) -> ProviderEvidence {
     let evidence = classify_acp_error_data(
-        error.code == ErrorCode::AuthRequired,
+        error.code == ErrorCode::AUTH_REQUIRED,
         error.data.as_ref(),
         diagnostic_timestamp_ms(),
     );
@@ -1355,7 +1422,7 @@ fn classify_prompt_provider_error(
     // evidence and cannot be overridden by prose.
     if opencode_adapter
         && effective_model.is_some_and(|model| model.starts_with("opencode-go/"))
-        && error.code == ErrorCode::Other(-32_099)
+        && error.code == ErrorCode::new(-32_099)
         && error.data.is_none()
     {
         classify_opencode_go_region_message(AcpProviderProvenance::OpenCodeGo, &error.message)
@@ -1600,7 +1667,7 @@ macro_rules! reject_unsupported {
         $(
             let b = b.on_receive_request(
                 move |_req: $req,
-                      responder: agent_client_protocol::Responder<$resp>,
+                      responder: agent_client_protocol::v1::Responder<$resp>,
                       _cx: ConnectionTo<Agent>| async move {
                     responder.respond_with_error(agent_client_protocol::Error::method_not_found())
                 },
@@ -1679,7 +1746,7 @@ fn no_attestation_reason_from_wire(raw: &str) -> Option<NoAttestationReason> {
 // ── Streaming routing registry ───────────────────────────────────────────────
 //
 // `session/update` notifications are delivered by the SDK on its event-loop
-// task: a notification handler registered on the `Client.builder()`. That
+// task: a notification handler registered on the `Client.v1()`. That
 // handler runs INSIDE the loop, so it MUST NOT call `cx` / block — it may only
 // forward. We route each turn's chunks to its driver via an mpsc keyed by the
 // agent session id.
@@ -3666,6 +3733,33 @@ impl AcpBackend {
     /// typed outcome and keeps nothing: the caller publishes the session
     /// whatever that outcome is, and an answer that comes after the bound is
     /// dropped with the request.
+    async fn await_rename_response<T>(
+        fut: impl std::future::Future<Output = Result<T, AcpError>>,
+        unavailable: &Arc<AtomicBool>,
+        owner_key_fingerprint: i64,
+        bound: Duration,
+    ) -> AcpTraceEvent {
+        match tokio::time::timeout(bound, fut).await {
+            // Retirement or escalation fails, starves or overtakes a
+            // request already on the wire. That is this bridge's own
+            // teardown, so whatever the adapter answered after it is not
+            // the adapter's verdict on the rename.
+            _ if unavailable.load(Ordering::SeqCst) => AcpTraceEvent::SessionRenameInterrupted {
+                owner_key_fingerprint,
+            },
+            Ok(Ok(_)) => AcpTraceEvent::SessionRenameAcknowledged {
+                owner_key_fingerprint,
+            },
+            Ok(Err(error)) => AcpTraceEvent::SessionRenameRejected {
+                owner_key_fingerprint,
+                rpc_code: Self::error_code_i64(error.code),
+            },
+            Err(_) => AcpTraceEvent::SessionRenameUnanswered {
+                owner_key_fingerprint,
+            },
+        }
+    }
+
     async fn rename_minted_session(
         cx: &ConnectionTo<Agent>,
         dispatch_gate: &Arc<StdMutex<()>>,
@@ -3673,42 +3767,57 @@ impl AcpBackend {
         agent_id: AgentSessionId,
         key: &SessionId,
         bound: Duration,
+        use_set_title: bool,
     ) {
         let owner_key_fingerprint = AcpTraceEvent::owner_key_fingerprint(key.as_str());
-        let sent = {
-            // Same short, non-awaiting gate as prompt installation: once
-            // escalation or retirement closes the fence, no prompt is sent.
-            let _dispatch = dispatch_gate
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (!unavailable.load(Ordering::SeqCst))
-                .then(|| cx.send_request(Self::rename_session_request(agent_id, key)))
-        };
-        let outcome = match sent {
-            None => AcpTraceEvent::SessionRenameSkipped {
-                owner_key_fingerprint,
-            },
-            Some(sent) => match tokio::time::timeout(bound, sent.block_task()).await {
-                // Retirement or escalation fails, starves or overtakes a
-                // request already on the wire. That is this bridge's own
-                // teardown, so whatever the adapter answered after it is not
-                // the adapter's verdict on the rename.
-                _ if unavailable.load(Ordering::SeqCst) => {
-                    AcpTraceEvent::SessionRenameInterrupted {
+        let outcome = if use_set_title {
+            let sent = {
+                // Same short, non-awaiting gate as prompt installation: once
+                // escalation or retirement closes the fence, no request is sent.
+                let _dispatch = dispatch_gate
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (!unavailable.load(Ordering::SeqCst))
+                    .then(|| cx.send_request(Self::set_session_title_request(agent_id, key)))
+            };
+            match sent {
+                None => AcpTraceEvent::SessionRenameSkipped {
+                    owner_key_fingerprint,
+                },
+                Some(sent) => {
+                    Self::await_rename_response(
+                        sent.block_task(),
+                        unavailable,
                         owner_key_fingerprint,
-                    }
+                        bound,
+                    )
+                    .await
                 }
-                Ok(Ok(_)) => AcpTraceEvent::SessionRenameAcknowledged {
+            }
+        } else {
+            let sent = {
+                // Same short, non-awaiting gate as prompt installation: once
+                // escalation or retirement closes the fence, no prompt is sent.
+                let _dispatch = dispatch_gate
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (!unavailable.load(Ordering::SeqCst))
+                    .then(|| cx.send_request(Self::rename_session_request(agent_id, key)))
+            };
+            match sent {
+                None => AcpTraceEvent::SessionRenameSkipped {
                     owner_key_fingerprint,
                 },
-                Ok(Err(error)) => AcpTraceEvent::SessionRenameRejected {
-                    owner_key_fingerprint,
-                    rpc_code: Self::error_code_i64(error.code),
-                },
-                Err(_) => AcpTraceEvent::SessionRenameUnanswered {
-                    owner_key_fingerprint,
-                },
-            },
+                Some(sent) => {
+                    Self::await_rename_response(
+                        sent.block_task(),
+                        unavailable,
+                        owner_key_fingerprint,
+                        bound,
+                    )
+                    .await
+                }
+            }
         };
         outcome.emit();
     }
@@ -4137,9 +4246,20 @@ impl AcpBackend {
         }
     }
 
+    /// Build the ACP v1 `session/set_title` request that names agent session
+    /// `agent_id` after the bridge session with key `key`, used when the
+    /// adapter advertises `sessionCapabilities.title`.
+    pub fn set_session_title_request(
+        agent_id: AgentSessionId,
+        key: &SessionId,
+    ) -> SetSessionTitleRequest {
+        SetSessionTitleRequest::new(agent_id, Self::rename_session_name(key.as_str()))
+    }
+
     /// Build the `session/prompt` request that names agent session `agent_id`
     /// after the bridge session with key `key`: the adapter's slash command
-    /// `/rename <name>` as the prompt's single text block.
+    /// `/rename <name>` as the prompt's single text block, used as fallback
+    /// when the adapter does not advertise `sessionCapabilities.title`.
     fn rename_session_request(agent_id: AgentSessionId, key: &SessionId) -> PromptRequest {
         let name = Self::rename_session_name(key.as_str());
         PromptRequest::new(
@@ -4232,17 +4352,7 @@ impl AcpBackend {
     }
 
     fn error_code_i64(code: ErrorCode) -> i64 {
-        match code {
-            ErrorCode::ParseError => -32700,
-            ErrorCode::InvalidRequest => -32600,
-            ErrorCode::MethodNotFound => -32601,
-            ErrorCode::InvalidParams => -32602,
-            ErrorCode::InternalError => -32603,
-            ErrorCode::AuthRequired => -32000,
-            ErrorCode::ResourceNotFound => -32001,
-            ErrorCode::Other(code) => i64::from(code),
-            _ => 0,
-        }
+        i64::from(code.value())
     }
 
     /// Resolve + apply the configured model against the ACP v1 `config_options`
@@ -5102,7 +5212,7 @@ impl AcpBackend {
         // the lifetime of the backend (returning from `main_fn` would close it).
         tokio::spawn(async move {
             let builder = Client
-                .builder()
+                .v1()
                 .name("a2a-bridge")
                 // `session/update` fan-in. This runs ON the event loop, so it
                 // must NEVER call `cx`/block — it only routes a chunk to the
@@ -5263,7 +5373,7 @@ impl AcpBackend {
                 // dispatching. The decide itself is the sync `PolicyEngine::decide`.
                 .on_receive_request(
                     move |req: RequestPermissionRequest,
-                          responder: agent_client_protocol::Responder<
+                          responder: agent_client_protocol::v1::Responder<
                         RequestPermissionResponse,
                     >,
                           cx: ConnectionTo<Agent>| {
@@ -6315,6 +6425,9 @@ impl AcpBackend {
             .as_ref()
             .filter(|config| config.rename_new_sessions)
             .map(|config| config.rename_timeout);
+        let rename_uses_set_title_for_mint = self
+            .agent_capabilities()
+            .is_some_and(|c| c.session_capabilities.title.is_some());
         let (id, newly_minted) = if let Some(id) = entry.agent_id.get() {
             (id.clone(), false)
         } else {
@@ -6691,6 +6804,7 @@ impl AcpBackend {
                                 id.clone(),
                                 &key_for_mint,
                                 bound,
+                                rename_uses_set_title_for_mint,
                             )
                             .await;
                         }
@@ -7846,7 +7960,7 @@ impl AcpBackend {
     }
 
     fn map_prompt_response_usage(
-        usage: agent_client_protocol::schema::v1::Usage,
+        usage: agent_client_protocol::v1::schema::Usage,
     ) -> bridge_core::orch::UsageSnapshot {
         bridge_core::orch::UsageSnapshot {
             used: None,
@@ -7854,8 +7968,8 @@ impl AcpBackend {
             cost: None,
             terminal: Some(bridge_core::orch::TerminalUsage {
                 total_tokens: usage.total_tokens,
-                input_tokens: usage.input_tokens,
-                output_tokens: usage.output_tokens,
+                input_tokens: usage.input_tokens.unwrap_or(0),
+                output_tokens: usage.output_tokens.unwrap_or(0),
                 thought_tokens: usage.thought_tokens,
                 cached_read_tokens: usage.cached_read_tokens,
                 cached_write_tokens: usage.cached_write_tokens,
@@ -8601,7 +8715,7 @@ impl AcpBackend {
                         ActivityReason::ProducerTerminal,
                         1,
                     );
-                    let stop_reason = AcpBackend::stop_reason_str(resp.stop_reason);
+                    let stop_reason = AcpBackend::stop_reason_str(resp.prompt.stop_reason);
                     if let Err(error) = lifecycle
                         .record(
                             DiagnosticPhase::PromptStream,
@@ -9525,7 +9639,7 @@ mod tests {
 
     // ── SDK connection path (transport-generic, in-process fake agent) ──────────
 
-    use agent_client_protocol::schema::v1::{
+    use agent_client_protocol::v1::schema::{
         AgentCapabilities, AuthMethod, AuthMethodAgent, AuthMethodId, InitializeRequest,
         InitializeResponse, SessionCapabilities, SessionCloseCapabilities, SessionListCapabilities,
         SessionResumeCapabilities,
@@ -10307,11 +10421,11 @@ mod tests {
     fn spawn_fake_agent(channel: Channel, resp: InitializeResponse) {
         tokio::spawn(async move {
             let _ = Agent
-                .builder()
+                .v1()
                 .name("fake-agent")
                 .on_receive_request(
                     move |_req: InitializeRequest,
-                          responder: agent_client_protocol::Responder<InitializeResponse>,
+                          responder: agent_client_protocol::v1::Responder<InitializeResponse>,
                           _cx| {
                         let resp = resp.clone();
                         async move {
@@ -10324,13 +10438,13 @@ mod tests {
                 // An agent that advertises an auth method must answer `authenticate`
                 // (the backend attempts it post-initialize); accept it.
                 .on_receive_request(
-                    move |_req: agent_client_protocol::schema::v1::AuthenticateRequest,
-                          responder: agent_client_protocol::Responder<
-                        agent_client_protocol::schema::v1::AuthenticateResponse,
+                    move |_req: agent_client_protocol::v1::schema::AuthenticateRequest,
+                          responder: agent_client_protocol::v1::Responder<
+                        agent_client_protocol::v1::schema::AuthenticateResponse,
                     >,
                           _cx| async move {
                         responder.respond(
-                            agent_client_protocol::schema::v1::AuthenticateResponse::new(),
+                            agent_client_protocol::v1::schema::AuthenticateResponse::new(),
                         )?;
                         Ok(())
                     },
@@ -10347,11 +10461,11 @@ mod tests {
     fn spawn_hung_agent(channel: Channel) {
         tokio::spawn(async move {
             let _ = Agent
-                .builder()
+                .v1()
                 .name("hung-agent")
                 .on_receive_request(
                     move |_req: InitializeRequest,
-                          _responder: agent_client_protocol::Responder<InitializeResponse>,
+                          _responder: agent_client_protocol::v1::Responder<InitializeResponse>,
                           _cx| async move {
                         // Never respond; park forever so the channel stays open
                         // and the client's initialize request hangs.
@@ -10385,7 +10499,7 @@ mod tests {
     #[test]
     fn r2f0b_map_session_update_requires_exact_final_answer_phase() {
         fn mapped(phase: Option<&str>) -> Update {
-            use agent_client_protocol::schema::v1::ContentChunk;
+            use agent_client_protocol::v1::schema::ContentChunk;
 
             let mut meta = serde_json::Map::new();
             if let Some(phase) = phase {
@@ -10497,7 +10611,7 @@ mod tests {
 
     #[test]
     fn map_session_update_maps_usage_to_update_usage_clock_free() {
-        use agent_client_protocol::schema::v1::UsageUpdate;
+        use agent_client_protocol::v1::schema::UsageUpdate;
 
         let notif = SessionNotification::new(
             AgentSessionId::from("s"),
@@ -11491,7 +11605,7 @@ mod tests {
 
     #[test]
     fn map_rich_plan_toolcall_update() {
-        use agent_client_protocol::schema::v1::{
+        use agent_client_protocol::v1::schema::{
             ContentChunk, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, ToolCall,
             ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
             ToolCallUpdateFields, ToolKind,
@@ -11563,7 +11677,7 @@ mod tests {
 
     #[test]
     fn map_rich_caps_content() {
-        use agent_client_protocol::schema::v1::{ToolCall, ToolCallContent};
+        use agent_client_protocol::v1::schema::{ToolCall, ToolCallContent};
 
         let big = "x".repeat(10_000);
         let tc = SessionNotification::new(
@@ -11583,7 +11697,7 @@ mod tests {
 
     #[test]
     fn map_rich_caps_tool_call_id() {
-        use agent_client_protocol::schema::v1::ToolCall;
+        use agent_client_protocol::v1::schema::ToolCall;
         // tool_call_id is agent-controlled + persisted into event_json -> must be capped (FIX-11).
         let big_id = "z".repeat(10_000);
         let tc = SessionNotification::new(
@@ -12939,7 +13053,7 @@ mod tests {
     // Tasks 3/4 reuse this harness for prompt streaming / cancel completion.
     // `CancelNotification`, `NewSessionRequest`, `AgentSessionId` are already in
     // scope via `super::*`; import only the agent-side response/prompt types.
-    use agent_client_protocol::schema::v1::{
+    use agent_client_protocol::v1::schema::{
         AuthenticateRequest, AuthenticateResponse, CloseSessionResponse, ContentChunk,
         NewSessionResponse, PermissionOption, PermissionOptionId, PromptRequest, PromptResponse,
         RequestPermissionRequest, RequestPermissionResponse, SessionConfigKind,
@@ -13212,6 +13326,12 @@ mod tests {
         /// Fires once the agent is done with a `/rename`: its updates are
         /// sent, and its answer too unless it is one that never comes.
         rename_settled: Arc<Notify>,
+        /// Whether `initialize` advertises `sessionCapabilities.title`.
+        advertise_title: Arc<AtomicBool>,
+        /// `(session_id, title)` pairs observed via `session/set_title`.
+        set_titles: Arc<Mutex<Vec<(String, String)>>>,
+        /// When set, `session/set_title` responds with an internal error.
+        reject_set_title: Arc<AtomicBool>,
     }
 
     impl Recorder {
@@ -13304,6 +13424,9 @@ mod tests {
                 rename_gate: Arc::new(Notify::new()),
                 rename_chatter: Arc::new(AtomicBool::new(false)),
                 rename_settled: Arc::new(Notify::new()),
+                advertise_title: Arc::new(AtomicBool::new(false)),
+                set_titles: Arc::new(Mutex::new(Vec::new())),
+                reject_set_title: Arc::new(AtomicBool::new(false)),
             }
         }
 
@@ -13767,12 +13890,13 @@ mod tests {
             let r_prompt = rec.clone();
             let r_cancel = rec.clone();
             let r_close = rec.clone();
+            let r_title = rec.clone();
             let _ = Agent
-                .builder()
+                .v1()
                 .name("recording-agent")
                 .on_receive_request(
                     move |_req: InitializeRequest,
-                          responder: agent_client_protocol::Responder<InitializeResponse>,
+                          responder: agent_client_protocol::v1::Responder<InitializeResponse>,
                           _cx| {
                         let r = r_init.clone();
                         async move {
@@ -13781,15 +13905,52 @@ mod tests {
                             let methods = r.auth_methods.lock().await.clone();
                             let mut response =
                                 InitializeResponse::new(ProtocolVersion::V1).auth_methods(methods);
+                            let mut session_caps = SessionCapabilities::new();
+                            let mut has_session_caps = false;
                             if r.advertise_close.load(Ordering::SeqCst) {
-                                response = response.agent_capabilities(
-                                    AgentCapabilities::new().session_capabilities(
-                                        SessionCapabilities::new()
-                                            .close(SessionCloseCapabilities::new()),
+                                session_caps = session_caps.close(SessionCloseCapabilities::new());
+                                has_session_caps = true;
+                            }
+                            if r.advertise_title.load(Ordering::SeqCst) {
+                                session_caps = session_caps.title(
+                                    agent_client_protocol::v1::schema::SessionTitleCapabilities::new(
                                     ),
+                                );
+                                has_session_caps = true;
+                            }
+                            if has_session_caps {
+                                response = response.agent_capabilities(
+                                    AgentCapabilities::new().session_capabilities(session_caps),
                                 );
                             }
                             responder.respond(response)?;
+                            Ok(())
+                        }
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    move |req: SetSessionTitleRequest,
+                          responder: agent_client_protocol::v1::Responder<
+                        agent_client_protocol::v1::schema::SetSessionTitleResponse,
+                    >,
+                          _cx| {
+                        let r = r_title.clone();
+                        async move {
+                            r.wire_log.lock().await.push("session/set_title");
+                            r.set_titles
+                                .lock()
+                                .await
+                                .push((req.session_id.0.to_string(), req.title.clone()));
+                            if r.reject_set_title.load(Ordering::SeqCst) {
+                                responder.respond_with_internal_error("set_title rejected")?;
+                            } else {
+                                responder.respond(
+                                    agent_client_protocol::v1::schema::SetSessionTitleResponse::new(
+                                        req.title,
+                                    ),
+                                )?;
+                            }
                             Ok(())
                         }
                     },
@@ -13799,17 +13960,21 @@ mod tests {
                 // `session/close` the backend should not have sent is still recorded.
                 .on_receive_request(
                     move |req: CloseSessionRequest,
-                          responder: agent_client_protocol::Responder<CloseSessionResponse>,
-                          _cx| {
+                          responder: agent_client_protocol::v1::Responder<CloseSessionResponse>,
+                          cx: ConnectionTo<Client>| {
                         let r = r_close.clone();
                         async move {
                             let id = req.session_id.0.to_string();
                             r.teardown_log.lock().await.push(format!("close:{id}"));
                             r.closes.lock().await.push(id);
                             if r.hang_close.load(Ordering::SeqCst) {
-                                // Dropping the responder sends nothing: the
-                                // request stays unanswered for the connection's life.
-                                drop(responder);
+                                // Park the responder on the connection's task set so it is neither
+                                // answered nor dropped (dropping a v5 Responder sends -32603).
+                                cx.spawn(async move {
+                                    std::future::pending::<()>().await;
+                                    drop(responder);
+                                    Ok(())
+                                })?;
                             } else if r.reject_close.load(Ordering::SeqCst) {
                                 responder.respond_with_internal_error("close rejected")?;
                             } else {
@@ -13822,7 +13987,7 @@ mod tests {
                 )
                 .on_receive_request(
                     move |req: AuthenticateRequest,
-                          responder: agent_client_protocol::Responder<AuthenticateResponse>,
+                          responder: agent_client_protocol::v1::Responder<AuthenticateResponse>,
                           _cx| {
                         let r = r_auth.clone();
                         async move {
@@ -13842,7 +14007,7 @@ mod tests {
                 )
                 .on_receive_request(
                     move |req: SetSessionModeRequest,
-                          responder: agent_client_protocol::Responder<SetSessionModeResponse>,
+                          responder: agent_client_protocol::v1::Responder<SetSessionModeResponse>,
                           _cx| {
                         let r = r_mode.clone();
                         async move {
@@ -13864,7 +14029,7 @@ mod tests {
                 )
                 .on_receive_request(
                     move |req: SetSessionModelRequest,
-                          responder: agent_client_protocol::Responder<SetSessionModelResponse>,
+                          responder: agent_client_protocol::v1::Responder<SetSessionModelResponse>,
                           _cx| {
                         let r = r_model.clone();
                         async move {
@@ -13884,7 +14049,7 @@ mod tests {
                 )
                 .on_receive_request(
                     move |req: SetSessionConfigOptionRequest,
-                          responder: agent_client_protocol::Responder<
+                          responder: agent_client_protocol::v1::Responder<
                         SetSessionConfigOptionResponse,
                     >,
                           cx: ConnectionTo<Client>| {
@@ -13894,10 +14059,19 @@ mod tests {
                                 .lock()
                                 .await
                                 .push("session/set_config_option");
+                            let value_str = match &req.value {
+                                agent_client_protocol::v1::schema::SessionConfigOptionValue::ValueId { value } => {
+                                    value.0.to_string()
+                                }
+                                agent_client_protocol::v1::schema::SessionConfigOptionValue::Boolean { value } => {
+                                    value.to_string()
+                                }
+                                other => panic!("unexpected config option value: {other:?}"),
+                            };
                             let call_number = {
                                 let mut set_config_options = r.set_config_options.lock().await;
                                 set_config_options
-                                    .push((req.config_id.0.to_string(), req.value.0.to_string()));
+                                    .push((req.config_id.0.to_string(), value_str.clone()));
                                 set_config_options.len()
                             };
                             r.set_config_seen.notify_one();
@@ -13913,7 +14087,7 @@ mod tests {
                                     let body = r.set_config_error_body.lock().await.clone();
                                     responder.respond_with_internal_error(body)?;
                                 } else {
-                                    r.refresh_config_current(&req.config_id.0, &req.value.0)
+                                    r.refresh_config_current(&req.config_id.0, &value_str)
                                         .await;
                                     let config_options =
                                         if r.empty_config_response_on_set.load(Ordering::SeqCst) {
@@ -13941,7 +14115,7 @@ mod tests {
                 )
                 .on_receive_request(
                     move |req: ModelAwareNewSessionRequest,
-                          responder: agent_client_protocol::Responder<ModelAwareNewSessionResponse>,
+                          responder: agent_client_protocol::v1::Responder<ModelAwareNewSessionResponse>,
                           _cx| {
                         let r = r_new.clone();
                         async move {
@@ -13980,9 +14154,10 @@ mod tests {
                     agent_client_protocol::on_receive_request!(),
                 )
                 .on_receive_request(
-                    move |req: PromptRequest,
-                          responder: agent_client_protocol::Responder<PromptResponse>,
+                    move |req: UsageAwarePromptRequest,
+                          responder: agent_client_protocol::v1::Responder<UsageAwarePromptResponse>,
                           cx: ConnectionTo<Client>| {
+                        let req = req.0;
                         let r = r_prompt.clone();
                         async move {
                             r.wire_log.lock().await.push("session/prompt");
@@ -14013,7 +14188,7 @@ mod tests {
                                             )),
                                         ));
                                         updates.push(SessionUpdate::UsageUpdate(
-                                            agent_client_protocol::schema::v1::UsageUpdate::new(
+                                            agent_client_protocol::v1::schema::UsageUpdate::new(
                                                 7, 70,
                                             ),
                                         ));
@@ -14025,13 +14200,19 @@ mod tests {
                                         ))?;
                                     }
                                     if r.hang_rename.load(Ordering::SeqCst) {
-                                        // Dropping the responder sends nothing: the
-                                        // request stays unanswered for the connection's life.
+                                        // Park the responder on this connection task so the
+                                        // request stays unanswered (dropping a v5 Responder
+                                        // auto-sends -32603). Notify settled before parking.
+                                        r.rename_settled.notify_one();
+                                        std::future::pending::<()>().await;
                                         drop(responder);
+                                        return Ok(());
                                     } else if r.reject_rename.load(Ordering::SeqCst) {
                                         responder.respond_with_internal_error("rename rejected")?;
                                     } else {
-                                        responder.respond(PromptResponse::new(StopReason::EndTurn))?;
+                                        responder.respond(UsageAwarePromptResponse::new(
+                                            StopReason::EndTurn,
+                                        ))?;
                                     }
                                     r.rename_settled.notify_one();
                                     Ok(())
@@ -14082,7 +14263,7 @@ mod tests {
                                                 continue;
                                             }
                                             ScriptedUpdate::Plan => SessionUpdate::Plan(
-                                                agent_client_protocol::schema::v1::Plan::new(
+                                                agent_client_protocol::v1::schema::Plan::new(
                                                     vec![],
                                                 ),
                                             ),
@@ -14092,18 +14273,18 @@ mod tests {
                                             ),
                                             ScriptedUpdate::Usage(used, size) => {
                                                 SessionUpdate::UsageUpdate(
-                                                    agent_client_protocol::schema::v1::UsageUpdate::new(
+                                                    agent_client_protocol::v1::schema::UsageUpdate::new(
                                                         used, size,
                                                     ),
                                                 )
                                             }
                                             ScriptedUpdate::UsageCost(used, size, cost) => {
                                                 SessionUpdate::UsageUpdate(
-                                                    agent_client_protocol::schema::v1::UsageUpdate::new(
+                                                    agent_client_protocol::v1::schema::UsageUpdate::new(
                                                         used, size,
                                                     )
                                                     .cost(cost.map(|(amount, currency)| {
-                                                        agent_client_protocol::schema::v1::Cost::new(
+                                                        agent_client_protocol::v1::schema::Cost::new(
                                                             amount, currency,
                                                         )
                                                     })),
@@ -14228,11 +14409,13 @@ mod tests {
                                 }
                                 r2.prompt_log.lock().await.push("end");
                                 let sr = *r2.stop_reason.lock().await;
-                                let mut response = PromptResponse::new(sr);
+                                let mut response = UsageAwarePromptResponse::new(sr);
                                 if let Some((total, input, output)) =
                                     *r2.terminal_usage.lock().await
                                 {
-                                    response = response.usage(Usage::new(total, input, output));
+                                    response = response.usage(
+                                        Usage::new(total).input_tokens(input).output_tokens(output),
+                                    );
                                 }
                                 responder.respond(response)?;
                                 Ok(())
@@ -14295,11 +14478,11 @@ mod tests {
         let recorded_cwd_for_agent = Arc::clone(&recorded_cwd);
         tokio::spawn(async move {
             let _ = Agent
-                .builder()
+                .v1()
                 .name("session-rejecting-agent")
                 .on_receive_request(
                     move |_req: InitializeRequest,
-                          responder: agent_client_protocol::Responder<InitializeResponse>,
+                          responder: agent_client_protocol::v1::Responder<InitializeResponse>,
                           _cx| async move {
                         responder.respond(
                             InitializeResponse::new(ProtocolVersion::V1)
@@ -14311,8 +14494,8 @@ mod tests {
                 )
                 .on_receive_request(
                     move |req: NewSessionRequest,
-                          responder: agent_client_protocol::Responder<
-                        agent_client_protocol::schema::v1::NewSessionResponse,
+                          responder: agent_client_protocol::v1::Responder<
+                        agent_client_protocol::v1::schema::NewSessionResponse,
                     >,
                           _cx| {
                         let recorded_cwd = Arc::clone(&recorded_cwd_for_agent);
@@ -15469,7 +15652,7 @@ mod tests {
                 "/resolved/opencode",
                 "opencode-go/kimi-k3",
                 AcpError::new(
-                    ErrorCode::AuthRequired.into(),
+                    ErrorCode::AUTH_REQUIRED.value(),
                     "This Go model requires Global regions",
                 ),
                 DiagnosticFailureClass::Authentication,
@@ -15511,7 +15694,7 @@ mod tests {
                 "/resolved/opencode",
                 "opencode-go/kimi-k3",
                 AcpError::new(
-                    ErrorCode::InvalidParams.into(),
+                    ErrorCode::INVALID_PARAMS.value(),
                     "This Go model requires Global regions",
                 ),
                 DiagnosticFailureClass::Unknown,
@@ -19526,7 +19709,7 @@ mod tests {
         // by having a fake AGENT issue `fs/read_text_file` BACK to the backend's
         // client and recording the reply: it must be `Err` (not a panic / hang),
         // and the connection must remain usable afterwards (a prompt completes).
-        use agent_client_protocol::schema::v1::{ReadTextFileRequest, ReadTextFileResponse};
+        use agent_client_protocol::v1::schema::{ReadTextFileRequest, ReadTextFileResponse};
 
         // Agent records the outcome of its fs/read probe. Spawned BEFORE the client
         // connects so the initialize handshake succeeds.
@@ -19543,11 +19726,11 @@ mod tests {
         let prompt_f = Arc::clone(&prompt_done);
         tokio::spawn(async move {
             let _ = Agent
-                .builder()
+                .v1()
                 .name("fs-probe-agent")
                 .on_receive_request(
                     move |_req: InitializeRequest,
-                          responder: agent_client_protocol::Responder<InitializeResponse>,
+                          responder: agent_client_protocol::v1::Responder<InitializeResponse>,
                           _cx| async move {
                         responder.respond(InitializeResponse::new(ProtocolVersion::V1))?;
                         Ok(())
@@ -19556,7 +19739,7 @@ mod tests {
                 )
                 .on_receive_request(
                     move |_req: NewSessionRequest,
-                          responder: agent_client_protocol::Responder<NewSessionResponse>,
+                          responder: agent_client_protocol::v1::Responder<NewSessionResponse>,
                           _cx| async move {
                         responder
                             .respond(NewSessionResponse::new(AgentSessionId::new("fs-sess")))?;
@@ -19570,7 +19753,7 @@ mod tests {
                 // connection stays usable (the same turn completes).
                 .on_receive_request(
                     move |_req: PromptRequest,
-                          responder: agent_client_protocol::Responder<PromptResponse>,
+                          responder: agent_client_protocol::v1::Responder<PromptResponse>,
                           cx: ConnectionTo<Client>| {
                         let err_f = Arc::clone(&err_f);
                         let ok_f = Arc::clone(&ok_f);
@@ -20287,11 +20470,11 @@ mod tests {
     fn spawn_init_ok_auth_hangs_agent(channel: Channel) {
         tokio::spawn(async move {
             let _ = Agent
-                .builder()
+                .v1()
                 .name("auth-hang-agent")
                 .on_receive_request(
                     move |_req: InitializeRequest,
-                          responder: agent_client_protocol::Responder<InitializeResponse>,
+                          responder: agent_client_protocol::v1::Responder<InitializeResponse>,
                           _cx| async move {
                         responder.respond(
                             InitializeResponse::new(ProtocolVersion::V1).auth_methods(vec![
@@ -20306,9 +20489,9 @@ mod tests {
                     agent_client_protocol::on_receive_request!(),
                 )
                 .on_receive_request(
-                    move |_req: agent_client_protocol::schema::v1::AuthenticateRequest,
-                          _responder: agent_client_protocol::Responder<
-                        agent_client_protocol::schema::v1::AuthenticateResponse,
+                    move |_req: agent_client_protocol::v1::schema::AuthenticateRequest,
+                          _responder: agent_client_protocol::v1::Responder<
+                        agent_client_protocol::v1::schema::AuthenticateResponse,
                     >,
                           _cx| async move {
                         // Never respond: park forever holding the responder so the
@@ -25419,5 +25602,49 @@ mod tests {
             catalog_b.current_model, None,
             "shared adapter process redactor must block session A's cwd-expanded MCP credential on session B"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn minting_uses_session_set_title_when_adapter_advertises_title_capability() {
+        let rec = Recorder::new("agent-sess-TITLE");
+        rec.advertise_title.store(true, Ordering::SeqCst);
+        let (backend, trace) = connect_renaming(&rec, AcpConfig::default()).await;
+        let session = bkey("bridge TITLE/1");
+
+        let minted = backend
+            .ensure_session(&session)
+            .await
+            .expect("mint with session/set_title must succeed");
+        assert_eq!(minted.0.as_ref(), "agent-sess-TITLE");
+        assert_eq!(
+            *rec.set_titles.lock().await,
+            vec![("agent-sess-TITLE".to_string(), "bridge_TITLE_1".to_string())]
+        );
+        assert!(
+            rec.renames().await.is_empty(),
+            "must not send /rename prompt when session/set_title is advertised"
+        );
+        trace.assert_one("DEBUG", "acp.session_rename_acknowledged");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rejected_session_set_title_does_not_fail_mint_or_fallback_to_prompt() {
+        let rec = Recorder::new("agent-sess-TITLE-REJ");
+        rec.advertise_title.store(true, Ordering::SeqCst);
+        rec.reject_set_title.store(true, Ordering::SeqCst);
+        let (backend, trace) = connect_renaming(&rec, AcpConfig::default()).await;
+        let session = bkey("bridge TITLE/rej");
+
+        let minted = backend
+            .ensure_session(&session)
+            .await
+            .expect("rejected session/set_title must not fail mint");
+        assert_eq!(minted.0.as_ref(), "agent-sess-TITLE-REJ");
+        assert_eq!(rec.set_titles.lock().await.len(), 1);
+        assert!(
+            rec.renames().await.is_empty(),
+            "rejected session/set_title must not fall back to a /rename prompt"
+        );
+        trace.assert_one("WARN", "acp.session_rename_rejected");
     }
 }
