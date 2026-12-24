@@ -81,13 +81,18 @@ where
                     None
                 };
                 if let Some(reply) = reply {
-                    let mut buf =
-                        serde_json::to_vec(&reply).map_err(|_| BridgeError::FrameError)?;
+                    let mut buf = match serde_json::to_vec(&reply) {
+                        Ok(buf) => buf,
+                        Err(_) => {
+                            coord.shutdown().await;
+                            return Err(BridgeError::FrameError);
+                        }
+                    };
                     buf.push(b'\n');
-                    write
-                        .write_all(&buf)
-                        .await
-                        .map_err(|_| BridgeError::FrameError)?;
+                    if write.write_all(&buf).await.is_err() {
+                        coord.shutdown().await;
+                        return Err(BridgeError::FrameError);
+                    }
                     let _ = write.flush().await;
                 }
             }

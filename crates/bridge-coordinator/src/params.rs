@@ -157,17 +157,17 @@ impl OpParams {
             .ok_or(BridgeError::InvalidRequest { field: "input" })?
             .to_string();
         Ok(Self {
-            workflow: string_field(v, "workflow").map(str::to_string),
-            skill: string_field(v, "skill").map(str::to_string),
+            workflow: optional_string_field(v, "workflow")?.map(str::to_string),
+            skill: optional_string_field(v, "skill")?.map(str::to_string),
             input,
             context: parse_optional_context_field(v, "context")?,
-            fork_from: parse_optional_context_field(v, "fork_from")?,
-            handoff_from: parse_optional_context_field(v, "handoff_from")?,
-            agent: parse_agent(string_field(v, "agent"))?,
-            model: string_field(v, "model").map(str::to_string),
-            effort: parse_effort(string_field(v, "effort"))?,
-            mode: string_field(v, "mode").map(str::to_string),
-            cwd: string_field(v, "cwd").map(str::to_string),
+            fork_from: parse_non_null_optional_context_field(v, "fork_from")?,
+            handoff_from: parse_non_null_optional_context_field(v, "handoff_from")?,
+            agent: parse_agent(optional_string_field(v, "agent")?)?,
+            model: optional_string_field(v, "model")?.map(str::to_string),
+            effort: parse_effort(optional_string_field(v, "effort")?)?,
+            mode: optional_string_field(v, "mode")?.map(str::to_string),
+            cwd: optional_string_field(v, "cwd")?.map(str::to_string),
         })
     }
 
@@ -188,11 +188,6 @@ impl OpParams {
             || p.cwd.is_some()
             || p.workflow.is_some()
             || p.skill.is_some()
-            || has_non_null_field(v, "agent")
-            || has_non_null_field(v, "mode")
-            || has_non_null_field(v, "cwd")
-            || has_non_null_field(v, "workflow")
-            || has_non_null_field(v, "skill")
         {
             return Err(BridgeError::InvalidRequest {
                 field: "agent/mode/cwd/workflow/skill (continue only accepts model/effort)",
@@ -315,14 +310,8 @@ impl OpParams {
             skill: metadata_string(md, "a2a-bridge.skill").map(str::to_string),
             input,
             context: parse_context(metadata_string(md, "a2a-bridge.context"))?,
-            fork_from: parse_context_field(
-                metadata_string(md, "a2a-bridge.fork_from"),
-                "a2a-bridge.fork_from",
-            )?,
-            handoff_from: parse_context_field(
-                metadata_string(md, "a2a-bridge.handoff_from"),
-                "a2a-bridge.handoff_from",
-            )?,
+            fork_from: parse_metadata_context_field(md, "a2a-bridge.fork_from")?,
+            handoff_from: parse_metadata_context_field(md, "a2a-bridge.handoff_from")?,
             agent: parse_agent(metadata_string(md, "a2a-bridge.agent"))?,
             model: metadata_string(md, "a2a-bridge.model").map(str::to_string),
             effort: parse_effort(metadata_string(md, "a2a-bridge.effort"))?,
@@ -437,8 +426,15 @@ fn string_field<'a>(v: &'a serde_json::Value, field: &str) -> Option<&'a str> {
     v.get(field).and_then(|x| x.as_str())
 }
 
-fn has_non_null_field(v: &serde_json::Value, field: &str) -> bool {
-    v.get(field).is_some_and(|x| !x.is_null())
+fn optional_string_field<'a>(
+    v: &'a serde_json::Value,
+    field: &'static str,
+) -> Result<Option<&'a str>, BridgeError> {
+    match v.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(raw)) => Ok(Some(raw.as_str())),
+        Some(_) => Err(BridgeError::InvalidRequest { field }),
+    }
 }
 
 fn parse_optional_context_field(
@@ -451,6 +447,32 @@ fn parse_optional_context_field(
             .map(Some)
             .map_err(|_| BridgeError::InvalidRequest { field }),
         Some(_) => Err(BridgeError::InvalidRequest { field }),
+    }
+}
+
+fn parse_non_null_optional_context_field(
+    v: &serde_json::Value,
+    field: &'static str,
+) -> Result<Option<ContextId>, BridgeError> {
+    match v.get(field) {
+        None => Ok(None),
+        Some(serde_json::Value::String(raw)) => ContextId::parse(raw)
+            .map(Some)
+            .map_err(|_| BridgeError::InvalidRequest { field }),
+        Some(_) => Err(BridgeError::InvalidRequest { field }),
+    }
+}
+
+fn parse_metadata_context_field(
+    md: &serde_json::Map<String, serde_json::Value>,
+    key: &'static str,
+) -> Result<Option<ContextId>, BridgeError> {
+    match md.get(key) {
+        None => Ok(None),
+        Some(serde_json::Value::String(raw)) => ContextId::parse(raw)
+            .map(Some)
+            .map_err(|_| BridgeError::InvalidRequest { field: key }),
+        Some(_) => Err(BridgeError::InvalidRequest { field: key }),
     }
 }
 
@@ -568,7 +590,7 @@ mod tests {
         assert_eq!(p.fork_from.as_ref().map(ContextId::as_str), Some("ctx-src"));
         assert!(p.handoff_from.is_none());
 
-        let ok_handoff = serde_json::json!({"input":"hi","handoff_from":"ctx-src","context":"ctx-dst","agent":"target","fork_from":null});
+        let ok_handoff = serde_json::json!({"input":"hi","handoff_from":"ctx-src","context":"ctx-dst","agent":"target"});
         let p = OpParams::from_mcp_args(&ok_handoff).unwrap();
         assert!(p.fork_from.is_none());
         assert_eq!(
@@ -577,11 +599,20 @@ mod tests {
         );
 
         for bad in [
+            serde_json::json!({"input":"hi","fork_from":null}),
             serde_json::json!({"input":"hi","fork_from":123}),
             serde_json::json!({"input":"hi","fork_from":""}),
+            serde_json::json!({"input":"hi","handoff_from":null}),
             serde_json::json!({"input":"hi","handoff_from":true}),
             serde_json::json!({"input":"hi","handoff_from":""}),
             serde_json::json!({"input":"hi","context":42}),
+            serde_json::json!({"input":"hi","agent":123}),
+            serde_json::json!({"input":"hi","model":123}),
+            serde_json::json!({"input":"hi","effort":true}),
+            serde_json::json!({"input":"hi","mode":123}),
+            serde_json::json!({"input":"hi","cwd":123}),
+            serde_json::json!({"input":"hi","workflow":123}),
+            serde_json::json!({"input":"hi","skill":123}),
         ] {
             assert!(
                 matches!(
@@ -599,8 +630,12 @@ mod tests {
             serde_json::json!({"input":"next","context":"ctx-1","mode":"read-only"}),
             serde_json::json!({"input":"next","context":"ctx-1","cwd":"/tmp/repo"}),
             serde_json::json!({"input":"next","context":"ctx-1","fork_from":"ctx-0"}),
+            serde_json::json!({"input":"next","context":"ctx-1","fork_from":null}),
             serde_json::json!({"input":"next","context":"ctx-1","handoff_from":"ctx-0"}),
+            serde_json::json!({"input":"next","context":"ctx-1","handoff_from":null}),
             serde_json::json!({"input":"next","context":"ctx-1","agent":123}),
+            serde_json::json!({"input":"next","context":"ctx-1","model":123}),
+            serde_json::json!({"input":"next","context":"ctx-1","effort":true}),
         ] {
             assert!(
                 matches!(

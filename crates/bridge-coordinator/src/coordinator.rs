@@ -1898,20 +1898,9 @@ impl Coordinator {
         identity: bridge_core::ids::AttemptIdentity,
     ) -> Result<TurnOutput, AccountingFailureV1> {
         let _ = self.validate_prompt_params(&p)?;
-        let fingerprint_agent = match (&p.agent, &p.fork_from) {
-            (Some(agent), _) => agent.clone(),
-            (None, Some(source)) => self
-                .session_manager
-                .accounting_selection(source)
-                .await
-                .map(|(agent, _)| agent)
-                .unwrap_or_else(|| {
-                    AgentId::parse("unresolved").expect("fixed unresolved agent id is valid")
-                }),
-            (None, None) => {
-                AgentId::parse("unresolved").expect("fixed unresolved agent id is valid")
-            }
-        };
+        let fingerprint_agent = p.agent.clone().unwrap_or_else(|| {
+            AgentId::parse("unresolved").expect("fixed unresolved agent id is valid")
+        });
         let route_label = if p.fork_from.is_some() {
             "mcp_fork"
         } else if p.handoff_from.is_some() {
@@ -1934,6 +1923,21 @@ impl Coordinator {
         self.prompt_inner(p, Some(attempt)).await
     }
 
+    async fn finish_preparation_attempt(
+        attempt: Option<&mut DirectAttemptHandle>,
+        failure: &mut AccountingFailureV1,
+    ) {
+        if let Some(attempt) = attempt.filter(|a| !a.fallback_pending) {
+            let persistence = attempt
+                .finish("failed", "pre_prompt_failure", true, "not_needed")
+                .await
+                .err();
+            if failure.persistence.is_none() {
+                failure.persistence = persistence;
+            }
+        }
+    }
+
     async fn settle_preparation_failure(
         mut attempt: Option<&mut DirectAttemptHandle>,
         error: BridgeError,
@@ -1941,14 +1945,7 @@ impl Coordinator {
         let mut failure = AccountingFailureV1::from(error)
             .settle(attempt.as_mut().and_then(|a| a.usage.take()))
             .await;
-        if failure.persistence.is_none() {
-            if let Some(attempt) = attempt.filter(|a| !a.fallback_pending) {
-                failure.persistence = attempt
-                    .finish("failed", "pre_prompt_failure", true, "not_needed")
-                    .await
-                    .err();
-            }
-        }
+        Self::finish_preparation_attempt(attempt, &mut failure).await;
         failure
     }
 
@@ -1963,19 +1960,19 @@ impl Coordinator {
                 return Err(Self::settle_preparation_failure(attempt.as_mut(), error).await);
             }
         };
-        let agent = match (&p.agent, &p.fork_from) {
-            (Some(explicit), _) => explicit.clone(),
-            (None, Some(source)) => self
-                .session_manager
-                .accounting_selection(source)
-                .await
-                .map_or_else(
-                    || self.registry.default_id(),
-                    |(source_agent, _)| source_agent,
-                ),
-            (None, None) => self.registry.default_id(),
-        };
         if self.has_budget_policy() {
+            let agent = match (&p.agent, &p.fork_from) {
+                (Some(explicit), _) => explicit.clone(),
+                (None, Some(source)) => self
+                    .session_manager
+                    .accounting_selection(source)
+                    .await
+                    .map_or_else(
+                        || self.registry.default_id(),
+                        |(source_agent, _)| source_agent,
+                    ),
+                (None, None) => self.registry.default_id(),
+            };
             let ctx = p.context.clone().unwrap_or_else(|| self.mint_context_id());
             let claim = match &p.fork_from {
                 Some(source) => {
@@ -2012,6 +2009,10 @@ impl Coordinator {
                 .prompt_handoff_once(&source, p, cwd, &mut attempt)
                 .await;
         }
+        let agent = p
+            .agent
+            .clone()
+            .unwrap_or_else(|| self.registry.default_id());
         // Existing contexts may carry hidden conversation state. No migration grant.
         let cold = p.context.is_none();
         let mut routing = if cold && attempt.is_some() {
@@ -2480,6 +2481,15 @@ impl Coordinator {
         p: OpParams,
         identity: bridge_core::ids::AttemptIdentity,
     ) -> Result<TurnOutput, AccountingFailureV1> {
+        if p.fork_from.is_some() {
+            return Err(BridgeError::InvalidRequest { field: "fork_from" }.into());
+        }
+        if p.handoff_from.is_some() {
+            return Err(BridgeError::InvalidRequest {
+                field: "handoff_from",
+            }
+            .into());
+        }
         if self.has_budget_policy() && p.context.is_none() {
             return Err(BridgeError::SessionNotFound.into());
         }
@@ -2507,6 +2517,22 @@ impl Coordinator {
         p: OpParams,
         mut attempt: Option<DirectAttemptHandle>,
     ) -> Result<TurnOutput, AccountingFailureV1> {
+        if p.fork_from.is_some() {
+            return Err(Self::settle_preparation_failure(
+                attempt.as_mut(),
+                BridgeError::InvalidRequest { field: "fork_from" },
+            )
+            .await);
+        }
+        if p.handoff_from.is_some() {
+            return Err(Self::settle_preparation_failure(
+                attempt.as_mut(),
+                BridgeError::InvalidRequest {
+                    field: "handoff_from",
+                },
+            )
+            .await);
+        }
         let ctx = p
             .context
             .clone()
@@ -2808,15 +2834,29 @@ impl Coordinator {
             )
         });
         let task = match attempt.as_ref() {
-            Some(attempt) => TaskId::parse(attempt.identity.execution_id.as_str().to_string())?,
+            Some(a) => match TaskId::parse(a.identity.execution_id.as_str().to_string()) {
+                Ok(task) => task,
+                Err(error) => {
+                    return Err(
+                        Self::settle_preparation_failure(attempt.as_deref_mut(), error).await,
+                    );
+                }
+            },
             None => self.mint_prompt_task_id(),
         };
-        let (obs_ctx, usage) = bridge_core::translator::settle_usage_preparation_v1(
+        let (obs_ctx, usage) = match bridge_core::translator::settle_usage_preparation_v1(
             Self::turn_context_for_warm(&ctx, Some(task.clone()), &turn, turn_id)
                 .map_err(Into::into),
             attempt.as_mut().and_then(|a| a.usage.take()),
         )
-        .await?;
+        .await
+        {
+            Ok(pair) => pair,
+            Err(mut failure) => {
+                Self::finish_preparation_attempt(attempt.as_deref_mut(), &mut failure).await;
+                return Err(failure);
+            }
+        };
         if let Some(attempt) = attempt.as_mut() {
             attempt.usage = usage;
         }
@@ -2840,10 +2880,15 @@ impl Coordinator {
         // Task P: mode is structurally Off until Task F lands the
         // `harvest_sanitization` node config (§4.5/§6; AC 16) — the request
         // stays Disabled, so no prompt contract and no enabled beginTurn.
-        let prefix_attestation_request = prefix_attestation_request_for_capability(
+        let prefix_attestation_request = match prefix_attestation_request_for_capability(
             HarvestSanitizationMode::Off,
             &prefix_capability,
-        )?;
+        ) {
+            Ok(req) => req,
+            Err(error) => {
+                return Err(Self::settle_preparation_failure(attempt.as_deref_mut(), error).await);
+            }
+        };
         let mut parts = if handoff {
             let mut parts = assemble_turn_parts(None, &turn.injects, vec![Part { text: input }]);
             if let Some(seed) = turn.seed.as_deref() {
@@ -2925,9 +2970,7 @@ impl Coordinator {
                     &turn.session,
                     &obs_ctx.turn_id,
                 ) {
-                    return Err(bridge_core::translator::AccountingFailureV1::from(error)
-                        .settle(attempt.usage.take())
-                        .await);
+                    return Err(Self::settle_preparation_failure(Some(attempt), error).await);
                 }
                 let capability = turn.backend.terminal_evidence_capability();
                 match capability {
@@ -3249,6 +3292,16 @@ impl Coordinator {
         supplied_identity: Option<bridge_core::ids::AttemptIdentity>,
     ) -> Result<WorkflowLocator, BridgeError> {
         self.refuse_governed_unsupported_route()?;
+        if p.fork_from.is_some() {
+            return Err(BridgeError::ForkRefused {
+                reason: bridge_core::error::ForkRefusal::BackendUnsupported,
+            });
+        }
+        if p.handoff_from.is_some() {
+            return Err(BridgeError::InvalidRequest {
+                field: "handoff_from",
+            });
+        }
         if p.agent.is_some() || p.model.is_some() || p.effort.is_some() || p.mode.is_some() {
             return Err(BridgeError::InvalidRequest {
                 field: "agent/model/effort/mode (run_workflow ignores overrides)",
@@ -6810,6 +6863,62 @@ mod tests {
             .session_manager
             .finish_turn(&context, successor.generation, &successor.op)
             .await;
+    }
+
+    #[tokio::test]
+    async fn coordinator_turn_id_failure_with_admitted_attempt_records_pre_prompt_failure() {
+        let backend = Arc::new(FakeBackend::new(None));
+        let fixture = coordinator_fixture_with_backend(Arc::new(HashMap::new()), backend.clone());
+        let history = Arc::new(MemoryWorkflowHistoryStore::new());
+        let coordinator = fixture
+            .coordinator
+            .with_workflow_history(Ok(history.clone()));
+        let context = ctx("ctx-coordinator-turn-id-admitted");
+        let turn = coordinator
+            .session_manager
+            .checkout_turn(&context, AgentId::parse("codex").unwrap(), None, None)
+            .await
+            .unwrap();
+        let identity = bridge_core::ids::AttemptIdentity::initial().unwrap();
+        let mut attempt = coordinator
+            .admit_direct_attempt(
+                identity.clone(),
+                bridge_core::workflow_history::ExecutionSurface::Mcp,
+                "direct",
+                "fp".into(),
+                true,
+            )
+            .await
+            .unwrap();
+
+        let result = coordinator
+            .collect_turn_observed_with_attempt_and_turn_id(
+                context.clone(),
+                turn,
+                "hi".into(),
+                Arc::new(bridge_core::diagnostics::NoopDiagnosticObserver::default()),
+                Some(&mut attempt),
+                (Err(BridgeError::IdentityUnavailable), Default::default()),
+                None,
+                false,
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(AccountingFailureV1 {
+                original: BridgeError::IdentityUnavailable,
+                ..
+            })
+        ));
+        drop(attempt);
+        assert_eq!(backend.prompt_calls.load(AtomicOrdering::SeqCst), 0);
+
+        let completed = history.completed_between(0, i64::MAX).await.unwrap();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].reservation.identity, identity);
+        assert_eq!(completed[0].terminal.outcome, "failed");
+        assert_eq!(completed[0].terminal.terminal_reason, "pre_prompt_failure");
+        assert_eq!(completed[0].terminal.cleanup_disposition, "not_needed");
     }
 
     #[tokio::test]

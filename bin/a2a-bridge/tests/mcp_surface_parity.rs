@@ -15,6 +15,7 @@ use bridge_core::{
     ids::*,
     orch::{ReconcileOutcome, TerminalUsage, UsageSnapshot},
     ports::*,
+    routing::*,
     session_cwd::SessionCwd,
 };
 use bridge_registry::registry::{Registry, SpawnFn};
@@ -23,7 +24,10 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 struct ParityBackend {
     can_fork: bool,
+    fail_prompt: std::sync::atomic::AtomicBool,
+    hold_prompt: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
     prompts: AtomicUsize,
+    releases: AtomicUsize,
     forks: Mutex<Vec<(SessionId, SessionId)>>,
     configured: Mutex<Vec<(SessionId, EffectiveConfig)>>,
     reconciled: Mutex<Vec<(SessionId, EffectiveConfig)>>,
@@ -34,7 +38,27 @@ impl ParityBackend {
     fn new(can_fork: bool) -> Arc<Self> {
         Arc::new(Self {
             can_fork,
+            fail_prompt: std::sync::atomic::AtomicBool::new(false),
+            hold_prompt: None,
             prompts: AtomicUsize::new(0),
+            releases: AtomicUsize::new(0),
+            forks: Mutex::new(Vec::new()),
+            configured: Mutex::new(Vec::new()),
+            reconciled: Mutex::new(Vec::new()),
+            inputs: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn with_hold(
+        can_fork: bool,
+        hold: Arc<(tokio::sync::Notify, tokio::sync::Notify)>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            can_fork,
+            fail_prompt: std::sync::atomic::AtomicBool::new(false),
+            hold_prompt: Some(hold),
+            prompts: AtomicUsize::new(0),
+            releases: AtomicUsize::new(0),
             forks: Mutex::new(Vec::new()),
             configured: Mutex::new(Vec::new()),
             reconciled: Mutex::new(Vec::new()),
@@ -45,6 +69,10 @@ impl ParityBackend {
 
 #[async_trait::async_trait]
 impl AgentBackend for ParityBackend {
+    fn resource_flight_v1(&self) -> Result<BackendResourceFlightV1, BridgeError> {
+        Ok(BackendResourceFlightV1::LegacyV2)
+    }
+
     fn fork_support(&self) -> Result<(), bridge_core::error::ForkRefusal> {
         if self.can_fork {
             Ok(())
@@ -112,6 +140,31 @@ impl AgentBackend for ParityBackend {
     ) -> Result<BackendStream, BridgeError> {
         self.prompts.fetch_add(1, Ordering::SeqCst);
         self.inputs.lock().unwrap().push((session.clone(), parts));
+        if let Some(hold) = &self.hold_prompt {
+            if self.prompts.load(Ordering::SeqCst) == 2 {
+                hold.0.notify_one();
+                hold.1.notified().await;
+            }
+        }
+        if self.fail_prompt.load(Ordering::SeqCst) {
+            return Err(BridgeError::AgentFailure {
+                diagnostic: Box::new(
+                    serde_json::from_value(json!({
+                        "schema_version": 1,
+                        "failed_phase": "prompt_start",
+                        "class": "quota_exhausted",
+                        "disposition": "fatal",
+                        "code": "fixture.quota",
+                        "summary": "quota exhausted",
+                        "causes": [],
+                        "stderr_observed": false,
+                        "stderr_line_count": 0,
+                        "prompt_may_have_been_accepted": false
+                    }))
+                    .unwrap(),
+                ),
+            });
+        }
         Ok(Box::pin(futures::stream::iter([
             Ok(Update::Usage(UsageSnapshot {
                 terminal: Some(TerminalUsage {
@@ -127,6 +180,18 @@ impl AgentBackend for ParityBackend {
             Ok(Update::Text("answer".into())),
             Ok(Update::done("end_turn")),
         ])))
+    }
+
+    async fn release_session_checked(
+        &self,
+        _session: &SessionId,
+    ) -> Result<BackendCleanupDispositionV1, BridgeError> {
+        self.releases.fetch_add(1, Ordering::SeqCst);
+        Ok(BackendCleanupDispositionV1::Complete)
+    }
+
+    async fn forget_session(&self, _session: &SessionId) {
+        self.releases.fetch_add(1, Ordering::SeqCst);
     }
 
     async fn cancel(&self, _session: &SessionId) -> Result<(), BridgeError> {
@@ -147,16 +212,26 @@ impl BillingIdentityProviderV1 for Billing {
 struct ParityFixture {
     dir: tempfile::TempDir,
     scope: std::path::PathBuf,
+    registry: Arc<dyn AgentRegistry>,
     coord: Arc<bridge_coordinator::Coordinator>,
     source: Arc<ParityBackend>,
     target: Arc<ParityBackend>,
     alt: Arc<ParityBackend>,
+    nofork: Arc<ParityBackend>,
     last: Arc<ParityBackend>,
     other: Arc<ParityBackend>,
 }
 
 impl ParityFixture {
     fn new(budget_rules: Option<Vec<BudgetRuleV1>>) -> Self {
+        Self::build(budget_rules, None, false)
+    }
+
+    fn build(
+        budget_rules: Option<Vec<BudgetRuleV1>>,
+        hold_alt: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
+        with_fallback: bool,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let scope = dir.path().join("scope");
         std::fs::create_dir(&scope).unwrap();
@@ -169,7 +244,11 @@ impl ParityFixture {
         });
         let source = ParityBackend::new(true);
         let target = ParityBackend::new(true);
-        let alt = ParityBackend::new(true);
+        let alt = match hold_alt {
+            Some(hold) => ParityBackend::with_hold(true, hold),
+            None => ParityBackend::new(true),
+        };
+        let nofork = ParityBackend::new(false);
         let last = ParityBackend::new(true);
         let other = ParityBackend::new(true);
 
@@ -195,6 +274,7 @@ impl ParityFixture {
             make_entry("source", "provider-source/m1", Some("read-only"), None),
             make_entry("target", "provider-target/m1", Some("read-only"), None),
             make_entry("alt", "provider-alt/m1", Some("read-only"), None),
+            make_entry("nofork", "provider-nofork/m1", Some("read-only"), None),
             make_entry("last", "provider-last/m1", Some("full-access"), None),
             make_entry(
                 "other",
@@ -206,13 +286,14 @@ impl ParityFixture {
         let snap = RegistrySnapshot {
             billing_identities: vec![],
             default: AgentId::parse("source").unwrap(),
-            entries,
+            entries: entries.clone(),
             allowed_cmds: vec!["test-cmd".into()],
         };
         let backends = HashMap::from([
             ("source", source.clone() as Arc<dyn AgentBackend>),
             ("target", target.clone() as Arc<dyn AgentBackend>),
             ("alt", alt.clone() as Arc<dyn AgentBackend>),
+            ("nofork", nofork.clone() as Arc<dyn AgentBackend>),
             ("last", last.clone() as Arc<dyn AgentBackend>),
             ("other", other.clone() as Arc<dyn AgentBackend>),
         ]);
@@ -234,6 +315,36 @@ impl ParityFixture {
             accounting.budget_policy = Some(Arc::new(BudgetPolicyV1::new(rules, vec![]).unwrap()));
         }
         let allowed_root = SessionCwd::parse(&scope.display().to_string()).unwrap();
+        let mcp_fallback = if with_fallback {
+            let candidate = |entry: &AgentEntry| FallbackCandidateV1 {
+                agent: entry.id.clone(),
+                model: entry.model.clone().unwrap(),
+                posture: CandidatePostureV1 {
+                    kind: "acp".into(),
+                    cmd: entry.cmd.clone(),
+                    cwd: entry.cwd.clone().unwrap(),
+                    session_cwd: entry.cwd.clone().unwrap(),
+                    mcp_delivery: "acp".into(),
+                    ..Default::default()
+                },
+            };
+            vec![
+                FrozenFallbackChainV1 {
+                    id: "alt-fallback".into(),
+                    source: candidate(&entries[2]),
+                    causes: [FallbackCauseV1::QuotaExhausted].into(),
+                    steps: vec![candidate(&entries[0])],
+                },
+                FrozenFallbackChainV1 {
+                    id: "target-fallback".into(),
+                    source: candidate(&entries[1]),
+                    causes: [FallbackCauseV1::QuotaExhausted].into(),
+                    steps: vec![candidate(&entries[2])],
+                },
+            ]
+        } else {
+            Vec::new()
+        };
         let coord = Arc::new(
             bridge_coordinator::Coordinator::new(
                 sm,
@@ -242,7 +353,7 @@ impl ParityFixture {
                 store.clone(),
                 store.clone(),
                 Arc::new(bridge_policy::permission::AutoPolicy),
-                registry,
+                registry.clone(),
                 Arc::new(bridge_coordinator::clock::SystemClock),
                 Some(allowed_root),
                 None,
@@ -250,15 +361,18 @@ impl ParityFixture {
                 3,
             )
             .with_workflow_history(Ok(store.clone()))
-            .with_accounting(accounting),
+            .with_accounting(accounting)
+            .with_mcp_fallback(mcp_fallback),
         );
         Self {
             dir,
             scope,
+            registry,
             coord,
             source,
             target,
             alt,
+            nofork,
             last,
             other,
         }
@@ -321,6 +435,14 @@ impl ParityFixture {
             .unwrap()
             .map(|row| serde_json::from_str(&row.unwrap()).unwrap())
             .collect()
+    }
+
+    fn attempt_summary_count(&self) -> usize {
+        let conn = rusqlite::Connection::open(self.dir.path().join("tasks.sqlite")).unwrap();
+        conn.query_row("SELECT count(*) FROM workflow_attempt_summaries", [], |r| {
+            r.get::<_, i64>(0).map(|v| usize::try_from(v).unwrap())
+        })
+        .unwrap()
     }
 }
 
@@ -387,7 +509,7 @@ async fn mcp_fork_inherits_agent_mints_context_applies_overrides_and_refuses_cle
                     "agent": "target"
                 }),
             ),
-            // Clear source, then fork again -> must report fork_source_expired (tombstone).
+            // Clear source, then fork again -> must report fork_source_not_started.
             ("clear", json!({ "context": "src-ctx" })),
             (
                 "run",
@@ -644,7 +766,7 @@ async fn mcp_handoff_preview_and_transfer_preserve_verbatim_seed_source_and_call
     assert_eq!(target_inputs[0].1[0].text, preview_seed);
     assert!(!target_inputs[0].1[0]
         .text
-        .starts_with("Context compacted. Summary of prior turns:"));
+        .starts_with("[Summary of earlier context in this session]"));
     assert_eq!(target_inputs[0].1.last().unwrap().text, "next mcp step");
 
     for denied in &replies[3..=8] {
@@ -680,4 +802,256 @@ async fn mcp_handoff_preview_and_transfer_preserve_verbatim_seed_source_and_call
     assert!(rows
         .iter()
         .any(|r| r.attribution.agent == "target" && r.dispatched && r.finalized));
+}
+
+#[tokio::test]
+async fn mcp_malformed_fork_handoff_and_continue_args_never_admit_or_prompt() {
+    let f = ParityFixture::new(None);
+    let cwd = f.scope.display().to_string();
+
+    // Seed one live warm context so malformed `continue` or `fork_from` would otherwise dispatch.
+    let seed = f
+        .run_mcp(vec![(
+            "run",
+            json!({ "input": "seed", "context": "live-ctx", "agent": "alt", "cwd": cwd }),
+        )])
+        .await;
+    assert_eq!(ok_json(&seed[0])["context"], "live-ctx");
+    assert_eq!(f.attempt_summary_count(), 1);
+    assert_eq!(f.usage_rows().len(), 1);
+
+    let malformed = f
+        .run_mcp(vec![
+            ("run", json!({ "input": "bad", "fork_from": null })),
+            ("run", json!({ "input": "bad", "handoff_from": null })),
+            (
+                "run",
+                json!({ "input": "bad", "fork_from": "live-ctx", "agent": 123 }),
+            ),
+            (
+                "run",
+                json!({ "input": "bad", "fork_from": "live-ctx", "cwd": 42 }),
+            ),
+            (
+                "continue",
+                json!({ "input": "bad", "context": "live-ctx", "model": 123 }),
+            ),
+            (
+                "continue",
+                json!({ "input": "bad", "context": "live-ctx", "effort": true }),
+            ),
+        ])
+        .await;
+
+    for reply in &malformed {
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+    }
+    assert_eq!(
+        f.attempt_summary_count(),
+        1,
+        "malformed arguments must refuse before attempt admission"
+    );
+    assert_eq!(f.usage_rows().len(), 1);
+    assert_eq!(f.source.prompts.load(Ordering::SeqCst), 0);
+    assert_eq!(f.alt.prompts.load(Ordering::SeqCst), 1);
+    assert_eq!(f.alt.forks.lock().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn mcp_fork_adapter_unsupported_source_expired_and_no_fallback_replay() {
+    let f = ParityFixture::build(None, None, true);
+    let cwd = f.scope.display().to_string();
+
+    // 1. Adapter without fork support -> fork_adapter_unsupported.
+    let nofork_replies = f
+        .run_mcp(vec![
+            (
+                "run",
+                json!({ "input": "seed", "context": "nf-src", "agent": "nofork", "cwd": cwd }),
+            ),
+            ("run", json!({ "input": "try fork", "fork_from": "nf-src" })),
+        ])
+        .await;
+    assert_eq!(ok_json(&nofork_replies[0])["context"], "nf-src");
+    assert!(
+        err_text(&nofork_replies[1]).contains("fork_adapter_unsupported"),
+        "{}",
+        nofork_replies[1]
+    );
+    assert_eq!(f.nofork.prompts.load(Ordering::SeqCst), 1);
+
+    // 2. Configured mcp_fallback must NOT replay on fork_from or handoff_from prompt failures.
+    let seeded = f
+        .run_mcp(vec![
+            (
+                "run",
+                json!({ "input": "seed alt", "context": "fb-alt", "agent": "alt", "cwd": cwd }),
+            ),
+            (
+                "run",
+                json!({ "input": "seed src", "context": "fb-src", "agent": "source", "cwd": cwd }),
+            ),
+        ])
+        .await;
+    assert_eq!(ok_json(&seeded[0])["context"], "fb-alt");
+    assert_eq!(ok_json(&seeded[1])["context"], "fb-src");
+
+    f.alt.fail_prompt.store(true, Ordering::SeqCst);
+    f.target.fail_prompt.store(true, Ordering::SeqCst);
+    let failed = f
+        .run_mcp(vec![
+            (
+                "run",
+                json!({ "input": "fork fails", "fork_from": "fb-alt", "context": "fb-alt-fork" }),
+            ),
+            (
+                "run",
+                json!({
+                    "input": "handoff fails",
+                    "handoff_from": "fb-src",
+                    "context": "fb-target",
+                    "agent": "target"
+                }),
+            ),
+        ])
+        .await;
+    assert_eq!(failed[0]["result"]["isError"], true, "{}", failed[0]);
+    assert_eq!(failed[1]["result"]["isError"], true, "{}", failed[1]);
+    // Neither fallback chain fired: `source` still has only its 1 seed prompt, `alt` has 1 seed + 1 failed fork.
+    assert_eq!(f.source.prompts.load(Ordering::SeqCst), 1);
+    assert_eq!(f.alt.prompts.load(Ordering::SeqCst), 2);
+    assert_eq!(f.target.prompts.load(Ordering::SeqCst), 1);
+
+    // 3. Reload retiring `alt`'s lease -> fork_source_expired.
+    f.alt.fail_prompt.store(false, Ordering::SeqCst);
+    let mut updated_alt = (*f
+        .registry
+        .entry_snapshot(&AgentId::parse("alt").unwrap())
+        .unwrap())
+    .clone();
+    updated_alt.args.push("--reloaded".into());
+    let mut entries = Vec::new();
+    for id in f.registry.list() {
+        if id.as_str() == "alt" {
+            entries.push(updated_alt.clone());
+        } else {
+            entries.push((*f.registry.entry_snapshot(&id).unwrap()).clone());
+        }
+    }
+    f.registry
+        .apply(RegistrySnapshot {
+            billing_identities: vec![],
+            default: AgentId::parse("source").unwrap(),
+            entries,
+            allowed_cmds: vec!["test-cmd".into()],
+        })
+        .await
+        .unwrap();
+    let expired = f
+        .run_mcp(vec![(
+            "run",
+            json!({ "input": "after reload", "fork_from": "fb-alt" }),
+        )])
+        .await;
+    assert!(
+        err_text(&expired[0]).contains("fork_source_expired"),
+        "{}",
+        expired[0]
+    );
+}
+
+#[tokio::test]
+async fn mcp_pipe_disconnect_during_fork_runs_shutdown_and_releases_sessions() {
+    let hold = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+    let f = ParityFixture::build(None, Some(hold.clone()), false);
+    let cwd = f.scope.display().to_string();
+
+    let (client, server) = tokio::io::duplex(64 * 1024);
+    let (sr, sw) = tokio::io::split(server);
+    let coord = f.coord.clone();
+    let serve = tokio::spawn(async move { bridge_mcp::serve(sr, sw, coord).await });
+
+    let (cr, mut cw) = tokio::io::split(client);
+    let mut lines = tokio::io::BufReader::new(cr).lines();
+    cw.write_all(
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n\
+          {\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+    )
+    .await
+    .unwrap();
+    let _init = lines.next_line().await.unwrap().unwrap();
+
+    let id1 = AttemptIdentity::initial().unwrap();
+    let seed_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "run",
+            "arguments": {
+                "input": "seed",
+                "context": "disc-src",
+                "agent": "alt",
+                "cwd": cwd,
+                "execution_id": id1.execution_id.as_str(),
+                "attempt_id": id1.attempt_id.as_str()
+            }
+        }
+    });
+    cw.write_all(format!("{seed_req}\n").as_bytes())
+        .await
+        .unwrap();
+    let seed_reply: Value =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(ok_json(&seed_reply)["context"], "disc-src");
+
+    // Start a fork whose prompt blocks on `hold`, then drop the client pipes mid-turn.
+    let id2 = AttemptIdentity::initial().unwrap();
+    let fork_req = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "run",
+            "arguments": {
+                "input": "held fork",
+                "fork_from": "disc-src",
+                "context": "disc-fork",
+                "execution_id": id2.execution_id.as_str(),
+                "attempt_id": id2.attempt_id.as_str()
+            }
+        }
+    });
+    cw.write_all(format!("{fork_req}\n").as_bytes())
+        .await
+        .unwrap();
+
+    hold.0.notified().await;
+    // Close both read and write halves of the client pipe so the reply write hits BrokenPipe.
+    drop(lines);
+    drop(cw);
+    hold.1.notify_one();
+
+    let result = tokio::time::timeout(Duration::from_secs(5), serve)
+        .await
+        .expect("serve must terminate after BrokenPipe")
+        .unwrap();
+    assert!(matches!(result, Err(BridgeError::FrameError)), "{result:?}");
+    assert!(
+        f.coord
+            .session_manager
+            .status(&ContextId::parse("disc-src").unwrap())
+            .await
+            .is_none(),
+        "source warm session must be released on BrokenPipe shutdown"
+    );
+    assert!(
+        f.coord
+            .session_manager
+            .status(&ContextId::parse("disc-fork").unwrap())
+            .await
+            .is_none(),
+        "forked warm session must be released on BrokenPipe shutdown"
+    );
+    assert!(f.alt.releases.load(Ordering::SeqCst) >= 2);
 }

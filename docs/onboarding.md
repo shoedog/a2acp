@@ -446,7 +446,8 @@ For unary or streaming sends, set `message.metadata["a2a-bridge.handoff_from"]`,
 `a2a-bridge.agent` and an unused `message.contextId`. You can also specify `a2a-bridge.model`.
 On `a2a-bridge mcp`, call `handoff_preview` with `context` to inspect the seed and `run` with
 `handoff_from`, an explicit unused `context`, and an explicit compatible `agent` (plus optional
-`model`/`effort`). MCP sessions use a dedicated caller identity isolated from A2A callers.
+`model`/`effort`). All tool calls on one `a2a-bridge mcp` process share one dedicated MCP caller
+identity isolated from A2A callers; `handoff_from` is refused under an installed budget policy.
 The source must be idle, owned by the same caller and free of pending injections or seeds.
 The target inherits its working directory. Launcher, sandbox and mounts, configured directories,
 mode, MCP configuration and authentication posture must match. Different launchers such as

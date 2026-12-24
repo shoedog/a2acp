@@ -85,7 +85,14 @@ pub fn tool_schemas() -> Vec<Value> {
                     "execution_id": { "type": "string", "pattern": "^exec-[0-9a-f]{32}$" },
                     "attempt_id": { "type": "string", "pattern": "^attempt-[0-9a-f]{32}$" }
                 },
-                "required": ["input", "execution_id", "attempt_id"]
+                "required": ["input", "execution_id", "attempt_id"],
+                "allOf": [
+                    { "not": { "required": ["fork_from", "handoff_from"] } },
+                    {
+                        "if": { "required": ["handoff_from"] },
+                        "then": { "required": ["context", "agent"] }
+                    }
+                ]
             }
         }),
         json!({
