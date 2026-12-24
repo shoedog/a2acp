@@ -1898,4 +1898,51 @@ async fn omitted_terminal_token_split_tracks_missing_count_distinct_from_explici
     assert_eq!(bucket.output_tokens.reported_sum, 42);
     assert_eq!(bucket.output_tokens.missing_count, 0);
     assert!(!bucket.output_tokens.partial);
+
+    // Rollback compatibility: a v0.5.3 reader (which requires non-optional
+    // `input_tokens: u64` and `output_tokens: u64` on `terminal`) must decode
+    // every persisted `record_json` row without error.
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct V053TerminalUsage {
+        #[allow(dead_code)]
+        total_tokens: u64,
+        #[allow(dead_code)]
+        input_tokens: u64,
+        #[allow(dead_code)]
+        output_tokens: u64,
+    }
+    #[derive(serde::Deserialize)]
+    struct V053UsageSnapshot {
+        #[serde(default)]
+        terminal: Option<V053TerminalUsage>,
+    }
+    #[derive(serde::Deserialize)]
+    struct V053AttemptRecord {
+        usage: V053UsageSnapshot,
+    }
+    let conn =
+        rusqlite::Connection::open(format!("{}.usage-v1.sqlite", store_path.display())).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT record_json FROM usage_attempts_v1")
+        .unwrap();
+    let rows: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(rows.len(), 2);
+    let mut complete_seen = 0;
+    let mut partial_skipped_by_v053 = 0;
+    for raw in &rows {
+        let parsed: V053AttemptRecord = serde_json::from_str(raw)
+            .expect("v0.5.3 rollback reader must decode every persisted usage row");
+        if parsed.usage.terminal.is_some() {
+            complete_seen += 1;
+        } else {
+            partial_skipped_by_v053 += 1;
+        }
+    }
+    assert_eq!(complete_seen, 1);
+    assert_eq!(partial_skipped_by_v053, 1);
 }

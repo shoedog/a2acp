@@ -3763,14 +3763,17 @@ impl Coordinator {
         }
 
         if let Some(agg) = self.task_store.turn_log_usage_for_task(&rec.id).await? {
+            let total_tokens = agg
+                .total_tokens
+                .unwrap_or_else(|| agg.input_tokens.unwrap_or(0) + agg.output_tokens.unwrap_or(0));
             dto.usage = Some(UsageSnapshot {
                 used: None,
                 size: None,
                 cost: agg.cost,
                 terminal: Some(TerminalUsage {
-                    total_tokens: agg.input_tokens + agg.output_tokens,
-                    input_tokens: Some(agg.input_tokens),
-                    output_tokens: Some(agg.output_tokens),
+                    total_tokens,
+                    input_tokens: agg.input_tokens,
+                    output_tokens: agg.output_tokens,
                     thought_tokens: agg.thought_tokens,
                     cached_read_tokens: agg.cached_read_tokens,
                     cached_write_tokens: agg.cached_write_tokens,

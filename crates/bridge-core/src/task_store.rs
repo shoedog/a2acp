@@ -305,6 +305,7 @@ pub struct TurnLogRow {
     pub ttft_ms: Option<u64>,
     pub outcome: Option<String>,
     pub failure_class: Option<String>,
+    pub total_tokens: Option<u64>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub thought_tokens: Option<u64>,
@@ -358,8 +359,9 @@ pub struct WorkflowTaskEvidenceV1 {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TaskUsageAgg {
     pub rows: u64,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
+    pub total_tokens: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
     pub thought_tokens: Option<u64>,
     pub cached_read_tokens: Option<u64>,
     pub cached_write_tokens: Option<u64>,
@@ -2249,6 +2251,7 @@ impl TaskStore for MemoryTaskStore {
                 ttft_ms: None,
                 outcome: None,
                 failure_class: None,
+                total_tokens: None,
                 input_tokens: None,
                 output_tokens: None,
                 thought_tokens: None,
@@ -2305,6 +2308,7 @@ impl TaskStore for MemoryTaskStore {
         match &row.finalization {
             TurnUsageFinalization::Usage(usage) => {
                 if let Some(term) = usage.terminal.as_ref() {
+                    entry.total_tokens = Some(term.total_tokens);
                     entry.input_tokens = term.input_tokens;
                     entry.output_tokens = term.output_tokens;
                     entry.thought_tokens = term.thought_tokens;
@@ -2318,7 +2322,8 @@ impl TaskStore for MemoryTaskStore {
                 entry.usage_finalization_kind = "usage".to_string();
             }
             TurnUsageFinalization::NoUsage => {
-                let has_usage = entry.input_tokens.is_some()
+                let has_usage = entry.total_tokens.is_some()
+                    || entry.input_tokens.is_some()
                     || entry.output_tokens.is_some()
                     || entry.thought_tokens.is_some()
                     || entry.cached_read_tokens.is_some()
@@ -2391,8 +2396,9 @@ impl TaskStore for MemoryTaskStore {
             return Ok(None);
         }
 
-        let mut input_tokens = 0_u64;
-        let mut output_tokens = 0_u64;
+        let mut total_tokens = None::<u64>;
+        let mut input_tokens = None::<u64>;
+        let mut output_tokens = None::<u64>;
         let mut thought_tokens = None::<u64>;
         let mut cached_read_tokens = None::<u64>;
         let mut cached_write_tokens = None::<u64>;
@@ -2401,8 +2407,22 @@ impl TaskStore for MemoryTaskStore {
         let mut at_ms = 0_i64;
 
         for row in &rows {
-            input_tokens += row.input_tokens.unwrap_or(0);
-            output_tokens += row.output_tokens.unwrap_or(0);
+            let row_total = row.total_tokens.or_else(|| {
+                if row.input_tokens.is_some() || row.output_tokens.is_some() {
+                    Some(row.input_tokens.unwrap_or(0) + row.output_tokens.unwrap_or(0))
+                } else {
+                    None
+                }
+            });
+            if let Some(v) = row_total {
+                total_tokens = Some(total_tokens.unwrap_or(0) + v);
+            }
+            if let Some(v) = row.input_tokens {
+                input_tokens = Some(input_tokens.unwrap_or(0) + v);
+            }
+            if let Some(v) = row.output_tokens {
+                output_tokens = Some(output_tokens.unwrap_or(0) + v);
+            }
             if let Some(v) = row.thought_tokens {
                 thought_tokens = Some(thought_tokens.unwrap_or(0) + v);
             }
@@ -2432,6 +2452,7 @@ impl TaskStore for MemoryTaskStore {
 
         Ok(Some(TaskUsageAgg {
             rows: rows.len() as u64,
+            total_tokens,
             input_tokens,
             output_tokens,
             thought_tokens,
@@ -5672,8 +5693,8 @@ mod tests {
         });
 
         assert_eq!(agg.rows, 3);
-        assert_eq!(agg.input_tokens, 18);
-        assert_eq!(agg.output_tokens, 23);
+        assert_eq!(agg.input_tokens, Some(18));
+        assert_eq!(agg.output_tokens, Some(23));
         assert_eq!(agg.thought_tokens, Some(9));
         assert_eq!(agg.cached_read_tokens, None);
         assert_eq!(agg.cached_write_tokens, Some(15));
@@ -5714,8 +5735,8 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        assert_eq!(agg.input_tokens, 7);
-        assert_eq!(agg.output_tokens, 10);
+        assert_eq!(agg.input_tokens, Some(7));
+        assert_eq!(agg.output_tokens, Some(10));
         assert!(agg.cost.is_none());
     }
 

@@ -1166,3 +1166,41 @@ async fn fork_clamps_unanswered_session_set_title_inside_fork_deadline() {
         "forked target must serve its first prompt without fallback to /rename"
     );
 }
+
+#[tokio::test]
+async fn fork_skips_legacy_slash_rename_when_full_bound_does_not_fit() {
+    // Adapter does NOT advertise `sessionCapabilities.title`, so naming would
+    // use the legacy `/rename` prompt. With fork_timeout=350ms, fork_delay=200ms,
+    // and rename_timeout=5s, the full rename bound cannot fit inside the fork
+    // deadline, so `/rename` must be skipped (zero `/rename` prompts sent).
+    let fake = Fake::new(true);
+    let (fake, backend) = connect_with(
+        fake,
+        AcpConfig {
+            fork_timeout: Duration::from_millis(350),
+            rename_new_sessions: true,
+            rename_timeout: Duration::from_secs(5),
+            ..AcpConfig::default()
+        },
+    )
+    .await;
+
+    let source = key("source-legacy-skip");
+    configure(&backend, &source, full_config()).await;
+    assert_eq!(turn(&backend, &source).await, "answer from mint-0");
+
+    fake.fork_delay_ms
+        .store(200, std::sync::atomic::Ordering::SeqCst);
+    let target = key("fork-legacy-skip");
+    configure(&backend, &target, full_config()).await;
+    backend
+        .fork_session(&source, &target)
+        .await
+        .expect("fork must succeed by skipping legacy /rename when full bound does not fit");
+
+    assert!(
+        fake.entries("prompt:fork-0").is_empty(),
+        "legacy /rename prompt must not be sent when its full bound does not fit in fork_deadline"
+    );
+    assert_eq!(turn(&backend, &target).await, "answer from fork-0");
+}

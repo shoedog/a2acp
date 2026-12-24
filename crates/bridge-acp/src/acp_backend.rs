@@ -3763,18 +3763,36 @@ impl AcpBackend {
         unavailable: &Arc<AtomicBool>,
         agent_id: AgentSessionId,
         key: &SessionId,
-        bound: Duration,
+        cutoff: tokio::time::Instant,
         use_set_title: bool,
+        is_fork: bool,
     ) {
         let owner_key_fingerprint = AcpTraceEvent::owner_key_fingerprint(key.as_str());
         let outcome = if use_set_title {
             let sent = {
                 // Same short, non-awaiting gate as prompt installation: once
                 // escalation or retirement closes the fence, no request is sent.
-                let _dispatch = dispatch_gate
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                (!unavailable.load(Ordering::SeqCst))
+                // On a fork, skip optional naming if the shared gate is contended
+                // or the absolute cutoff has already elapsed so publication stays
+                // inside `fork_deadline`.
+                let _dispatch = if is_fork {
+                    match dispatch_gate.try_lock() {
+                        Ok(guard) => guard,
+                        Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            AcpTraceEvent::SessionRenameSkipped {
+                                owner_key_fingerprint,
+                            }
+                            .emit();
+                            return;
+                        }
+                    }
+                } else {
+                    dispatch_gate
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                };
+                (!unavailable.load(Ordering::SeqCst) && tokio::time::Instant::now() < cutoff)
                     .then(|| cx.send_request(Self::set_session_title_request(agent_id, key)))
             };
             match sent {
@@ -3786,19 +3804,31 @@ impl AcpBackend {
                         sent.block_task(),
                         unavailable,
                         owner_key_fingerprint,
-                        bound,
+                        cutoff,
                     )
                     .await
                 }
             }
         } else {
             let sent = {
-                // Same short, non-awaiting gate as prompt installation: once
-                // escalation or retirement closes the fence, no prompt is sent.
-                let _dispatch = dispatch_gate
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                (!unavailable.load(Ordering::SeqCst))
+                let _dispatch = if is_fork {
+                    match dispatch_gate.try_lock() {
+                        Ok(guard) => guard,
+                        Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            AcpTraceEvent::SessionRenameSkipped {
+                                owner_key_fingerprint,
+                            }
+                            .emit();
+                            return;
+                        }
+                    }
+                } else {
+                    dispatch_gate
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                };
+                (!unavailable.load(Ordering::SeqCst) && tokio::time::Instant::now() < cutoff)
                     .then(|| cx.send_request(Self::rename_session_request(agent_id, key)))
             };
             match sent {
@@ -3810,7 +3840,7 @@ impl AcpBackend {
                         sent.block_task(),
                         unavailable,
                         owner_key_fingerprint,
-                        bound,
+                        cutoff,
                     )
                     .await
                 }
@@ -3823,9 +3853,9 @@ impl AcpBackend {
         fut: impl std::future::Future<Output = Result<T, AcpError>>,
         unavailable: &Arc<AtomicBool>,
         owner_key_fingerprint: i64,
-        bound: Duration,
+        cutoff: tokio::time::Instant,
     ) -> AcpTraceEvent {
-        match tokio::time::timeout(bound, fut).await {
+        match tokio::time::timeout_at(cutoff, fut).await {
             // Retirement or escalation fails, starves or overtakes a
             // request already on the wire. That is this bridge's own
             // teardown, so whatever the adapter answered after it is not
@@ -6821,27 +6851,36 @@ impl AcpBackend {
                         // here finds the id with `abandoned_mint`, as it would during
                         // any earlier step.
                         if let Some(bound) = rename_bound_for_mint {
-                            let effective_bound = match fork_deadline {
-                                Some(deadline) => {
-                                    let remaining = deadline
-                                        .saturating_duration_since(tokio::time::Instant::now());
-                                    remaining
-                                        .checked_sub(FORK_RENAME_PUBLICATION_HEADROOM)
-                                        .filter(|headroom| !headroom.is_zero())
-                                        .map(|headroom| bound.min(headroom))
-                                }
-                                None => Some(bound),
+                            let is_fork = fork_deadline.is_some();
+                            let now = tokio::time::Instant::now();
+                            let effective_cutoff = match fork_deadline {
+                                Some(deadline) => deadline
+                                    .checked_sub(FORK_RENAME_PUBLICATION_HEADROOM)
+                                    .filter(|cutoff| *cutoff > now)
+                                    .and_then(|cutoff| {
+                                        let remaining = cutoff.saturating_duration_since(now);
+                                        if !rename_uses_set_title_for_mint && remaining < bound {
+                                            // Never shorten legacy `/rename` below its full bound
+                                            // on a fork: an early timeout could let late `/rename`
+                                            // chunks reach the fork's first prompt.
+                                            None
+                                        } else {
+                                            Some(cutoff.min(now + bound))
+                                        }
+                                    }),
+                                None => Some(now + bound),
                             };
-                            match effective_bound {
-                                Some(bound) => {
+                            match effective_cutoff {
+                                Some(cutoff) => {
                                     Self::rename_minted_session(
                                         &cx,
                                         &dispatch_gate_for_init,
                                         &unavailable_for_init,
                                         id.clone(),
                                         &key_for_mint,
-                                        bound,
+                                        cutoff,
                                         rename_uses_set_title_for_mint,
+                                        is_fork,
                                     )
                                     .await;
                                 }

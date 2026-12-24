@@ -108,14 +108,58 @@ pub struct TerminalUsage {
     pub cached_write_tokens: Option<u64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct UsageSnapshot {
     pub used: Option<u64>,
     pub size: Option<u64>,
     pub cost: Option<UsageCost>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<TerminalUsage>,
     pub at_ms: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct UsageSnapshotWire {
+    used: Option<u64>,
+    size: Option<u64>,
+    cost: Option<UsageCost>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal: Option<TerminalUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    terminal_partial: Option<TerminalUsage>,
+    at_ms: i64,
+}
+
+impl Serialize for UsageSnapshot {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let (terminal, terminal_partial) = match &self.terminal {
+            Some(term) if term.input_tokens.is_none() || term.output_tokens.is_none() => {
+                (None, Some(term.clone()))
+            }
+            other => (other.clone(), None),
+        };
+        UsageSnapshotWire {
+            used: self.used,
+            size: self.size,
+            cost: self.cost.clone(),
+            terminal,
+            terminal_partial,
+            at_ms: self.at_ms,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for UsageSnapshot {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = UsageSnapshotWire::deserialize(deserializer)?;
+        Ok(Self {
+            used: wire.used,
+            size: wire.size,
+            cost: wire.cost,
+            terminal: wire.terminal.or(wire.terminal_partial),
+            at_ms: wire.at_ms,
+        })
+    }
 }
 
 impl UsageSnapshot {
