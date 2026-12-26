@@ -67,6 +67,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Check parked ADR-0041 custody-restore feature
+        run: cargo check -p bridge-core --all-targets --features adr0041-custody-restore
+
       - name: Bridge-store parent authority as root
         run: |
           sudo env \

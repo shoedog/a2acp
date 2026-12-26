@@ -288,6 +288,7 @@ impl CustodyOriginalRefV1 {
     /// record, so the two components are exposed here as accessors. Neither changes validation or the
     /// wire format.
     #[cfg(unix)] // Read only by the unix-only restore.
+    #[cfg_attr(not(feature = "adr0041-custody-restore"), allow(dead_code))]
     #[must_use]
     pub(crate) fn name(&self) -> &LosslessPathV1 {
         &self.name
@@ -295,6 +296,7 @@ impl CustodyOriginalRefV1 {
 
     /// Read-only ref target. See [`Self::name`].
     #[cfg(unix)] // Read only by the unix-only restore.
+    #[cfg_attr(not(feature = "adr0041-custody-restore"), allow(dead_code))]
     #[must_use]
     pub(crate) fn target(&self) -> &CustodyRefTargetV1 {
         &self.target
@@ -621,6 +623,7 @@ impl CustodyManifestV1 {
     /// Read-only canonical original refs, in canonical (name) order, for the crate-private restore's
     /// refs agreement. See [`CustodyOriginalRefV1::name`]. No validation or wire change.
     #[cfg(unix)] // Read only by the unix-only restore.
+    #[cfg_attr(not(feature = "adr0041-custody-restore"), allow(dead_code))]
     #[must_use]
     pub(crate) fn original_refs(&self) -> &[CustodyOriginalRefV1] {
         &self.original_refs

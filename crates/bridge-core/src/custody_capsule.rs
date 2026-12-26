@@ -630,7 +630,7 @@ impl CustodyCapsuleSealProofV1 {
     /// A seal read back from a published capsule, for the crate-private restore only. It is
     /// validated as open requests validate a seal, and additionally every artifact as
     /// `from_seal_artifact` validates one.
-    #[cfg_attr(not(unix), allow(dead_code))] // Its only caller, the 2B3a reader, is unix-only.
+    #[cfg_attr(not(all(unix, feature = "adr0041-custody-restore")), allow(dead_code))] // Its only caller, the 2B3a reader, is unix + adr0041-custody-restore.
     pub(crate) fn from_published_seal_v1(
         seal: CustodySealV1,
     ) -> Result<Self, CustodyCapsuleErrorV1> {
