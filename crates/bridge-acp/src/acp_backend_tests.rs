@@ -238,28 +238,38 @@ fn trace_source_violations_with_funnel(source: &str, allow_typed_funnel: bool) -
 
 #[test]
 fn trace_source_guard_rejects_direct_calls_outside_typed_funnel() {
+    fn collect_prod_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect_prod_rs(&path, out);
+            } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs")
+                && !path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with("_tests.rs"))
+            {
+                out.push(path);
+            }
+        }
+    }
     let source = include_str!("acp_backend.rs");
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_prod_rs(&src, &mut files);
+    files.sort();
     let mut violations = Vec::new();
-    for entry in std::fs::read_dir(src).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|extension| extension.to_str()) == Some("rs")
-            && !path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.ends_with("_tests.rs"))
-        {
-            let file = std::fs::read_to_string(&path).unwrap();
-            let allow_typed_funnel = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name == "acp_backend.rs");
-            violations.extend(
-                trace_source_violations_with_funnel(&file, allow_typed_funnel)
-                    .into_iter()
-                    .map(|violation| format!("{}: {violation}", path.display())),
-            );
-        }
+    for path in files {
+        let file = std::fs::read_to_string(&path).unwrap();
+        let allow_typed_funnel = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == "acp_backend.rs");
+        violations.extend(
+            trace_source_violations_with_funnel(&file, allow_typed_funnel)
+                .into_iter()
+                .map(|violation| format!("{}: {violation}", path.display())),
+        );
     }
     assert!(
         violations.is_empty(),
