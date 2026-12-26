@@ -258,13 +258,15 @@ fn trace_source_guard_rejects_direct_calls_outside_typed_funnel() {
     let mut files = Vec::new();
     collect_prod_rs(&src, &mut files);
     files.sort();
+    let funnel_root = src.join("acp_backend.rs");
+    assert!(
+        files.contains(&src.join("acp_backend/agent_backend_impl.rs")),
+        "trace source guard must recurse into src/acp_backend/ submodules"
+    );
     let mut violations = Vec::new();
     for path in files {
         let file = std::fs::read_to_string(&path).unwrap();
-        let allow_typed_funnel = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name == "acp_backend.rs");
+        let allow_typed_funnel = path == funnel_root;
         violations.extend(
             trace_source_violations_with_funnel(&file, allow_typed_funnel)
                 .into_iter()
@@ -444,10 +446,19 @@ fn backend_drop_consumer_emits_refusal_for_failed_disposition() {
 
 #[test]
 fn all_teardown_consumer_sites_use_the_tested_loud_handlers() {
-    let production = include_str!("acp_backend.rs")
+    let parent = include_str!("acp_backend.rs")
         .split("// ── Tests")
         .next()
         .unwrap();
+    let agent_backend_impl = include_str!("acp_backend/agent_backend_impl.rs");
+    let production = [
+        parent,
+        include_str!("acp_backend/protocol.rs"),
+        include_str!("acp_backend/turn_watch.rs"),
+        include_str!("acp_backend/session_state.rs"),
+        agent_backend_impl,
+    ]
+    .join("\n");
     assert_eq!(
         production
             .matches("record_unpublished_blocking_process_action(&termination);")
@@ -468,6 +479,13 @@ fn all_teardown_consumer_sites_use_the_tested_loud_handlers() {
             .count(),
         1,
         "backend final Drop stays disposition-aware"
+    );
+    assert_eq!(
+        agent_backend_impl
+            .matches("process_action_failed(&termination)")
+            .count(),
+        1,
+        "AgentBackend::retire stays disposition-aware across submodule extraction"
     );
 }
 

@@ -555,6 +555,7 @@ pub use candidate::{
     WorkflowCandidateRunV1, WorkflowEvent, WorkflowOutcome, WorkflowStream,
 };
 use cleanup::*;
+pub(crate) use cleanup::{render_costs_table, render_weights};
 pub use cleanup::{
     NodeTurn, NodeTurnCleanup, NodeTurnExit, WorkflowCleanupDisposition, WorkflowNodeDispatcher,
 };
