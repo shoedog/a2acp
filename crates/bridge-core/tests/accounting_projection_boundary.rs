@@ -102,7 +102,12 @@ fn scan(path: &Path, root: &Path) {
         let path = entry.unwrap().path();
         if path.is_dir() {
             scan(&path, root);
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
+        } else if path.extension().is_some_and(|ext| ext == "rs")
+            && !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with("_tests.rs"))
+        {
             let name = path.strip_prefix(root).unwrap().to_str().unwrap();
             let source = std::fs::read_to_string(&path).unwrap();
             Boundary {

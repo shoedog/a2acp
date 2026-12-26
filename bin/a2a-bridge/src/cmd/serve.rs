@@ -207,7 +207,7 @@ pub(crate) async fn serve_cmd(raw_args: &[String]) -> Result<(), BoxError> {
                         );
                     }
                     Err(e) => {
-                        tracing::error!(error = ?e, "registry reconcile failed");
+                        tracing::error!(target: "a2a_bridge", error = ?e, "registry reconcile failed");
                     }
                 }
             }
@@ -291,7 +291,7 @@ pub(crate) async fn serve_cmd(raw_args: &[String]) -> Result<(), BoxError> {
 
     if let Some(prom) = &prometheus_observer {
         let rows = task_store.turn_log_rows().await.unwrap_or_else(|e| {
-            tracing::warn!(error = ?e, "turn_log rebuild skipped");
+            tracing::warn!(target: "a2a_bridge", error = ?e, "turn_log rebuild skipped");
             Vec::new()
         });
         prom.rebuild_from_turn_log(&rows);
@@ -479,12 +479,12 @@ pub(crate) async fn serve_cmd(raw_args: &[String]) -> Result<(), BoxError> {
             ) {
                 Ok(sig) => sig,
                 Err(e) => {
-                    tracing::warn!(error = %e, "SIGHUP handler unavailable; model catalog will not hot-refresh");
+                    tracing::warn!(target: "a2a_bridge", error = %e, "SIGHUP handler unavailable; model catalog will not hot-refresh");
                     return;
                 }
             };
             while hup.recv().await.is_some() {
-                tracing::info!("SIGHUP: re-probing model catalog");
+                tracing::info!(target: "a2a_bridge", "SIGHUP: re-probing model catalog");
                 let mut fresh = catalog_probe::probe_all(&sighup_entries, &sighup_cwd).await;
                 mask_fork_for_worktrees(&mut fresh, worktrees_enabled);
                 sighup_catalog.store(Arc::new(fresh));
@@ -514,7 +514,7 @@ pub(crate) async fn serve_cmd(raw_args: &[String]) -> Result<(), BoxError> {
                             reason: error.reason,
                         },
                     );
-                    tracing::warn!(
+                    tracing::warn!(target: "a2a_bridge",
                         reason = error.reason.as_str(),
                         "workflow metric history rebuild skipped"
                     );
@@ -524,7 +524,7 @@ pub(crate) async fn serve_cmd(raw_args: &[String]) -> Result<(), BoxError> {
                 observer.record_workflow(
                     &bridge_core::ports::WorkflowObsEvent::TelemetryUnavailable { reason: *reason },
                 );
-                tracing::warn!(
+                tracing::warn!(target: "a2a_bridge",
                     reason = reason.as_str(),
                     "workflow metric history rebuild skipped"
                 );
@@ -543,17 +543,17 @@ pub(crate) async fn serve_cmd(raw_args: &[String]) -> Result<(), BoxError> {
     //    work, lets in-flight work finish, then triggers `drain_shutdown`). A second signal or
     //    bounded shutdown grace forces exit so a stalled SSE client cannot hang shutdown forever.
     let listener = tokio::net::TcpListener::bind(&cfg.server.addr).await?;
-    tracing::info!(addr = %cfg.server.addr, agent = %default_label, "a2a-bridge listening");
+    tracing::info!(target: "a2a_bridge", addr = %cfg.server.addr, agent = %default_label, "a2a-bridge listening");
     let http_shutdown_token = drain_shutdown.clone();
     let http_force_token = force_shutdown.clone();
     let serve_fut = std::future::IntoFuture::into_future(
         axum::serve(listener, router).with_graceful_shutdown(async move {
             tokio::select! {
                 _ = http_shutdown_token.cancelled() => {
-                    tracing::info!("graceful drain complete; stopping HTTP listener");
+                    tracing::info!(target: "a2a_bridge", "graceful drain complete; stopping HTTP listener");
                 }
                 _ = http_force_token.cancelled() => {
-                    tracing::warn!("forced shutdown triggered; stopping HTTP listener");
+                    tracing::warn!(target: "a2a_bridge", "forced shutdown triggered; stopping HTTP listener");
                 }
             }
         }),
@@ -578,7 +578,7 @@ pub(crate) async fn serve_cmd(raw_args: &[String]) -> Result<(), BoxError> {
             }
         } => {
             forced_exit = true;
-            tracing::warn!("HTTP graceful shutdown deadline exceeded or second signal received; forcing exit");
+            tracing::warn!(target: "a2a_bridge", "HTTP graceful shutdown deadline exceeded or second signal received; forcing exit");
         }
     }
 
@@ -594,15 +594,15 @@ pub(crate) async fn serve_cmd(raw_args: &[String]) -> Result<(), BoxError> {
             coordinator.session_manager.release_all(),
         ) => {
             if res.is_err() {
-                tracing::warn!("timed out releasing warm sessions during serve shutdown");
+                tracing::warn!(target: "a2a_bridge", "timed out releasing warm sessions during serve shutdown");
             }
         }
         _ = force_shutdown.cancelled() => {
-            tracing::warn!("second shutdown signal received during warm-session release; forcing exit");
+            tracing::warn!(target: "a2a_bridge", "second shutdown signal received during warm-session release; forcing exit");
             return Err("serve exited via forced shutdown during warm-session release".into());
         }
     }
-    tracing::info!("a2a-bridge shut down cleanly");
+    tracing::info!(target: "a2a_bridge", "a2a-bridge shut down cleanly");
 
     Ok(())
 }
@@ -643,7 +643,7 @@ pub(crate) fn spawn_serve_signal_drain(
         let mut sigterm: Option<()> = None;
 
         let first = wait_shutdown_signal(&mut sigterm).await;
-        tracing::info!(
+        tracing::info!(target: "a2a_bridge",
             signal = first,
             "received shutdown signal; starting graceful admission drain (send a second signal to force exit)"
         );
@@ -660,14 +660,14 @@ pub(crate) fn spawn_serve_signal_drain(
                 drain_completed = true;
             }
             sig = wait_shutdown_signal(&mut sigterm) => {
-                tracing::warn!(
+                tracing::warn!(target: "a2a_bridge",
                     signal = sig,
                     "received second shutdown signal; forcing immediate exit"
                 );
                 force_shutdown.cancel();
             }
             _ = &mut deadline => {
-                tracing::warn!("signal drain grace (30s) expired; forcing shutdown");
+                tracing::warn!(target: "a2a_bridge", "signal drain grace (30s) expired; forcing shutdown");
                 force_shutdown.cancel();
             }
         }
@@ -676,7 +676,7 @@ pub(crate) fn spawn_serve_signal_drain(
         // HTTP connection teardown and warm-session release.
         if drain_completed {
             let sig = wait_shutdown_signal(&mut sigterm).await;
-            tracing::warn!(
+            tracing::warn!(target: "a2a_bridge",
                 signal = sig,
                 "received second shutdown signal during teardown; forcing immediate exit"
             );

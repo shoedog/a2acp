@@ -7483,5 +7483,4 @@ async fn main() -> Result<(), BoxError> {
 mod cli_tests;
 
 #[cfg(test)]
-#[path = "main_fallback_tests.rs"]
-mod main_fallback_tests;
+include!("main_fallback_tests.rs");

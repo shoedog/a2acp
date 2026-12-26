@@ -544,7 +544,7 @@ pub(crate) fn preflight_runtimes(
 ) {
     let runtimes = runtimes_to_probe(snapshot, verify_runtime);
     for rt in missing_runtimes(&runtimes, &runtime_responds) {
-        tracing::warn!(
+        tracing::warn!(target: "a2a_bridge",
             runtime = %rt,
             "configured container runtime '{rt}' did not respond to `{rt} info` — is it installed and (for podman) is `podman machine` started?"
         );
@@ -1512,7 +1512,7 @@ pub(crate) fn apply_agent_session_capture(
         .join("a2a-bridge")
         .join("codex-sessions");
     if std::fs::create_dir_all(&host_dir).is_err() {
-        tracing::warn!(
+        tracing::warn!(target: "a2a_bridge",
             dir = %host_dir.display(),
             "could not create the agent session capture dir; the container transcript will not persist"
         );

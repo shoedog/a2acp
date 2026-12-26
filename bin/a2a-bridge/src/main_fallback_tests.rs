@@ -1,5 +1,3 @@
-use super::*;
-
 #[cfg(test)]
 use local_fallback_fixture::direct as fallback_billing_fixture;
 #[cfg(test)]
