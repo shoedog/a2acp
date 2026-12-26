@@ -2398,6 +2398,7 @@ impl SqliteStore {
                         self.release_history_attempt_lease(&row.identity.attempt_id)
                     {
                         tracing::warn!(
+                            target: "bridge_store::sqlite",
                             attempt = row.identity.attempt_id.as_str(),
                             reason = cleanup_error.reason.as_str(),
                             "failed reservation lease cleanup deferred"
@@ -2665,6 +2666,7 @@ impl bridge_core::workflow_history::WorkflowHistoryStore for SqliteStore {
                         self.release_history_attempt_lease(&row.reservation.identity.attempt_id)
                     {
                         tracing::warn!(
+                            target: "bridge_store::sqlite",
                             attempt = row.reservation.identity.attempt_id.as_str(),
                             reason = cleanup_error.reason.as_str(),
                             "failed V3 reservation lease cleanup deferred"
@@ -3337,6 +3339,7 @@ impl bridge_core::workflow_history::WorkflowHistoryStore for SqliteStore {
                 self.checkpoint_after_committed_history_mutation("terminalize");
                 if let Err(error) = self.release_history_attempt_lease(id) {
                     tracing::warn!(
+                        target: "bridge_store::sqlite",
                         attempt = id.as_str(),
                         reason = error.reason.as_str(),
                         "terminalization committed; stale lease-file cleanup deferred"
@@ -4502,6 +4505,7 @@ impl SqliteStore {
     pub(super) fn checkpoint_after_committed_history_mutation(&self, operation: &str) {
         if let Err(error) = self.checkpoint_and_verify_history_size() {
             tracing::warn!(
+                target: "bridge_store::sqlite",
                 operation,
                 reason = error.reason.as_str(),
                 "history mutation committed; post-commit checkpoint deferred"

@@ -1,5 +1,5 @@
 use bridge_core::accounting::{summarize_v1, UsageAttemptV1, UsageQueryV1, UsageSummaryV1};
-// sqlite.rs — SQLite-backed SessionStore (spec §7, Task 9).
+// sqlite/mod.rs — SQLite-backed SessionStore, TaskStore, and WorkflowHistoryStore.
 
 use bridge_core::{
     domain::{PeerTaskId, PendingKind, PendingRequest},

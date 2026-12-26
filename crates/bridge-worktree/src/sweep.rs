@@ -4660,22 +4660,30 @@ mod tests {
     /// a blocking task, but it must not originate a subprocess or an unrelated filesystem effect.
     #[test]
     fn boot_sweep_call_sites_are_async_and_the_wrapper_has_no_process_or_mutation_origin() {
-        let cli_sources = [
-            (
-                "main.rs",
-                include_str!("../../../bin/a2a-bridge/src/main.rs"),
-            ),
-            (
-                "cmd/serve.rs",
-                include_str!("../../../bin/a2a-bridge/src/cmd/serve.rs"),
-            ),
-            (
-                "cmd/implement.rs",
-                include_str!("../../../bin/a2a-bridge/src/cmd/implement.rs"),
-            ),
-        ];
+        fn collect_prod_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    collect_prod_rs(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs")
+                    && !path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.ends_with("_tests.rs"))
+                {
+                    out.push(path);
+                }
+            }
+        }
+        let cli_src =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bin/a2a-bridge/src");
+        let mut cli_files = Vec::new();
+        collect_prod_rs(&cli_src, &mut cli_files);
+        cli_files.sort();
         let mut total_async_calls = 0usize;
-        for (file, src) in cli_sources {
+        for path in &cli_files {
+            let src = std::fs::read_to_string(path).unwrap();
+            let file = path.display();
             let async_calls = src
                 .match_indices("bridge_worktree::sweep::sweep_orphans_async(")
                 .collect::<Vec<_>>();
