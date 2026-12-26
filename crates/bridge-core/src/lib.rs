@@ -38,7 +38,7 @@ pub mod custody_inventory_collector;
 #[allow(dead_code)]
 mod custody_mounts;
 // 2B3a's capsule reader (restore phase V) is production-unwired until 2B3b consumes it.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "adr0041-custody-restore"))]
 #[allow(dead_code)]
 mod custody_restore;
 pub mod custody_seal;
