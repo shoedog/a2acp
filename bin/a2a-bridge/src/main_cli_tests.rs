@@ -177,18 +177,18 @@ fn sweep_timeout_case(mode: &str) {
         format!(
             r#"
 if [ "$1" = rm ]; then
-if [ "$3" = second-container ] && [ ! -f "$root/healthy" ] && [ "{mode}" = recovery-removal ]; then
-    {hang}
-fi
-rm -f "$root/$3"
-exit 0
+    if [ "$3" = second-container ] && [ ! -f "$root/healthy" ] && [ "{mode}" = recovery-removal ]; then
+        {hang}
+    fi
+    rm -f "$root/$3"
+    exit 0
 fi
 case "$*" in
-*"$(cat "$root/second-owner")"*) id=second-container ;;
-*) id=first-container ;;
+    *"$(cat "$root/second-owner")"*) id=second-container ;;
+    *) id=first-container ;;
 esac
 if [ "$id" = second-container ] && [ ! -f "$root/healthy" ] && [ "{mode}" = recovery-inventory ]; then
-{hang}
+    {hang}
 fi
 [ ! -f "$root/$id" ] || printf '%s\thost\t%s/shared.lock\n' "$id" "$root"
 exit 0
@@ -273,43 +273,43 @@ fn f169_sweep_failure_case(mode: &str) {
         r#"
 trace="$root/calls"
 if [ "$1" = ps ]; then
-printf 'ps:%s\n' "$*" >> "$trace"
-if [ "{mode}" = f169_cleanup_inventory ]; then
-    exit 7
-fi
-if [ "{mode}" = f169_cleanup_removal ]; then
-    printf 'failed-id\n'
-    printf 'later-id\n'
+    printf 'ps:%s\n' "$*" >> "$trace"
+    if [ "{mode}" = f169_cleanup_inventory ]; then
+        exit 7
+    fi
+    if [ "{mode}" = f169_cleanup_removal ]; then
+        printf 'failed-id\n'
+        printf 'later-id\n'
+        exit 0
+    fi
+    case "$*" in
+        *"$(cat "$root/second-owner")"*) id=second-container ;;
+        *) id=first-container ;;
+    esac
+    if [ "$id" = second-container ] && [ ! -f "$root/healthy" ] && [ "{mode}" = f169_recovery_inventory ]; then
+        exit 7
+    fi
+    [ ! -f "$root/$id" ] || printf '%s\thost\t%s/shared.lock\n' "$id" "$root"
     exit 0
 fi
-case "$*" in
-    *"$(cat "$root/second-owner")"*) id=second-container ;;
-    *) id=first-container ;;
-esac
-if [ "$id" = second-container ] && [ ! -f "$root/healthy" ] && [ "{mode}" = f169_recovery_inventory ]; then
-    exit 7
-fi
-[ ! -f "$root/$id" ] || printf '%s\thost\t%s/shared.lock\n' "$id" "$root"
-exit 0
-fi
 if [ "$1" = rm ]; then
-printf 'rm:%s %s %s\n' "$1" "$2" "$3" >> "$trace"
-if [ "$3" = failed-id ] && [ "{mode}" = f169_cleanup_removal ]; then
-    [ "$#" -eq 3 ] && [ "$2" = -f ] || exit 97
-    exit 7
-fi
-if [ "{mode}" = f169_cleanup_removal ]; then
-    [ "$#" -eq 3 ] && [ "$2" = -f ] || exit 97
-    case "$3" in
-        failed-id|later-id) ;;
-        *) exit 97 ;;
-    esac
-fi
-if [ "$3" = second-container ] && [ ! -f "$root/healthy" ] && [ "{mode}" = f169_recovery_removal ]; then
-    exit 7
-fi
-rm -f "$root/$3"
-exit 0
+    printf 'rm:%s %s %s\n' "$1" "$2" "$3" >> "$trace"
+    if [ "$3" = failed-id ] && [ "{mode}" = f169_cleanup_removal ]; then
+        [ "$#" -eq 3 ] && [ "$2" = -f ] || exit 97
+        exit 7
+    fi
+    if [ "{mode}" = f169_cleanup_removal ]; then
+        [ "$#" -eq 3 ] && [ "$2" = -f ] || exit 97
+        case "$3" in
+            failed-id|later-id) ;;
+            *) exit 97 ;;
+        esac
+    fi
+    if [ "$3" = second-container ] && [ ! -f "$root/healthy" ] && [ "{mode}" = f169_recovery_removal ]; then
+        exit 7
+    fi
+    rm -f "$root/$3"
+    exit 0
 fi
 exit 7
 "#
@@ -366,10 +366,10 @@ exit 7
         }
         "f169_cleanup_removal" => {
             assert!(
-                calls
-                    == "ps:ps -aq --filter label=a2a.run=test-run\nrm:rm -f failed-id\nrm:rm -f later-id\n",
-                "cleanup must remove only the two inventory IDs in order: {calls:?}"
-            );
+                    calls
+                        == "ps:ps -aq --filter label=a2a.run=test-run\nrm:rm -f failed-id\nrm:rm -f later-id\n",
+                    "cleanup must remove only the two inventory IDs in order: {calls:?}"
+                );
             assert!(dir.path().join("failed-id").exists());
             assert!(!dir.path().join("later-id").exists());
         }
@@ -471,8 +471,8 @@ fn operator_identity_discarded_stderr_is_not_an_eof_dependency() {
     let runtime = dir.path().join("runtime");
     let marker = dir.path().join("child");
     std::fs::write(&runtime, format!(
-        "#!/bin/sh\n[ \"$#\" -eq 0 ] && exit 0\nsleep 60 >&2 &\necho $! > '{}'\nprintf 'exact-id\\t{{\"a2a.managed\":\"1\"}}\\n'\n", marker.display()
-    )).unwrap();
+            "#!/bin/sh\n[ \"$#\" -eq 0 ] && exit 0\nsleep 60 >&2 &\necho $! > '{}'\nprintf 'exact-id\\t{{\"a2a.managed\":\"1\"}}\\n'\n", marker.display()
+        )).unwrap();
     std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
     warm_up_script(&runtime);
     let started = std::time::Instant::now();
@@ -612,8 +612,8 @@ fn write_rollout(dir: &std::path::Path, name: &str, messages: &[&str]) {
         String::from("{\"type\":\"session_meta\",\"payload\":{\"type\":\"session_meta\"}}\n");
     for m in messages {
         body.push_str(&format!(
-            "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"agent_message\",\"message\":\"{m}\"}}}}\n"
-        ));
+                "{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"agent_message\",\"message\":\"{m}\"}}}}\n"
+            ));
     }
     std::fs::write(day.join(name), body).unwrap();
 }
@@ -801,13 +801,13 @@ fn operator_container_authority_refuses_failed_inspect() {
     let runtime = temp.path().join("runtime");
     let marker = temp.path().join("removed");
     std::fs::write(
-        &runtime,
-        format!(
-            "#!/bin/sh\nif [ \"$1\" = container ] && [ \"$2\" = inspect ]; then exit 7; fi\nif [ \"$1\" = container ] && [ \"$2\" = ps ]; then printf 'immutable-id\\tstable-name\\n'; exit 0; fi\nif [ \"$1\" = rm ]; then printf called > '{}'; fi\n",
-            marker.display()
-        ),
-    )
-    .unwrap();
+            &runtime,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = container ] && [ \"$2\" = inspect ]; then exit 7; fi\nif [ \"$1\" = container ] && [ \"$2\" = ps ]; then printf 'immutable-id\\tstable-name\\n'; exit 0; fi\nif [ \"$1\" = rm ]; then printf called > '{}'; fi\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
     let mut permissions = std::fs::metadata(&runtime).unwrap().permissions();
     permissions.set_mode(0o755);
     std::fs::set_permissions(&runtime, permissions).unwrap();
@@ -827,13 +827,13 @@ fn operator_container_authority_spares_a_recycled_name() {
     let runtime = temp.path().join("runtime");
     let marker = temp.path().join("removed");
     std::fs::write(
-        &runtime,
-        format!(
-            "#!/bin/sh\nif [ \"$1\" = container ] && [ \"$2\" = inspect ]; then exit 1; fi\nif [ \"$1\" = container ] && [ \"$2\" = ps ]; then printf 'new-id\\tstable-name\\n'; exit 0; fi\nif [ \"$1\" = rm ]; then printf called > '{}'; fi\n",
-            marker.display()
-        ),
-    )
-    .unwrap();
+            &runtime,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = container ] && [ \"$2\" = inspect ]; then exit 1; fi\nif [ \"$1\" = container ] && [ \"$2\" = ps ]; then printf 'new-id\\tstable-name\\n'; exit 0; fi\nif [ \"$1\" = rm ]; then printf called > '{}'; fi\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
     let mut permissions = std::fs::metadata(&runtime).unwrap().permissions();
     permissions.set_mode(0o755);
     std::fs::set_permissions(&runtime, permissions).unwrap();
@@ -853,13 +853,13 @@ fn operator_container_authority_reports_failed_exact_id_removal() {
     let runtime = temp.path().join("runtime");
     let marker = temp.path().join("removal-attempted");
     std::fs::write(
-        &runtime,
-        format!(
-            "#!/bin/sh\nif [ \"$1\" = container ] && [ \"$2\" = inspect ]; then printf 'immutable-id\\t{{\"a2a.owner\":\"owner\"}}\\n'; exit 0; fi\nif [ \"$1\" = rm ]; then printf called > '{}'; exit 9; fi\nexit 1\n",
-            marker.display()
-        ),
-    )
-    .unwrap();
+            &runtime,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = container ] && [ \"$2\" = inspect ]; then printf 'immutable-id\\t{{\"a2a.owner\":\"owner\"}}\\n'; exit 0; fi\nif [ \"$1\" = rm ]; then printf called > '{}'; exit 9; fi\nexit 1\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
     let mut permissions = std::fs::metadata(&runtime).unwrap().permissions();
     permissions.set_mode(0o755);
     std::fs::set_permissions(&runtime, permissions).unwrap();
@@ -1091,8 +1091,8 @@ async fn workflow_stats_get_reports_incompatible_schema_as_typed_migration() {
     connection
         .execute_batch(
             "CREATE TABLE workflow_attempt_summaries (
-                 attempt_id TEXT PRIMARY KEY
-             );",
+                     attempt_id TEXT PRIMARY KEY
+                 );",
         )
         .unwrap();
     drop(connection);
@@ -1477,9 +1477,9 @@ async fn offline_full_auto_vacuum_refuses_before_provider_effect() {
         connection
             .execute_batch(
                 "PRAGMA auto_vacuum=FULL;
-                 VACUUM;
-                 CREATE TABLE unrelated_primary(id INTEGER PRIMARY KEY, payload BLOB);
-                 INSERT INTO unrelated_primary(payload) VALUES(zeroblob(8192));",
+                     VACUUM;
+                     CREATE TABLE unrelated_primary(id INTEGER PRIMARY KEY, payload BLOB);
+                     INSERT INTO unrelated_primary(payload) VALUES(zeroblob(8192));",
             )
             .unwrap();
         assert_eq!(
@@ -1511,8 +1511,8 @@ async fn offline_full_auto_vacuum_refuses_before_provider_effect() {
                     let mut request = [0_u8; 1024];
                     let _ = stream.read(&mut request);
                     let _ = stream.write_all(
-                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
+                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1626,12 +1626,12 @@ fn workflow_stats_resolves_relative_store_from_canonical_config_owner() {
     std::fs::write(
         &config,
         "default = \"api\"\n\
-         [[agents]]\n\
-         id = \"api\"\n\
-         kind = \"api\"\n\
-         [server]\n\
-         [store]\n\
-         path = \"ledger/history.sqlite\"\n",
+             [[agents]]\n\
+             id = \"api\"\n\
+             kind = \"api\"\n\
+             [server]\n\
+             [store]\n\
+             path = \"ledger/history.sqlite\"\n",
     )
     .unwrap();
     let linked_config = alias.join("bridge.toml");
@@ -1673,9 +1673,9 @@ async fn run_blocking_offloads_off_the_runtime_worker() {
     run_blocking(|| std::thread::sleep(std::time::Duration::from_millis(100))).await;
     let during = ticks.load(Ordering::SeqCst);
     assert!(
-        during >= 3,
-        "ticker must advance while run_blocking's closure sleeps on the blocking pool; got {during}"
-    );
+            during >= 3,
+            "ticker must advance while run_blocking's closure sleeps on the blocking pool; got {during}"
+        );
     ticker.abort();
 }
 
@@ -1773,9 +1773,9 @@ async fn drain_turn_outcomes() {
 #[test]
 fn make_policy_selects_defer_and_timeout_default() {
     let cfg = RegistryConfig::parse(
-        "default=\"k\"\n[[agents]]\nid=\"k\"\ncmd=\"k\"\n[server]\npermission_policy=\"defer\"\npermission_timeout_ms=5000\n",
-    )
-    .unwrap();
+            "default=\"k\"\n[[agents]]\nid=\"k\"\ncmd=\"k\"\n[server]\npermission_policy=\"defer\"\npermission_timeout_ms=5000\n",
+        )
+        .unwrap();
     assert!(matches!(
         make_policy(&cfg.server).interactive_decide(
             &bridge_core::domain::PermissionRequest::interactive(),
@@ -1989,8 +1989,8 @@ async fn production_implement_accounting_keeps_typed_failures_and_rebuild_roles(
         let (root, source, clone, config) = custody_fixture();
         let provider = implement_accounting_support::Fixture::new(3);
         let cfg = RegistryConfig::parse(&format!(
-            "default='writer'\nallowed_cwd_root={0:?}\n[store]\npath='usage.sqlite'\n[[agents]]\nid='writer'\nkind='container_rw'\ncmd='fixture'\nmodel='good'\neffort='high'\nmode='write'\n[agents.sandbox]\nruntime={1:?}\nimage='fixture'\nmount={0:?}\naccess='rw'\negress='open'\n[[workflows]]\nid='edit'\n[[workflows.nodes]]\nid='edit'\nagent='writer'\nprompt_text='EDIT'\ninputs=[]\n[server]\n", root.path().to_str().unwrap(), provider.dir.path().join("runtime").to_str().unwrap()
-        )).unwrap();
+                "default='writer'\nallowed_cwd_root={0:?}\n[store]\npath='usage.sqlite'\n[[agents]]\nid='writer'\nkind='container_rw'\ncmd='fixture'\nmodel='good'\neffort='high'\nmode='write'\n[agents.sandbox]\nruntime={1:?}\nimage='fixture'\nmount={0:?}\naccess='rw'\negress='open'\n[[workflows]]\nid='edit'\n[[workflows.nodes]]\nid='edit'\nagent='writer'\nprompt_text='EDIT'\ninputs=[]\n[server]\n", root.path().to_str().unwrap(), provider.dir.path().join("runtime").to_str().unwrap()
+            )).unwrap();
         let graph = cfg
             .load_workflows(root.path())
             .unwrap()
@@ -2342,12 +2342,12 @@ inspect)
   kill -0 "$id" || exit 1
   paused=false
   if [ -r "/proc/$id/status" ]; then
-while read label value rest; do
-  if [ "$label" = State: ] && [ "$value" = T ]; then paused=true; fi
-done < "/proc/$id/status"
+    while read label value rest; do
+      if [ "$label" = State: ] && [ "$value" = T ]; then paused=true; fi
+    done < "/proc/$id/status"
   else
-state=$(ps -o stat= -p "$id")
-case "$state" in *T*) paused=true;; esac
+    state=$(ps -o stat= -p "$id")
+    case "$state" in *T*) paused=true;; esac
   fi
   printf '%s true %s\n' "$id" "$paused"
   ;;
@@ -2358,18 +2358,18 @@ pause|unpause)
   # Linux test images need no external `ps` utility.
   remaining=500
   while [ "$remaining" -gt 0 ]; do
-paused=false
-if [ -r "/proc/$2/status" ]; then
-  while read label value rest; do
-    if [ "$label" = State: ] && [ "$value" = T ]; then paused=true; fi
-  done < "/proc/$2/status"
-else
-  state=$(ps -o stat= -p "$2") || exit 1
-  case "$state" in *T*) paused=true;; esac
-fi
-case "$expected:$paused" in T:true|S:false) exit 0;; esac
-remaining=$((remaining - 1))
-sleep 0.01
+    paused=false
+    if [ -r "/proc/$2/status" ]; then
+      while read label value rest; do
+        if [ "$label" = State: ] && [ "$value" = T ]; then paused=true; fi
+      done < "/proc/$2/status"
+    else
+      state=$(ps -o stat= -p "$2") || exit 1
+      case "$state" in *T*) paused=true;; esac
+    fi
+    case "$expected:$paused" in T:true|S:false) exit 0;; esac
+    remaining=$((remaining - 1))
+    sleep 0.01
   done
   exit 1
   ;;
@@ -2522,35 +2522,35 @@ import json, sys, pathlib, subprocess
 source = pathlib.Path(sys.argv[1])
 mode = sys.argv[2]
 for line in sys.stdin:
-req = json.loads(line)
-if 'id' not in req: continue
-method = req.get('method')
-result = {}
-if method == 'initialize': result = {'protocolVersion':1, 'agentCapabilities':{}, 'authMethods':[]}
-if method == 'session/new':
-    reviewed = pathlib.Path(req['params']['cwd'])
-    result = {'sessionId':'review'}
-if method == 'session/prompt':
-    with open(pathlib.Path(__file__).with_name('prompts.log'), 'a') as log: log.write('prompt\n')
-    if mode == 'review':
-        # The immutable ref and incomplete reservation must exist before prompt dispatch.
-        records = json.loads((source / '.git/a2a-bridge/review-history.json').read_text())
-        record = records[-1]
-        remote = pathlib.Path(sys.argv[3])
-        published = subprocess.check_output(['git', '-C', str(remote), 'rev-parse', record['reference']], text=True).strip()
-        assert published == record['reviewed_sha'] and record['status'] == 'incomplete'
-        link = reviewed / 'internal-link'
-        assert link.is_symlink() and link.readlink() == pathlib.Path('work')
-        assert link.read_text() == (reviewed / 'work').read_text()
-        # Synchronized edit/read/restore: an original-checkout reader would see the wrong bytes.
-        original = (source / 'work').read_text()
-        (source / 'work').write_text('transient editor change')
-        observed = (reviewed / 'work').read_text()
-        (source / 'work').write_text(original)
-        assert reviewed != source and observed == original
-    print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'review','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'VERDICT: APPROVE\nSUMMARY: standalone review'}}}}), flush=True)
-    result = {'stopReason':'end_turn'}
-print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
+    req = json.loads(line)
+    if 'id' not in req: continue
+    method = req.get('method')
+    result = {}
+    if method == 'initialize': result = {'protocolVersion':1, 'agentCapabilities':{}, 'authMethods':[]}
+    if method == 'session/new':
+        reviewed = pathlib.Path(req['params']['cwd'])
+        result = {'sessionId':'review'}
+    if method == 'session/prompt':
+        with open(pathlib.Path(__file__).with_name('prompts.log'), 'a') as log: log.write('prompt\n')
+        if mode == 'review':
+            # The immutable ref and incomplete reservation must exist before prompt dispatch.
+            records = json.loads((source / '.git/a2a-bridge/review-history.json').read_text())
+            record = records[-1]
+            remote = pathlib.Path(sys.argv[3])
+            published = subprocess.check_output(['git', '-C', str(remote), 'rev-parse', record['reference']], text=True).strip()
+            assert published == record['reviewed_sha'] and record['status'] == 'incomplete'
+            link = reviewed / 'internal-link'
+            assert link.is_symlink() and link.readlink() == pathlib.Path('work')
+            assert link.read_text() == (reviewed / 'work').read_text()
+            # Synchronized edit/read/restore: an original-checkout reader would see the wrong bytes.
+            original = (source / 'work').read_text()
+            (source / 'work').write_text('transient editor change')
+            observed = (reviewed / 'work').read_text()
+            (source / 'work').write_text(original)
+            assert reviewed != source and observed == original
+        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'review','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'VERDICT: APPROVE\nSUMMARY: standalone review'}}}}), flush=True)
+        result = {'stopReason':'end_turn'}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}), flush=True)
 "#).unwrap();
     let launch_clone = root.path().join("launch-clone");
     custody_git(
@@ -2627,10 +2627,10 @@ path = "{}"
         if out.is_none() {
             // Launch from clean clone A; every reviewer is configured for different clone B.
             let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "cli_tests::review_history_workflow_without_checkpoint_or_out_archives_exact_revision", "--nocapture"])
-                .current_dir(&launch_clone)
-                .env("A2A_TEST_REVIEW_ARGS", serde_json::to_string(&command).unwrap())
-                .output().unwrap();
+                    .args(["--exact", "cli_tests::review_history_workflow_without_checkpoint_or_out_archives_exact_revision", "--nocapture"])
+                    .current_dir(&launch_clone)
+                    .env("A2A_TEST_REVIEW_ARGS", serde_json::to_string(&command).unwrap())
+                    .output().unwrap();
             assert!(
                 result.status.success(),
                 "{}\n{}",
@@ -2978,8 +2978,8 @@ fn clone_entry_fixture(
     implement_resume::record_container_run(&clone, "prior-process-run").unwrap();
     let runtime = root.path().join("runtime");
     std::fs::write(
-        &runtime,
-        r#"#!/bin/sh
+            &runtime,
+            r#"#!/bin/sh
 [ "$#" -eq 0 ] && exit 0
 printf '%s\n' "$*" >> "$(dirname "$0")/runtime-log"
 [ "$1" = ps ] || exit 9
@@ -2990,18 +2990,18 @@ case "$*" in *label=a2a.owner=*) exit 0;; esac
 state="$(cat "$(dirname "$0")/container-state")"
 case "$state" in
   present)
-label="$(cat "$(dirname "$0")/canonical-label")"
-for arg in "$@"; do
-  if [ "$arg" = "$label" ]; then echo surviving-container; break; fi
-done ;;
+    label="$(cat "$(dirname "$0")/canonical-label")"
+    for arg in "$@"; do
+      if [ "$arg" = "$label" ]; then echo surviving-container; break; fi
+    done ;;
   recorded) case "$*" in *label=a2a.run=prior-process-run*) echo surviving-container;; esac ;;
   unavailable) exit 7 ;;
   absent) ;;
   *) exit 8 ;;
 esac
 "#,
-    )
-    .unwrap();
+        )
+        .unwrap();
     std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
     warm_up_script(&runtime);
     std::fs::write(root.path().join("container-state"), state).unwrap();
@@ -3013,9 +3013,9 @@ esac
     std::fs::write(clone.join(".git/A2A_TASK.md"), "fixture task").unwrap();
     let config = root.path().join("config.toml");
     std::fs::write(&config, format!(
-        "default='writer'\nallowed_cwd_root='{}'\n[[agents]]\nid='writer'\nkind='container_rw'\ncmd='codex-acp'\n[agents.sandbox]\nruntime='{}'\nimage='fake'\nmount='{}'\naccess='rw'\negress='open'\n[server]\n[implement]\nclone_config_guard={}\n[evidence]\npath='{}'\n",
-        root.path().display(), runtime.display(), root.path().display(), !opt_out, root.path().join("evidence").display(),
-    )).unwrap();
+            "default='writer'\nallowed_cwd_root='{}'\n[[agents]]\nid='writer'\nkind='container_rw'\ncmd='codex-acp'\n[agents.sandbox]\nruntime='{}'\nimage='fake'\nmount='{}'\naccess='rw'\negress='open'\n[server]\n[implement]\nclone_config_guard={}\n[evidence]\npath='{}'\n",
+            root.path().display(), runtime.display(), root.path().display(), !opt_out, root.path().join("evidence").display(),
+        )).unwrap();
     (root, source, clone, config)
 }
 
@@ -3303,9 +3303,9 @@ if [ "$1" = clone ]; then
   mv "$A2A_TEST_BARRIER/clone-dest.tmp" "$A2A_TEST_BARRIER/clone-dest"
   remaining=1000
   while [ ! -f "$A2A_TEST_BARRIER/continue" ]; do
-[ "$remaining" -gt 0 ] || exit 98
-remaining=$((remaining - 1))
-sleep 0.01
+    [ "$remaining" -gt 0 ] || exit 98
+    remaining=$((remaining - 1))
+    sleep 0.01
   done
   [ "$A2A_TEST_FAIL_CLONE" = true ] && exit 99
 fi
@@ -3453,24 +3453,24 @@ root="$(dirname "$0")"
 case "$1" in
 ps)
   case "$*" in
-*label=a2a.run=settlement-probe*)
-  touch "$root/cleanup-started"
-  remaining=1000
-  while [ ! -f "$root/cleanup-continue" ]; do
-    [ "$remaining" -gt 0 ] || exit 98
-    remaining=$((remaining - 1))
-    sleep 0.01
-  done
-  echo pending-container
-  ;;
-*label=a2a.cwd=*)
-  case "$A2A_TEST_ADMISSION_FAILURE" in
-    runtime) exit 7 ;;
-    survivor) echo surviving-writer ;;
-    config) ;;
-    *) exit 99 ;;
-  esac
-  ;;
+    *label=a2a.run=settlement-probe*)
+      touch "$root/cleanup-started"
+      remaining=1000
+      while [ ! -f "$root/cleanup-continue" ]; do
+        [ "$remaining" -gt 0 ] || exit 98
+        remaining=$((remaining - 1))
+        sleep 0.01
+      done
+      echo pending-container
+      ;;
+    *label=a2a.cwd=*)
+      case "$A2A_TEST_ADMISSION_FAILURE" in
+        runtime) exit 7 ;;
+        survivor) echo surviving-writer ;;
+        config) ;;
+        *) exit 99 ;;
+      esac
+      ;;
   esac
   ;;
 rm)
@@ -3945,9 +3945,9 @@ esac
 async fn terminal_orchestration_covers_phases_and_settles_despite_publication_failures() {
     if std::env::var_os("A2A_TEST_TERMINAL_MATRIX_CHILD").is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "cli_tests::terminal_orchestration_covers_phases_and_settles_despite_publication_failures", "--nocapture"])
-            .env("A2A_TEST_TERMINAL_MATRIX_CHILD", "1")
-            .output().unwrap();
+                .args(["--exact", "cli_tests::terminal_orchestration_covers_phases_and_settles_despite_publication_failures", "--nocapture"])
+                .env("A2A_TEST_TERMINAL_MATRIX_CHILD", "1")
+                .output().unwrap();
         assert!(
             output.status.success(),
             "{} {}",
@@ -4504,8 +4504,8 @@ async fn review_preparation_refuses_poisoned_config_before_sizing_slice_or_dispa
         let dir = tempfile::tempdir().unwrap();
         let trace = dir.path().join("git-trace");
         let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "cli_tests::review_preparation_refuses_poisoned_config_before_sizing_slice_or_dispatch", "--nocapture"])
-            .env(TRACE_ENV, &trace).env("GIT_TRACE", &trace).output().unwrap();
+                .args(["--exact", "cli_tests::review_preparation_refuses_poisoned_config_before_sizing_slice_or_dispatch", "--nocapture"])
+                .env(TRACE_ENV, &trace).env("GIT_TRACE", &trace).output().unwrap();
         assert!(
             out.status.success(),
             "{}",
@@ -4811,7 +4811,7 @@ async fn r2f0b_each_warm_fix_turn_gets_its_own_bounded_local_scope() {
             ActivityKind::Activity,
         ],
         "a later smaller real advance in a fresh provider turn is meaningful progress; \
-         a duplicate within the same turn stays activity"
+             a duplicate within the same turn stays activity"
     );
     let tally = telemetry.recorder().tally().expect("attempt-global tally");
     assert!(!tally.overflowed);
@@ -7318,9 +7318,9 @@ fn run_workflow_harvest_audit_store_does_not_reopen_rejected_configured_store() 
         let mut statement = connection
             .prepare(
                 "SELECT type, name, COALESCE(sql, '')
-                 FROM sqlite_schema
-                 WHERE name NOT GLOB 'sqlite_*'
-                 ORDER BY type COLLATE BINARY, name COLLATE BINARY",
+                     FROM sqlite_schema
+                     WHERE name NOT GLOB 'sqlite_*'
+                     ORDER BY type COLLATE BINARY, name COLLATE BINARY",
             )
             .unwrap();
         statement
@@ -7337,11 +7337,11 @@ fn run_workflow_harvest_audit_store_does_not_reopen_rejected_configured_store() 
     connection
         .execute_batch(
             "DROP TABLE task_attempt_locators;
-             DROP TABLE attempt_identities;
-             DROP TABLE workflow_attempt_summaries;
-             DROP TABLE workflow_history_attachment;
-             DROP TABLE workflow_history_rewrite_reserve;
-             ALTER TABLE sessions DROP COLUMN session_id;",
+                 DROP TABLE attempt_identities;
+                 DROP TABLE workflow_attempt_summaries;
+                 DROP TABLE workflow_history_attachment;
+                 DROP TABLE workflow_history_rewrite_reserve;
+                 ALTER TABLE sessions DROP COLUMN session_id;",
         )
         .unwrap();
     drop(connection);
@@ -7519,8 +7519,8 @@ fn prompt_list_sorts_ids_no_file_io() {
     std::fs::write(
         &cfg,
         "default=\"codex\"\n[[agents]]\nid=\"codex\"\ncmd=\"codex-acp\"\n\
-        [[prompts]]\nid=\"zeta\"\nfile=\"missing.md\"\ndescription=\"z\"\n\
-        [[prompts]]\nid=\"alpha\"\ntext=\"hi\"\n[server]\naddr=\"127.0.0.1:8080\"\n",
+            [[prompts]]\nid=\"zeta\"\nfile=\"missing.md\"\ndescription=\"z\"\n\
+            [[prompts]]\nid=\"alpha\"\ntext=\"hi\"\n[server]\naddr=\"127.0.0.1:8080\"\n",
     )
     .unwrap();
     let out = super::prompt_list_lines(&cfg).unwrap();
@@ -7541,8 +7541,8 @@ fn prompt_show_resolves_one_and_errors_on_unknown() {
     std::fs::write(
         &cfg,
         "default=\"codex\"\n[[agents]]\nid=\"codex\"\ncmd=\"codex-acp\"\n\
-        [[prompts]]\nid=\"rev\"\nfile=\"r.md\"\n[[prompts]]\nid=\"s\"\ntext=\"hi\"\n\
-        [server]\naddr=\"127.0.0.1:8080\"\n",
+            [[prompts]]\nid=\"rev\"\nfile=\"r.md\"\n[[prompts]]\nid=\"s\"\ntext=\"hi\"\n\
+            [server]\naddr=\"127.0.0.1:8080\"\n",
     )
     .unwrap();
     assert_eq!(
@@ -7990,7 +7990,7 @@ async fn a_local_workflow_registers_under_its_execution_id_and_beats_in_detail()
     assert_eq!(
         lines,
         "[heartbeat] elapsed=1m00s turns=1 agent=codex last_activity=55s \
-         open_tool=\"cargo test\" tool_kind=execute tool_age=55s silence=off\n"
+             open_tool=\"cargo test\" tool_kind=execute tool_age=55s silence=off\n"
     );
 }
 
@@ -9309,6 +9309,17 @@ fn build_session_rpc_covers_subcommands_and_validation() {
     let (m, p) = super::build_session_rpc(&args(&["status", "ctx-1"])).expect("status");
     assert_eq!(m, "SessionStatus");
     assert_eq!(p, serde_json::json!({ "contextId": "ctx-1" }));
+
+    for (sub, expected_method) in [
+        ("handoff-preview", "SessionHandoffPreview"),
+        ("release", "SessionRelease"),
+        ("cancel", "SessionCancel"),
+        ("compact", "SessionCompact"),
+    ] {
+        let (m, p) = super::build_session_rpc(&args(&[sub, "ctx-1"])).expect(sub);
+        assert_eq!(m, expected_method);
+        assert_eq!(p, serde_json::json!({ "contextId": "ctx-1" }));
+    }
 
     let (m, p) = super::build_session_rpc(&args(&["clear", "ctx-2"])).expect("clear");
     assert_eq!(m, "SessionClear");

@@ -3427,7 +3427,7 @@ async fn preflight_metadata_failure_cannot_leave_configured_state_behind() {
     let failure = first.expect_err("the injected metadata fault must fail preflight");
     assert!(
         matches!(&failure, PreflightFailure::Hard { message, .. }
-            if message.contains("injected preflight metadata fault")),
+                if message.contains("injected preflight metadata fault")),
         "unexpected failure: {failure:?}"
     );
     // Fallible turn metadata must be constructed before ANY backend
@@ -6279,9 +6279,9 @@ async fn fan_in_synth_receives_both_reviews_and_input() {
         })
         .collect::<Vec<_>>();
     assert_eq!(
-        order.join("|"),
-        "start:codex|start:claude|finish:claude|finish:codex|start:synth|finish:synth|cleanup|terminal"
-    );
+            order.join("|"),
+            "start:codex|start:claude|finish:claude|finish:codex|start:synth|finish:synth|cleanup|terminal"
+        );
     let last = evs.last().unwrap().as_ref().unwrap();
     assert!(
         matches!(last, WorkflowEvent::Terminal { outcome: WorkflowOutcome::Completed, output } if output == "FINAL")
@@ -7218,7 +7218,7 @@ async fn failed_fan_out_leg_marker_reaches_synth_and_run_completes() {
     ));
     // a NodeFinished{ok:false} was emitted for codex
     assert!(evs.iter().any(|e| matches!(e.as_ref().unwrap(),
-        WorkflowEvent::NodeFinished { node, ok: false, .. } if node.as_str() == "codex")));
+            WorkflowEvent::NodeFinished { node, ok: false, .. } if node.as_str() == "codex")));
     // the EXACT failure marker reached synth's prompt
     let p = &synth_rec.prompts.lock().unwrap()[0];
     assert!(
@@ -9333,7 +9333,7 @@ async fn a_completed_node_is_settled_not_healthy_when_a_later_node_fails() {
         settlements.iter().all(|(_, outcome)| *outcome
             == WorkflowCheckoutOutcomeV1::NotHealthy(CheckoutPreservationReasonV1::NodeFailure)),
         "every materialized checkout preserves, including the node that completed earlier: \
-         {settlements:?}"
+             {settlements:?}"
     );
     let (completed, _) = settlements
         .iter()
@@ -9619,20 +9619,20 @@ mod slice4h2_mux {
         .with_frozen_run_spec(spec.clone(), None)
         .unwrap();
         WorkflowExecutor::new(Arc::new(SettlementRegistry { backend }))
-            .run_with_diagnostic_context(
-                Arc::new(spec.graph.clone()),
-                "input".into(),
-                "slice4i-terminalization".into(),
-                cancel,
-                context,
-            )
-            .inspect(move |event| {
-                if matches!(event, Ok(WorkflowEvent::NodeFinished { node, .. }) if node.as_str() == "codex") {
-                    finished.fail_gate.notify_one();
-                }
-            })
-            .collect()
-            .await
+                .run_with_diagnostic_context(
+                    Arc::new(spec.graph.clone()),
+                    "input".into(),
+                    "slice4i-terminalization".into(),
+                    cancel,
+                    context,
+                )
+                .inspect(move |event| {
+                    if matches!(event, Ok(WorkflowEvent::NodeFinished { node, .. }) if node.as_str() == "codex") {
+                        finished.fail_gate.notify_one();
+                    }
+                })
+                .collect()
+                .await
     }
 
     async fn collect_scheduler(
@@ -10076,7 +10076,7 @@ mod slice4h2_mux {
             }
             assert_eq!(errors.last(), Some(&&BridgeError::StoreFailure));
             assert!(!events.iter().any(|event| matches!(event,
-                Ok(WorkflowEvent::NodeStarted { node, .. }) if node.as_str() == "synth")));
+                    Ok(WorkflowEvent::NodeStarted { node, .. }) if node.as_str() == "synth")));
         }
     }
 
@@ -10322,10 +10322,10 @@ mod slice4h2_mux {
             tokio::time::advance(std::time::Duration::from_millis(1)).await;
             let events = soon(task).await.unwrap();
             assert_eq!(
-                harness.flight.lock().unwrap().as_ref().unwrap().1,
-                !fail_transfer,
-                "cleanup transfer must be confirmed iff transfer succeeded (fail_transfer={fail_transfer})"
-            );
+                    harness.flight.lock().unwrap().as_ref().unwrap().1,
+                    !fail_transfer,
+                    "cleanup transfer must be confirmed iff transfer succeeded (fail_transfer={fail_transfer})"
+                );
             assert!(
                 matches!(events.last(), Some(Err(BridgeError::StoreFailure))),
                 "primary StoreFailure must be emitted: {events:?}"
@@ -10812,9 +10812,9 @@ mod slice4h2_mux {
                 "beta must terminalize after confirmed transfer before checkout settlement"
             );
             assert!(
-                backend.alpha_still_pending_at_settle.load(Ordering::SeqCst),
-                "alpha (transfer refused) must remain pending/unterminalized during checkout settlement"
-            );
+                    backend.alpha_still_pending_at_settle.load(Ordering::SeqCst),
+                    "alpha (transfer refused) must remain pending/unterminalized during checkout settlement"
+                );
             assert!(
                 backend.beta_guard_live_at_settle.load(Ordering::SeqCst),
                 "beta's confirmed transfer must be live during checkout settlement"

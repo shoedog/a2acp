@@ -1781,12 +1781,12 @@ async fn sqlite_harvest_ddl_enforces_foreign_key_and_attempt_uniqueness() {
     let fk_err = conn
         .execute(
             "INSERT INTO harvest_sanitization_decisions_v1(
-                audit_id, mode, decision, reason, node_id, producer_id, issuer_id,
-                raw_body_sha256, effective_body_sha256, raw_len_bytes,
-                effective_len_bytes, cut_byte_offset, provenance_sha256,
-                suspicious_threshold_percent, created_at_ms
-             ) VALUES('apc1_orphan', 'off', 'kept_off', NULL, 'node-a', 'p', NULL,
-                      zeroblob(32), zeroblob(32), 1, 1, NULL, zeroblob(32), 90, 55)",
+                    audit_id, mode, decision, reason, node_id, producer_id, issuer_id,
+                    raw_body_sha256, effective_body_sha256, raw_len_bytes,
+                    effective_len_bytes, cut_byte_offset, provenance_sha256,
+                    suspicious_threshold_percent, created_at_ms
+                 ) VALUES('apc1_orphan', 'off', 'kept_off', NULL, 'node-a', 'p', NULL,
+                          zeroblob(32), zeroblob(32), 1, 1, NULL, zeroblob(32), 90, 55)",
             [],
         )
         .unwrap_err();
@@ -1800,11 +1800,11 @@ async fn sqlite_harvest_ddl_enforces_foreign_key_and_attempt_uniqueness() {
     let unique_err = conn
         .execute(
             "INSERT INTO harvest_raw_records_v1(
-                audit_id, task_id, run_id, node_id, attempt_id, turn_id, backend_id,
-                producer_id, declared_capability_json, raw_body, raw_len_bytes,
-                raw_body_sha256, prefix_attestation_json, provenance_sha256, created_at_ms
-             ) VALUES('apc1_ddl_dup', 'task-ddl', 'run-ddl', 'node-a', 0, 'turn-ddl',
-                      'codex', 'p', '{}', 'body', 4, zeroblob(32), '{}', zeroblob(32), 55)",
+                    audit_id, task_id, run_id, node_id, attempt_id, turn_id, backend_id,
+                    producer_id, declared_capability_json, raw_body, raw_len_bytes,
+                    raw_body_sha256, prefix_attestation_json, provenance_sha256, created_at_ms
+                 ) VALUES('apc1_ddl_dup', 'task-ddl', 'run-ddl', 'node-a', 0, 'turn-ddl',
+                          'codex', 'p', '{}', 'body', 4, zeroblob(32), '{}', zeroblob(32), 55)",
             [],
         )
         .unwrap_err();
@@ -2456,59 +2456,59 @@ async fn sqlite_legacy_migration_is_ddl_only() {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
             "CREATE TABLE tasks (
-                id TEXT PRIMARY KEY,
-                workflow TEXT NOT NULL,
-                status TEXT NOT NULL,
-                result TEXT,
-                error TEXT,
-                created_ms INTEGER NOT NULL,
-                updated_ms INTEGER NOT NULL,
-                input TEXT NOT NULL DEFAULT '',
-                workflow_spec_json TEXT,
-                resume_attempts INTEGER NOT NULL DEFAULT 0,
-                session_cwd TEXT,
-                last_event_seq INTEGER NOT NULL DEFAULT 0,
-                terminal_seq INTEGER,
-                journal_complete_from_birth INTEGER NOT NULL DEFAULT 0,
-                batch_id TEXT,
-                item_id TEXT
-            );
-            CREATE TABLE turn_log (
-                turn_id TEXT PRIMARY KEY,
-                session_id TEXT NOT NULL,
-                task_id TEXT,
-                workflow TEXT,
-                node TEXT,
-                attempt INTEGER NOT NULL,
-                agent TEXT NOT NULL,
-                model TEXT,
-                effort TEXT,
-                mode TEXT,
-                prompt_id TEXT,
-                started_ms INTEGER,
-                completed_ms INTEGER,
-                latency_ms INTEGER,
-                ttft_ms INTEGER,
-                outcome TEXT,
-                failure_class TEXT,
-                input_tokens INTEGER,
-                output_tokens INTEGER,
-                thought_tokens INTEGER,
-                cached_read_tokens INTEGER,
-                cached_write_tokens INTEGER,
-                cost_amount REAL,
-                cost_currency TEXT,
-                traceparent TEXT
-            );
-            INSERT INTO tasks(id, workflow, status, created_ms, updated_ms, input)
-            VALUES('task-legacy', 'code-review', 'completed', 1, 2, 'input');
-            INSERT INTO turn_log(
-                turn_id, session_id, task_id, workflow, node, attempt, agent,
-                completed_ms, outcome, input_tokens, output_tokens, cost_amount, cost_currency
-            ) VALUES(
-                'turn-legacy', 'ctx-legacy', 'task-legacy', 'code-review', 'reviewer', 0,
-                'codex', 3, 'success', 5, 7, 0.42, 'USD'
-            );",
+                    id TEXT PRIMARY KEY,
+                    workflow TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    result TEXT,
+                    error TEXT,
+                    created_ms INTEGER NOT NULL,
+                    updated_ms INTEGER NOT NULL,
+                    input TEXT NOT NULL DEFAULT '',
+                    workflow_spec_json TEXT,
+                    resume_attempts INTEGER NOT NULL DEFAULT 0,
+                    session_cwd TEXT,
+                    last_event_seq INTEGER NOT NULL DEFAULT 0,
+                    terminal_seq INTEGER,
+                    journal_complete_from_birth INTEGER NOT NULL DEFAULT 0,
+                    batch_id TEXT,
+                    item_id TEXT
+                );
+                CREATE TABLE turn_log (
+                    turn_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    task_id TEXT,
+                    workflow TEXT,
+                    node TEXT,
+                    attempt INTEGER NOT NULL,
+                    agent TEXT NOT NULL,
+                    model TEXT,
+                    effort TEXT,
+                    mode TEXT,
+                    prompt_id TEXT,
+                    started_ms INTEGER,
+                    completed_ms INTEGER,
+                    latency_ms INTEGER,
+                    ttft_ms INTEGER,
+                    outcome TEXT,
+                    failure_class TEXT,
+                    input_tokens INTEGER,
+                    output_tokens INTEGER,
+                    thought_tokens INTEGER,
+                    cached_read_tokens INTEGER,
+                    cached_write_tokens INTEGER,
+                    cost_amount REAL,
+                    cost_currency TEXT,
+                    traceparent TEXT
+                );
+                INSERT INTO tasks(id, workflow, status, created_ms, updated_ms, input)
+                VALUES('task-legacy', 'code-review', 'completed', 1, 2, 'input');
+                INSERT INTO turn_log(
+                    turn_id, session_id, task_id, workflow, node, attempt, agent,
+                    completed_ms, outcome, input_tokens, output_tokens, cost_amount, cost_currency
+                ) VALUES(
+                    'turn-legacy', 'ctx-legacy', 'task-legacy', 'code-review', 'reviewer', 0,
+                    'codex', 3, 'success', 5, 7, 0.42, 'USD'
+                );",
         )
         .unwrap();
     }
@@ -2526,8 +2526,8 @@ async fn sqlite_legacy_migration_is_ddl_only() {
     let turn: LegacyTurnColumns = conn
         .query_row(
             "SELECT usage_finalized_ms, usage_finalization_kind, input_tokens, output_tokens,
-                    cost_amount, cost_currency, task_id
-             FROM turn_log WHERE turn_id='turn-legacy'",
+                        cost_amount, cost_currency, task_id
+                 FROM turn_log WHERE turn_id='turn-legacy'",
             [],
             |row| {
                 Ok((
@@ -2983,9 +2983,9 @@ async fn workflow_candidate_accounting_integrity_before_preparation() {
             let mut conflicting = progress.clone();
             conflicting.visits[0].owner.attempt_id = AttemptId::mint().unwrap();
             store.conn.lock().unwrap().execute(
-                "UPDATE task_candidate_progress_v1 SET progress_json=?3 WHERE task_id=?1 AND node_id=?2",
-                rusqlite::params![task.as_str(), node.as_str(), serde_json::to_string(&conflicting).unwrap()],
-            ).unwrap();
+                    "UPDATE task_candidate_progress_v1 SET progress_json=?3 WHERE task_id=?1 AND node_id=?2",
+                    rusqlite::params![task.as_str(), node.as_str(), serde_json::to_string(&conflicting).unwrap()],
+                ).unwrap();
         }
         drop(store);
         store = SqliteStore::open(&_dir.path().join("progress.db")).unwrap();
@@ -3061,14 +3061,14 @@ fn candidate_completed(
 fn candidate_publication_bytes(store: &SqliteStore, task: &TaskId) -> Vec<String> {
     let conn = store.conn.lock().unwrap();
     ["SELECT json_array(last_event_seq,last_artifact_ms,policy_trigger_json) FROM tasks WHERE id=?1",
-     "SELECT progress_json FROM task_candidate_progress_v1 WHERE task_id=?1 ORDER BY node_id",
-     "SELECT json_array(node_id,output,ok,ts,seq,usage_json,terminal_json,policy_trigger_json) FROM task_node_checkpoints WHERE task_id=?1 ORDER BY node_id",
-     "SELECT event_json FROM task_journal WHERE task_id=?1 ORDER BY seq",
-     "SELECT json_array(node_id,seq,ts) FROM task_node_starts WHERE task_id=?1 ORDER BY node_id"]
-        .into_iter().flat_map(|sql| {
-            conn.prepare(sql).unwrap().query_map([task.as_str()], |r| r.get::<_, String>(0))
-                .unwrap().map(Result::unwrap).collect::<Vec<_>>()
-        }).collect()
+         "SELECT progress_json FROM task_candidate_progress_v1 WHERE task_id=?1 ORDER BY node_id",
+         "SELECT json_array(node_id,output,ok,ts,seq,usage_json,terminal_json,policy_trigger_json) FROM task_node_checkpoints WHERE task_id=?1 ORDER BY node_id",
+         "SELECT event_json FROM task_journal WHERE task_id=?1 ORDER BY seq",
+         "SELECT json_array(node_id,seq,ts) FROM task_node_starts WHERE task_id=?1 ORDER BY node_id"]
+            .into_iter().flat_map(|sql| {
+                conn.prepare(sql).unwrap().query_map([task.as_str()], |r| r.get::<_, String>(0))
+                    .unwrap().map(Result::unwrap).collect::<Vec<_>>()
+            }).collect()
 }
 
 #[tokio::test]
@@ -3145,15 +3145,15 @@ async fn candidate_structured_reopen_and_exact_replay() {
         assert_eq!(event.operation_id, operation);
         assert!(
             matches!(&event.kind, bridge_core::orch::OrchEventKind::NodeFinished {
-            node: n, output: text, ok, usage, terminal_json, policy_trigger_json,
-        } if n == node.as_str() && text == &output.output && *ok == output.ok && usage == &output.usage
-            && terminal_json.as_deref() == Some(terminal.as_str()) && policy_trigger_json == &policy)
+                node: n, output: text, ok, usage, terminal_json, policy_trigger_json,
+            } if n == node.as_str() && text == &output.output && *ok == output.ok && usage == &output.usage
+                && terminal_json.as_deref() == Some(terminal.as_str()) && policy_trigger_json == &policy)
         );
         {
             let conn = store.conn.lock().unwrap();
             let (checkpoint_terminal, checkpoint_trigger, seq): (String, Option<String>, i64) = conn.query_row(
-            "SELECT terminal_json,policy_trigger_json,seq FROM task_node_checkpoints WHERE task_id=?1", [task.as_str()],
-            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+                "SELECT terminal_json,policy_trigger_json,seq FROM task_node_checkpoints WHERE task_id=?1", [task.as_str()],
+                |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
             assert_eq!(
                 (checkpoint_terminal, checkpoint_trigger, seq),
                 (terminal.clone(), policy.clone(), event.seq)
@@ -3292,8 +3292,8 @@ async fn candidate_structured_transaction_failure_rolls_back() {
             .unwrap();
         let original = candidate_publication_bytes(&store, &task);
         store.conn.lock().unwrap().execute_batch(&format!(
-            "CREATE TRIGGER fail_structured {fault} BEGIN SELECT RAISE(ABORT,'publication fault'); END;"
-        )).unwrap();
+                "CREATE TRIGGER fail_structured {fault} BEGIN SELECT RAISE(ABORT,'publication fault'); END;"
+            )).unwrap();
         assert!(
             store
                 .complete_candidate_v2(
@@ -3551,13 +3551,13 @@ async fn workflow_candidate_completion_reconciles_checkpoint() {
         store = SqliteStore::open(&dir.path().join("progress.db")).unwrap();
         assert!(store.candidate_progress_v1(&task, &node).await.is_err());
         store.conn.lock().unwrap().execute(
-            "UPDATE task_node_checkpoints SET output='quota',ok=0,usage_json=NULL WHERE task_id=?1", [task.as_str()],
-        ).unwrap();
+                "UPDATE task_node_checkpoints SET output='quota',ok=0,usage_json=NULL WHERE task_id=?1", [task.as_str()],
+            ).unwrap();
     }
     store.conn.lock().unwrap().execute(
-        "UPDATE task_candidate_progress_v1 SET progress_json=?3 WHERE task_id=?1 AND node_id=?2",
-        rusqlite::params![task.as_str(), node.as_str(), serde_json::to_string(&progress).unwrap()],
-    ).unwrap();
+            "UPDATE task_candidate_progress_v1 SET progress_json=?3 WHERE task_id=?1 AND node_id=?2",
+            rusqlite::params![task.as_str(), node.as_str(), serde_json::to_string(&progress).unwrap()],
+        ).unwrap();
     drop(store);
     let store = SqliteStore::open(&dir.path().join("progress.db")).unwrap();
     assert!(
@@ -4206,27 +4206,27 @@ async fn migration_on_old_schema_db_with_cascade_and_fk() {
         // insert one row — exercises the ALTER-add-seq-on-a-populated-table path.
         c.execute_batch(
             "CREATE TABLE tasks(id TEXT PRIMARY KEY, workflow TEXT NOT NULL, \
-             status TEXT NOT NULL, result TEXT, error TEXT, \
-             created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL);
-             CREATE TABLE task_node_checkpoints(
-                 task_id TEXT NOT NULL, node_id TEXT NOT NULL,
-                 output TEXT NOT NULL, ok INTEGER NOT NULL, ts INTEGER NOT NULL,
-                 PRIMARY KEY(task_id, node_id),
-                 FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
-             );",
+                 status TEXT NOT NULL, result TEXT, error TEXT, \
+                 created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL);
+                 CREATE TABLE task_node_checkpoints(
+                     task_id TEXT NOT NULL, node_id TEXT NOT NULL,
+                     output TEXT NOT NULL, ok INTEGER NOT NULL, ts INTEGER NOT NULL,
+                     PRIMARY KEY(task_id, node_id),
+                     FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+                 );",
         )
         .unwrap();
         c.execute(
-            "INSERT INTO tasks(id,workflow,status,created_ms,updated_ms) VALUES('old','wf','working',1,1)",
-            [],
-        )
-        .unwrap();
+                "INSERT INTO tasks(id,workflow,status,created_ms,updated_ms) VALUES('old','wf','working',1,1)",
+                [],
+            )
+            .unwrap();
         // Insert a legacy checkpoint row (no seq column).
         c.execute(
-            "INSERT INTO task_node_checkpoints(task_id,node_id,output,ok,ts) VALUES('old','n','o',1,2)",
-            [],
-        )
-        .unwrap();
+                "INSERT INTO task_node_checkpoints(task_id,node_id,output,ok,ts) VALUES('old','n','o',1,2)",
+                [],
+            )
+            .unwrap();
     }
     // First reopen: migrates — adds tasks columns (last_event_seq, terminal_seq, etc.),
     // adds seq to task_node_checkpoints, creates task_node_starts.
@@ -4285,10 +4285,10 @@ async fn migration_on_old_schema_db_with_cascade_and_fk() {
             );
             // task_node_starts must exist.
             let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='task_node_starts'",
-                [],
-                |row| row.get(0),
-            ).unwrap();
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='task_node_starts'",
+                    [],
+                    |row| row.get(0),
+                ).unwrap();
             assert_eq!(count, 1, "task_node_starts table must be created");
         }
         // The pre-existing legacy checkpoint row should appear as seq=0 in the snapshot.
@@ -4348,12 +4348,12 @@ async fn migration_adds_journal_table_and_birth_flag() {
         .unwrap();
     assert_eq!(tbl, 1);
     let col: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM pragma_table_info('tasks') WHERE name='journal_complete_from_birth'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('tasks') WHERE name='journal_complete_from_birth'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
     assert_eq!(col, 1);
 }
 
@@ -4577,9 +4577,9 @@ async fn sqlite_v2_checkpoint_replay_is_exact_and_trigger_commit_is_atomic() {
         .unwrap()
         .query_row(
             "SELECT COUNT(*),
-                    SUM(CASE WHEN policy_trigger_json IS NOT NULL THEN 1 ELSE 0 END),
-                    (SELECT COUNT(*) FROM task_node_starts WHERE task_id=?1)
-             FROM task_node_checkpoints WHERE task_id=?1",
+                        SUM(CASE WHEN policy_trigger_json IS NOT NULL THEN 1 ELSE 0 END),
+                        (SELECT COUNT(*) FROM task_node_starts WHERE task_id=?1)
+                 FROM task_node_checkpoints WHERE task_id=?1",
             rusqlite::params![task.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )

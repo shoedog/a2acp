@@ -936,8 +936,8 @@ fn prepare_owner_gate_live_wal_fixture(
     writer
         .execute_batch(
             "PRAGMA wal_autocheckpoint=0;
-             CREATE TABLE IF NOT EXISTS owner_gate_wal_fixture(value INTEGER NOT NULL);
-             INSERT INTO owner_gate_wal_fixture VALUES(1);",
+                 CREATE TABLE IF NOT EXISTS owner_gate_wal_fixture(value INTEGER NOT NULL);
+                 INSERT INTO owner_gate_wal_fixture VALUES(1);",
         )
         .unwrap();
     let reader = rusqlite::Connection::open(&canonical).unwrap();
@@ -1276,8 +1276,8 @@ fn tagged_platform_wal_crash_process_helper() {
     connection
         .execute_batch(
             "PRAGMA wal_autocheckpoint=0;
-             CREATE TABLE owner_gate_crash_marker(value INTEGER NOT NULL);
-             INSERT INTO owner_gate_crash_marker VALUES(1);",
+                 CREATE TABLE owner_gate_crash_marker(value INTEGER NOT NULL);
+                 INSERT INTO owner_gate_crash_marker VALUES(1);",
         )
         .unwrap();
     unsafe { libc::_exit(17) };
@@ -1367,8 +1367,8 @@ fn run_owner_owned_platform_writable_control() {
         let allocation: (i64, String, String, i64, i64, i64) = connection
             .query_row(
                 "SELECT COUNT(*), allocation_kind, allocation_state,
-                        charged_bytes, slots_used, terminal_rows
-                 FROM workflow_history_allocation WHERE singleton=1",
+                            charged_bytes, slots_used, terminal_rows
+                     FROM workflow_history_allocation WHERE singleton=1",
                 [],
                 |row| {
                     Ok((
@@ -2730,10 +2730,10 @@ fn selected_platform_privilege_process_helper() {
             assert_eq!(metadata.permissions().mode() & 0o777, 0);
             assert!(!anchor.join("first/second").exists());
             assert_eq!(
-                unsafe { libc::umask(0o077) },
-                0o777,
-                "the isolated owner-masking child must retain its semantic umask until exit cleanup"
-            );
+                    unsafe { libc::umask(0o077) },
+                    0o777,
+                    "the isolated owner-masking child must retain its semantic umask until exit cleanup"
+                );
         }
         "wrong-owner-anchor" | "read-only-anchor" => {
             assert!(std::fs::read_dir(&anchor).unwrap().next().is_none());
@@ -3016,7 +3016,7 @@ fn structured_history_node_schema_stores_each_uncapped_node_key_once() {
     let sql: String = conn
         .query_row(
             "SELECT sql FROM sqlite_schema
-             WHERE type='table' AND name='workflow_attempt_node_terminals'",
+                 WHERE type='table' AND name='workflow_attempt_node_terminals'",
             [],
             |row| row.get(0),
         )
@@ -3075,7 +3075,7 @@ fn structured_history_node_schema_stores_each_uncapped_node_key_once() {
     let separately_rooted: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sqlite_schema
-             WHERE type='index' AND tbl_name='workflow_attempt_node_terminals'",
+                 WHERE type='index' AND tbl_name='workflow_attempt_node_terminals'",
             [],
             |row| row.get(0),
         )
@@ -3275,7 +3275,7 @@ async fn configured_v3_roster_rejects_malformed_schema_and_roster() {
         let conn = store.conn.lock().unwrap();
         conn.execute(
             "UPDATE workflow_attempt_summaries
-             SET evidence_schema_version=1 WHERE attempt_id=?1",
+                 SET evidence_schema_version=1 WHERE attempt_id=?1",
             rusqlite::params![v3.reservation.identity.attempt_id.as_str()],
         )
         .unwrap();
@@ -3295,7 +3295,7 @@ async fn configured_v3_roster_rejects_malformed_schema_and_roster() {
         let conn = store.conn.lock().unwrap();
         conn.execute(
             "DELETE FROM workflow_history_mutation_reserve
-             WHERE attempt_id=?1 AND mutation_kind=?2 AND ordinal=?3",
+                 WHERE attempt_id=?1 AND mutation_kind=?2 AND ordinal=?3",
             rusqlite::params![
                 v3.reservation.identity.attempt_id.as_str(),
                 crate::history_accounting::MutationKindV2::CleanupSettlement.code(),
@@ -3327,8 +3327,8 @@ async fn sqlite_structured_history_reservation_and_node_commit_are_atomic() {
         let rows: Vec<(String, i64, i64)> = conn
             .prepare(
                 "SELECT node_id, length(terminal_json), terminal_reserve
-                 FROM workflow_attempt_node_terminals
-                 WHERE attempt_id=?1 ORDER BY node_id",
+                     FROM workflow_attempt_node_terminals
+                     WHERE attempt_id=?1 ORDER BY node_id",
             )
             .unwrap()
             .query_map(rusqlite::params![attempt.as_str()], |row| {
@@ -3819,9 +3819,9 @@ async fn configured_v2_retention_reclaims_migrated_legacy_terminal_without_ticke
         let legacy_state: (i64, i64) = connection
             .query_row(
                 "SELECT evidence_schema_version,
-                        (SELECT COUNT(*) FROM workflow_history_mutation_reserve
-                         WHERE attempt_id=?1)
-                 FROM workflow_attempt_summaries WHERE attempt_id=?1",
+                            (SELECT COUNT(*) FROM workflow_history_mutation_reserve
+                             WHERE attempt_id=?1)
+                     FROM workflow_attempt_summaries WHERE attempt_id=?1",
                 rusqlite::params![legacy_id.as_str()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -3868,8 +3868,8 @@ async fn configured_v2_migrated_legacy_with_structured_sidecar_remains_corruptio
         connection
             .execute(
                 "UPDATE workflow_attempt_summaries
-                 SET structured_reservation_json='{}'
-                 WHERE attempt_id=?1 AND evidence_schema_version=0",
+                     SET structured_reservation_json='{}'
+                     WHERE attempt_id=?1 AND evidence_schema_version=0",
                 rusqlite::params![legacy_id.as_str()],
             )
             .unwrap();
@@ -3943,11 +3943,11 @@ async fn configured_v2_rejects_arbitrary_trigger_name_on_history_root_without_wr
     connection
         .execute_batch(
             "CREATE TABLE unrelated_history_audit(value TEXT NOT NULL);
-             CREATE TRIGGER audit_any_name
-             AFTER DELETE ON workflow_attempt_summaries
-             BEGIN
-                 INSERT INTO unrelated_history_audit(value) VALUES(OLD.attempt_id);
-             END;",
+                 CREATE TRIGGER audit_any_name
+                 AFTER DELETE ON workflow_attempt_summaries
+                 BEGIN
+                     INSERT INTO unrelated_history_audit(value) VALUES(OLD.attempt_id);
+                 END;",
         )
         .unwrap();
     drop(connection);
@@ -3989,9 +3989,9 @@ async fn configured_v2_rejects_outside_child_foreign_key_to_history_root_without
     connection
         .execute_batch(
             "CREATE TABLE unrelated_history_child(
-                 attempt_id TEXT PRIMARY KEY
-                     REFERENCES workflow_attempt_summaries(attempt_id) ON DELETE CASCADE
-             );",
+                     attempt_id TEXT PRIMARY KEY
+                         REFERENCES workflow_attempt_summaries(attempt_id) ON DELETE CASCADE
+                 );",
         )
         .unwrap();
     connection
@@ -4049,10 +4049,10 @@ async fn configured_v2_post_materialization_capacity_reclaims_then_retries() {
     let counts: (i64, i64, i64, i64) = conn
         .query_row(
             "SELECT
-                 (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
-                 (SELECT COUNT(*) FROM workflow_history_mutation_reserve WHERE attempt_id=?1),
-                 (SELECT COUNT(*) FROM attempt_identities WHERE attempt_id=?1),
-                 (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?2)",
+                     (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
+                     (SELECT COUNT(*) FROM workflow_history_mutation_reserve WHERE attempt_id=?1),
+                     (SELECT COUNT(*) FROM attempt_identities WHERE attempt_id=?1),
+                     (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?2)",
             rusqlite::params![old_id.as_str(), replacement_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
@@ -4065,8 +4065,8 @@ async fn configured_v2_post_materialization_capacity_reclaims_then_retries() {
     let reserved_maintenance: (i64, i64) = conn
         .query_row(
             "SELECT COUNT(*), MAX(ordinal)
-             FROM workflow_history_mutation_reserve
-             WHERE attempt_id=?1 AND mutation_kind=?2 AND state=?3",
+                 FROM workflow_history_mutation_reserve
+                 WHERE attempt_id=?1 AND mutation_kind=?2 AND state=?3",
             rusqlite::params![
                 crate::history_accounting::MAINTENANCE_TICKET_OWNER,
                 crate::history_accounting::MutationKindV2::Retention.code(),
@@ -4109,8 +4109,8 @@ async fn configured_v2_refuses_legacy_reservation_without_mutating_authority() {
     let unauthorized_rows: (i64, i64) = conn
         .query_row(
             "SELECT
-                 (SELECT COUNT(*) FROM attempt_identities WHERE attempt_id=?1),
-                 (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1)",
+                     (SELECT COUNT(*) FROM attempt_identities WHERE attempt_id=?1),
+                     (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1)",
             rusqlite::params![legacy.identity.attempt_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -4215,9 +4215,9 @@ fn configured_history_full_auto_vacuum_refuses_before_schema_bytes_change() {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
             "PRAGMA auto_vacuum=FULL;
-             VACUUM;
-             CREATE TABLE unrelated_primary(id INTEGER PRIMARY KEY, payload BLOB);
-             INSERT INTO unrelated_primary(payload) VALUES(zeroblob(8192));",
+                 VACUUM;
+                 CREATE TABLE unrelated_primary(id INTEGER PRIMARY KEY, payload BLOB);
+                 INSERT INTO unrelated_primary(payload) VALUES(zeroblob(8192));",
         )
         .unwrap();
         assert_eq!(
@@ -4237,7 +4237,7 @@ fn configured_history_full_auto_vacuum_refuses_before_schema_bytes_change() {
     let history_tables: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sqlite_schema
-             WHERE type='table' AND name LIKE 'workflow_%'",
+                 WHERE type='table' AND name LIKE 'workflow_%'",
             [],
             |row| row.get(0),
         )
@@ -4345,9 +4345,9 @@ async fn configured_v2_measures_one_mebibyte_node_id_and_excludes_primary_roots(
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
             "PRAGMA page_size=512;
-             VACUUM;
-             CREATE TABLE unrelated_primary(id INTEGER PRIMARY KEY, payload BLOB);
-             INSERT INTO unrelated_primary(payload) VALUES(zeroblob(2097152));",
+                 VACUUM;
+                 CREATE TABLE unrelated_primary(id INTEGER PRIMARY KEY, payload BLOB);
+                 INSERT INTO unrelated_primary(payload) VALUES(zeroblob(2097152));",
         )
         .unwrap();
         assert_eq!(
@@ -4417,7 +4417,7 @@ async fn configured_v2_measures_one_mebibyte_node_id_and_excludes_primary_roots(
     let persisted_node_len: i64 = conn
         .query_row(
             "SELECT length(node_id) FROM workflow_attempt_node_terminals
-             WHERE attempt_id=?1",
+                 WHERE attempt_id=?1",
             rusqlite::params![reservation.reservation.identity.attempt_id.as_str()],
             |row| row.get(0),
         )
@@ -4429,7 +4429,7 @@ async fn configured_v2_measures_one_mebibyte_node_id_and_excludes_primary_roots(
     let unrelated_bytes: i64 = conn
         .query_row(
             "SELECT COALESCE(SUM(pgsize), 0) FROM dbstat('main')
-             WHERE name='unrelated_primary'",
+                 WHERE name='unrelated_primary'",
             [],
             |row| row.get(0),
         )
@@ -4505,10 +4505,10 @@ async fn configured_v2_long_node_capacity_refusal_rolls_back_every_v2_artifact()
     let counts: (i64, i64, i64, i64) = conn
         .query_row(
             "SELECT
-                (SELECT COUNT(*) FROM attempt_identities),
-                (SELECT COUNT(*) FROM workflow_attempt_summaries),
-                (SELECT COUNT(*) FROM workflow_attempt_node_terminals),
-                (SELECT COUNT(*) FROM workflow_history_mutation_reserve)",
+                    (SELECT COUNT(*) FROM attempt_identities),
+                    (SELECT COUNT(*) FROM workflow_attempt_summaries),
+                    (SELECT COUNT(*) FROM workflow_attempt_node_terminals),
+                    (SELECT COUNT(*) FROM workflow_history_mutation_reserve)",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
@@ -4665,43 +4665,43 @@ fn insert_configured_fixture_rows(conn: &rusqlite::Connection, slots: u64) {
     conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
     conn.execute(
         "WITH RECURSIVE fill(n) AS (
-             VALUES(1) UNION ALL SELECT n+1 FROM fill WHERE n<?1
-         )
-         INSERT INTO attempt_identities(
-             attempt_id, execution_id, ordinal, task_id, owner_surface,
-             history_disposition)
-         SELECT printf('attempt-b1-fill-%017d', n),
-                printf('exec-b1-fill-%020d', n), 0, NULL, 'offline', 1
-         FROM fill",
+                 VALUES(1) UNION ALL SELECT n+1 FROM fill WHERE n<?1
+             )
+             INSERT INTO attempt_identities(
+                 attempt_id, execution_id, ordinal, task_id, owner_surface,
+                 history_disposition)
+             SELECT printf('attempt-b1-fill-%017d', n),
+                    printf('exec-b1-fill-%020d', n), 0, NULL, 'offline', 1
+             FROM fill",
         rusqlite::params![slots],
     )
     .unwrap();
     conn.execute(
         "WITH RECURSIVE fill(n) AS (
-             VALUES(1) UNION ALL SELECT n+1 FROM fill WHERE n<?1
-         )
-         INSERT INTO workflow_attempt_summaries(
-             attempt_id, execution_id, ordinal, workflow, task_class, surface,
-             policy, workload_fingerprint, started_ms, status, prompt_acceptance,
-             pinned, charged_bytes, reservation_json)
-         SELECT printf('attempt-b1-fill-%017d', n),
-                printf('exec-b1-fill-%020d', n), 0, 'fixture', 'fixture',
-                'offline', 'r2f0a', 'shape-fixture', 1, 'active',
-                'not_dispatched', 0, 16384, '{}'
-         FROM fill",
+                 VALUES(1) UNION ALL SELECT n+1 FROM fill WHERE n<?1
+             )
+             INSERT INTO workflow_attempt_summaries(
+                 attempt_id, execution_id, ordinal, workflow, task_class, surface,
+                 policy, workload_fingerprint, started_ms, status, prompt_acceptance,
+                 pinned, charged_bytes, reservation_json)
+             SELECT printf('attempt-b1-fill-%017d', n),
+                    printf('exec-b1-fill-%020d', n), 0, 'fixture', 'fixture',
+                    'offline', 'r2f0a', 'shape-fixture', 1, 'active',
+                    'not_dispatched', 0, 16384, '{}'
+             FROM fill",
         rusqlite::params![slots],
     )
     .unwrap();
     conn.execute(
         "INSERT INTO workflow_history_attachment(attempt_id, charged_bytes)
-         SELECT attempt_id, 1024 FROM workflow_attempt_summaries",
+             SELECT attempt_id, 1024 FROM workflow_attempt_summaries",
         [],
     )
     .unwrap();
     conn.execute(
         "UPDATE workflow_history_allocation
-         SET charged_bytes=?1, slots_used=?2, terminal_rows=0
-         WHERE singleton=1",
+             SET charged_bytes=?1, slots_used=?2, terminal_rows=0
+             WHERE singleton=1",
         rusqlite::params![slots * 17_408, slots],
     )
     .unwrap();
@@ -4792,32 +4792,32 @@ fn insert_platform_fixture_rows(conn: &rusqlite::Connection, rows: u64) {
         let mut insert_identity = transaction
             .prepare(
                 "INSERT INTO attempt_identities(
-                     attempt_id, execution_id, ordinal, task_id, owner_surface,
-                     history_disposition)
-                 VALUES(?1, ?2, ?3, ?4, ?5, 1)",
+                         attempt_id, execution_id, ordinal, task_id, owner_surface,
+                         history_disposition)
+                     VALUES(?1, ?2, ?3, ?4, ?5, 1)",
             )
             .unwrap();
         let mut insert_summary = transaction
             .prepare(
                 "INSERT INTO workflow_attempt_summaries(
-                     attempt_id, execution_id, parent_attempt_id, ordinal, task_id,
-                     workflow, task_class, surface, policy, workload_fingerprint,
-                     workload_fingerprint_complete, started_ms, completed_ms, status,
-                     prompt_acceptance, producer_terminal, final_message, process_liveness,
-                     terminal_evidence_capability, terminal_evidence_version,
-                     terminal_evidence_source, terminal_evidence_complete,
-                     telemetry_complete, outcome, degraded, pinned, charged_bytes,
-                     reservation_json, terminal_json, terminal_reserve)
-                 VALUES(
-                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                     'terminal', ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
-                     ?24, ?25, ?26, ?27, ?28, NULL)",
+                         attempt_id, execution_id, parent_attempt_id, ordinal, task_id,
+                         workflow, task_class, surface, policy, workload_fingerprint,
+                         workload_fingerprint_complete, started_ms, completed_ms, status,
+                         prompt_acceptance, producer_terminal, final_message, process_liveness,
+                         terminal_evidence_capability, terminal_evidence_version,
+                         terminal_evidence_source, terminal_evidence_complete,
+                         telemetry_complete, outcome, degraded, pinned, charged_bytes,
+                         reservation_json, terminal_json, terminal_reserve)
+                     VALUES(
+                         ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                         'terminal', ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
+                         ?24, ?25, ?26, ?27, ?28, NULL)",
             )
             .unwrap();
         let mut insert_attachment = transaction
             .prepare(
                 "INSERT INTO workflow_history_attachment(attempt_id, charged_bytes)
-                 VALUES(?1, ?2)",
+                     VALUES(?1, ?2)",
             )
             .unwrap();
         for index in 1..=rows {
@@ -4915,7 +4915,7 @@ fn platform_fixture_snapshot(conn: &rusqlite::Connection) -> PlatformFixtureSnap
         noncanonical_summaries: conn
             .query_row(
                 "SELECT COUNT(*) FROM workflow_attempt_summaries
-                 WHERE charged_bytes<>16384",
+                     WHERE charged_bytes<>16384",
                 [],
                 |row| row.get(0),
             )
@@ -4923,7 +4923,7 @@ fn platform_fixture_snapshot(conn: &rusqlite::Connection) -> PlatformFixtureSnap
         noncanonical_attachments: conn
             .query_row(
                 "SELECT COUNT(*) FROM workflow_history_attachment
-                 WHERE charged_bytes<>1024",
+                     WHERE charged_bytes<>1024",
                 [],
                 |row| row.get(0),
             )
@@ -4931,8 +4931,8 @@ fn platform_fixture_snapshot(conn: &rusqlite::Connection) -> PlatformFixtureSnap
         unstable_identities: conn
             .query_row(
                 "SELECT COUNT(*) FROM attempt_identities
-                 WHERE ordinal<>0 OR task_id IS NOT NULL OR owner_surface<>'offline'
-                    OR history_disposition<>1",
+                     WHERE ordinal<>0 OR task_id IS NOT NULL OR owner_surface<>'offline'
+                        OR history_disposition<>1",
                 [],
                 |row| row.get(0),
             )
@@ -4940,10 +4940,10 @@ fn platform_fixture_snapshot(conn: &rusqlite::Connection) -> PlatformFixtureSnap
         unstable_fixture_rows: conn
             .query_row(
                 "SELECT COUNT(*) FROM workflow_attempt_summaries
-                 WHERE policy='r2f0a-capacity-fixture'
-                   AND (status<>'terminal' OR pinned<>1 OR completed_ms IS NULL
-                        OR reservation_json='{}' OR terminal_json IS NULL
-                        OR terminal_reserve IS NOT NULL)",
+                     WHERE policy='r2f0a-capacity-fixture'
+                       AND (status<>'terminal' OR pinned<>1 OR completed_ms IS NULL
+                            OR reservation_json='{}' OR terminal_json IS NULL
+                            OR terminal_reserve IS NOT NULL)",
                 [],
                 |row| row.get(0),
             )
@@ -4951,7 +4951,7 @@ fn platform_fixture_snapshot(conn: &rusqlite::Connection) -> PlatformFixtureSnap
         allocation: conn
             .query_row(
                 "SELECT charged_bytes, slots_used, terminal_rows
-                 FROM workflow_history_allocation WHERE singleton=1",
+                     FROM workflow_history_allocation WHERE singleton=1",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
@@ -5177,9 +5177,9 @@ fn legacy_configured_snapshot(path: &std::path::Path) -> LegacyConfiguredSnapsho
         let mut statement = conn
             .prepare(
                 "SELECT type, name, tbl_name, COALESCE(sql, '')
-                 FROM sqlite_master
-                 WHERE name NOT GLOB 'sqlite_*'
-                 ORDER BY type COLLATE BINARY, name COLLATE BINARY",
+                     FROM sqlite_master
+                     WHERE name NOT GLOB 'sqlite_*'
+                     ORDER BY type COLLATE BINARY, name COLLATE BINARY",
             )
             .unwrap();
         statement
@@ -5194,8 +5194,8 @@ fn legacy_configured_snapshot(path: &std::path::Path) -> LegacyConfiguredSnapsho
         let mut statement = conn
             .prepare(
                 "SELECT name FROM sqlite_master
-                 WHERE type='table' AND name NOT GLOB 'sqlite_*'
-                 ORDER BY name COLLATE BINARY",
+                     WHERE type='table' AND name NOT GLOB 'sqlite_*'
+                     ORDER BY name COLLATE BINARY",
             )
             .unwrap();
         statement
@@ -5335,14 +5335,14 @@ fn create_legacy_configured_capacity_fixture(
     let tx = conn.transaction().unwrap();
     tx.execute(
         "WITH RECURSIVE fill(n) AS (
-             VALUES(1) UNION ALL SELECT n+1 FROM fill WHERE n<?1
-         )
-         INSERT INTO attempt_identities(
-             attempt_id, execution_id, ordinal, task_id, owner_surface,
-             history_disposition)
-         SELECT printf('attempt-%032x', n),
-                printf('exec-%032x', n), 0, NULL, 'offline', ?2
-         FROM fill",
+                 VALUES(1) UNION ALL SELECT n+1 FROM fill WHERE n<?1
+             )
+             INSERT INTO attempt_identities(
+                 attempt_id, execution_id, ordinal, task_id, owner_surface,
+                 history_disposition)
+             SELECT printf('attempt-%032x', n),
+                    printf('exec-%032x', n), 0, NULL, 'offline', ?2
+             FROM fill",
         rusqlite::params![
             i64::try_from(rows).unwrap(),
             if legacy_disposition { 0 } else { 1 }
@@ -5350,42 +5350,42 @@ fn create_legacy_configured_capacity_fixture(
     )
     .unwrap();
     tx.execute(
-        "WITH RECURSIVE fill(n) AS (
-             VALUES(1) UNION ALL SELECT n+1 FROM fill WHERE n<?1
-         )
-         INSERT INTO workflow_attempt_summaries(
-             attempt_id, execution_id, ordinal, workflow, task_class, surface,
-             policy, workload_fingerprint, workload_fingerprint_complete, started_ms, completed_ms, status,
-             prompt_acceptance, telemetry_complete, outcome, pinned, charged_bytes,
-             reservation_json, terminal_json, terminal_reserve)
-         SELECT printf('attempt-%032x', n),
-                printf('exec-%032x', n), 0, 'fixture', 'fixture',
-                'offline', 'r2f0a-b3', 'shape-fixture', 1, n,
-                CASE WHEN n<=3 THEN n ELSE NULL END,
-                CASE WHEN n<=3 THEN 'terminal' ELSE 'active' END,
-                'not_dispatched', CASE WHEN n<=3 THEN 1 ELSE 0 END,
-                CASE WHEN n<=3 THEN 'completed' ELSE NULL END,
-                CASE
-                    WHEN n>3 THEN 0
-                    WHEN ?2<>0 AND n<=2 THEN 0
-                    ELSE 1
-                END,
-                7, '{}', CASE WHEN n<=3 THEN '{}' ELSE NULL END,
-                CASE WHEN n=4 THEN ?3 ELSE NULL END
-         FROM fill",
-        rusqlite::params![
-            i64::try_from(rows).unwrap(),
-            i64::from(eligible_terminals),
-            LEGACY_TERMINAL_RESERVE
-        ],
-    )
-    .unwrap();
+            "WITH RECURSIVE fill(n) AS (
+                 VALUES(1) UNION ALL SELECT n+1 FROM fill WHERE n<?1
+             )
+             INSERT INTO workflow_attempt_summaries(
+                 attempt_id, execution_id, ordinal, workflow, task_class, surface,
+                 policy, workload_fingerprint, workload_fingerprint_complete, started_ms, completed_ms, status,
+                 prompt_acceptance, telemetry_complete, outcome, pinned, charged_bytes,
+                 reservation_json, terminal_json, terminal_reserve)
+             SELECT printf('attempt-%032x', n),
+                    printf('exec-%032x', n), 0, 'fixture', 'fixture',
+                    'offline', 'r2f0a-b3', 'shape-fixture', 1, n,
+                    CASE WHEN n<=3 THEN n ELSE NULL END,
+                    CASE WHEN n<=3 THEN 'terminal' ELSE 'active' END,
+                    'not_dispatched', CASE WHEN n<=3 THEN 1 ELSE 0 END,
+                    CASE WHEN n<=3 THEN 'completed' ELSE NULL END,
+                    CASE
+                        WHEN n>3 THEN 0
+                        WHEN ?2<>0 AND n<=2 THEN 0
+                        ELSE 1
+                    END,
+                    7, '{}', CASE WHEN n<=3 THEN '{}' ELSE NULL END,
+                    CASE WHEN n=4 THEN ?3 ELSE NULL END
+             FROM fill",
+            rusqlite::params![
+                i64::try_from(rows).unwrap(),
+                i64::from(eligible_terminals),
+                LEGACY_TERMINAL_RESERVE
+            ],
+        )
+        .unwrap();
     {
         let mut update = tx
             .prepare(
                 "UPDATE workflow_attempt_summaries
-                 SET reservation_json=?2, terminal_json=?3
-                 WHERE attempt_id=?1",
+                     SET reservation_json=?2, terminal_json=?3
+                     WHERE attempt_id=?1",
             )
             .unwrap();
         for index in 1..=rows {
@@ -5404,7 +5404,7 @@ fn create_legacy_configured_capacity_fixture(
     }
     tx.execute(
         "INSERT INTO workflow_history_attachment(attempt_id, charged_bytes)
-         VALUES(?1, 1024), (?2, 1024)",
+             VALUES(?1, 1024), (?2, 1024)",
         rusqlite::params![
             first_identity.attempt_id.as_str(),
             orphan_attempt_id.as_str()
@@ -5413,38 +5413,38 @@ fn create_legacy_configured_capacity_fixture(
     .unwrap();
     tx.execute(
         "INSERT INTO workflow_history_rewrite_reserve(singleton, reserve)
-         VALUES(1, ?1)",
+             VALUES(1, ?1)",
         [LEGACY_REWRITE_RESERVE],
     )
     .unwrap();
     tx.execute_batch(
         "CREATE TABLE sqliteAudit(
-             id INTEGER PRIMARY KEY AUTOINCREMENT,
-             kind TEXT NOT NULL,
-             score REAL NOT NULL,
-             optional_value TEXT,
-             payload BLOB NOT NULL
-         );",
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 kind TEXT NOT NULL,
+                 score REAL NOT NULL,
+                 optional_value TEXT,
+                 payload BLOB NOT NULL
+             );",
     )
     .unwrap();
     tx.execute(
         "INSERT INTO sqliteAudit(kind, score, optional_value, payload)
-         VALUES(?1, ?2, NULL, ?3)",
+             VALUES(?1, ?2, NULL, ?3)",
         rusqlite::params!["literal-prefix", 1.25_f64, LEGACY_SQLITE_AUDIT_BLOB],
     )
     .unwrap();
     tx.execute_batch(
         "CREATE TABLE task_attempt_identities(
-             task_id TEXT PRIMARY KEY,
-             attempt_id TEXT NOT NULL,
-             execution_id TEXT NOT NULL,
-             ordinal INTEGER NOT NULL
-         );",
+                 task_id TEXT PRIMARY KEY,
+                 attempt_id TEXT NOT NULL,
+                 execution_id TEXT NOT NULL,
+                 ordinal INTEGER NOT NULL
+             );",
     )
     .unwrap();
     tx.execute(
         "INSERT INTO task_attempt_identities(task_id, attempt_id, execution_id, ordinal)
-         VALUES(?1, ?2, ?3, ?4)",
+             VALUES(?1, ?2, ?3, ?4)",
         rusqlite::params![
             LEGACY_TASK_EXECUTION_ID,
             LEGACY_TASK_ATTEMPT_ID,
@@ -5459,7 +5459,7 @@ fn create_legacy_configured_capacity_fixture(
     if legacy_disposition {
         conn.execute_batch(
             "ALTER TABLE attempt_identities
-             RENAME COLUMN history_disposition TO summary_attached;",
+                 RENAME COLUMN history_disposition TO summary_attached;",
         )
         .unwrap();
     }
@@ -6222,7 +6222,7 @@ fn tagged_malformed_locator_is_corruption_without_sqlite_codes() {
     connection
         .execute_batch(
             "DROP INDEX idx_tasks_terminal_projection;
-             UPDATE task_attempt_locators SET locator_json='{';",
+                 UPDATE task_attempt_locators SET locator_json='{';",
         )
         .unwrap();
     drop(connection);
@@ -6237,7 +6237,7 @@ fn tagged_malformed_locator_is_corruption_without_sqlite_codes() {
     let recreated: i64 = connection
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master
-             WHERE type='index' AND name='idx_tasks_terminal_projection'",
+                 WHERE type='index' AND name='idx_tasks_terminal_projection'",
             [],
             |row| row.get(0),
         )
@@ -6276,17 +6276,17 @@ fn conflicting_legacy_identity_authority_uses_typed_migration_validation() {
     connection
         .execute_batch(
             "CREATE TABLE task_attempt_identities(
-                 task_id TEXT PRIMARY KEY,
-                 attempt_id TEXT NOT NULL,
-                 execution_id TEXT NOT NULL,
-                 ordinal INTEGER NOT NULL
-             );",
+                     task_id TEXT PRIMARY KEY,
+                     attempt_id TEXT NOT NULL,
+                     execution_id TEXT NOT NULL,
+                     ordinal INTEGER NOT NULL
+                 );",
         )
         .unwrap();
     connection
         .execute(
             "INSERT INTO task_attempt_identities(task_id, attempt_id, execution_id, ordinal)
-             VALUES(?1, ?2, 'exec-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 0)",
+                 VALUES(?1, ?2, 'exec-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 0)",
             rusqlite::params![task.as_str(), identity.attempt_id.as_str()],
         )
         .unwrap();
@@ -6411,7 +6411,7 @@ async fn configured_served_reservation_rejects_false_parent_from_primary_locator
         let disposition: (i64, Option<String>) = conn
             .query_row(
                 "SELECT history_disposition, history_unavailable_reason
-                 FROM attempt_identities WHERE attempt_id=?1",
+                     FROM attempt_identities WHERE attempt_id=?1",
                 rusqlite::params![child.identity.attempt_id.as_str()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -6471,7 +6471,7 @@ async fn colocated_platform_served_reservation_rejects_false_parent_from_primary
         let disposition: (i64, Option<String>) = conn
             .query_row(
                 "SELECT history_disposition, history_unavailable_reason
-                 FROM attempt_identities WHERE attempt_id=?1",
+                     FROM attempt_identities WHERE attempt_id=?1",
                 rusqlite::params![child.identity.attempt_id.as_str()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -6617,8 +6617,8 @@ async fn configured_served_reservation_requires_colocated_primary_locator() {
         .unwrap()
         .query_row(
             "SELECT history_disposition,
-                    (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1)
-             FROM attempt_identities WHERE attempt_id=?1",
+                        (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1)
+                 FROM attempt_identities WHERE attempt_id=?1",
             rusqlite::params![child.identity.attempt_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -6653,8 +6653,8 @@ async fn colocated_platform_served_reservation_requires_primary_locator() {
         .unwrap()
         .query_row(
             "SELECT history_disposition,
-                    (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1)
-             FROM attempt_identities WHERE attempt_id=?1",
+                        (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1)
+                 FROM attempt_identities WHERE attempt_id=?1",
             rusqlite::params![child.identity.attempt_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -6710,8 +6710,8 @@ async fn public_open_retains_configured_locator_requirement() {
         .unwrap()
         .query_row(
             "SELECT history_disposition,
-                    (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1)
-             FROM attempt_identities WHERE attempt_id=?1",
+                        (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1)
+                 FROM attempt_identities WHERE attempt_id=?1",
             rusqlite::params![child.identity.attempt_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -6737,9 +6737,9 @@ async fn standalone_platform_served_reservation_without_primary_locator_remains_
         .unwrap()
         .execute(
             "INSERT INTO attempt_identities(
-                 attempt_id, execution_id, ordinal, task_id,
-                 owner_surface, history_disposition)
-             VALUES(?1, ?2, ?3, ?4, 'served_task', 0)",
+                     attempt_id, execution_id, ordinal, task_id,
+                     owner_surface, history_disposition)
+                 VALUES(?1, ?2, ?3, ?4, 'served_task', 0)",
             rusqlite::params![
                 child.identity.attempt_id.as_str(),
                 child.identity.execution_id.as_str(),
@@ -6756,10 +6756,10 @@ async fn standalone_platform_served_reservation_without_primary_locator_remains_
         .unwrap()
         .query_row(
             "SELECT parent_attempt_id,
-                    (SELECT COUNT(*) FROM task_attempt_locators),
-                    (SELECT history_disposition FROM attempt_identities
-                     WHERE attempt_id=?1)
-             FROM workflow_attempt_summaries WHERE attempt_id=?1",
+                        (SELECT COUNT(*) FROM task_attempt_locators),
+                        (SELECT history_disposition FROM attempt_identities
+                         WHERE attempt_id=?1)
+                 FROM workflow_attempt_summaries WHERE attempt_id=?1",
             rusqlite::params![child.identity.attempt_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -6937,7 +6937,7 @@ async fn cleanup_pending_terminal_is_age_protected_until_exact_settlement() {
         .unwrap()
         .query_row(
             "SELECT pinned, cleanup_pending FROM workflow_attempt_summaries
-             WHERE attempt_id=?1",
+                 WHERE attempt_id=?1",
             rusqlite::params![pending_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -6962,7 +6962,7 @@ async fn cleanup_pending_terminal_is_age_protected_until_exact_settlement() {
         .unwrap()
         .query_row(
             "SELECT pinned, cleanup_pending FROM workflow_attempt_summaries
-             WHERE attempt_id=?1",
+                 WHERE attempt_id=?1",
             rusqlite::params![pending_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -7009,45 +7009,45 @@ async fn cleanup_pending_plus_user_pins_returns_capacity_protected() {
         transaction
             .execute(
                 "WITH RECURSIVE fill(n) AS (
-                     VALUES(1) UNION ALL SELECT n+1 FROM fill WHERE n<?1
-                 )
-                 INSERT INTO attempt_identities(
-                     attempt_id, execution_id, ordinal, owner_surface, history_disposition)
-                 SELECT printf('attempt-pinned-%018d', n),
-                        printf('exec-pinned-%021d', n), 0, 'offline', 1
-                 FROM fill",
+                         VALUES(1) UNION ALL SELECT n+1 FROM fill WHERE n<?1
+                     )
+                     INSERT INTO attempt_identities(
+                         attempt_id, execution_id, ordinal, owner_surface, history_disposition)
+                     SELECT printf('attempt-pinned-%018d', n),
+                            printf('exec-pinned-%021d', n), 0, 'offline', 1
+                     FROM fill",
                 rusqlite::params![i64::try_from(filler_slots).unwrap()],
             )
             .unwrap();
         transaction
             .execute(
                 "WITH RECURSIVE fill(n) AS (
-                     VALUES(1) UNION ALL SELECT n+1 FROM fill WHERE n<?1
-                 )
-                 INSERT INTO workflow_attempt_summaries(
-                     attempt_id, execution_id, ordinal, workflow, task_class, surface,
-                     policy, workload_fingerprint, started_ms, status, prompt_acceptance,
-                     pinned, charged_bytes, reservation_json)
-                 SELECT printf('attempt-pinned-%018d', n),
-                        printf('exec-pinned-%021d', n), 0, 'fixture', 'fixture',
-                        'offline', 'r2f0b', 'shape-fixture', 1, 'active',
-                        'not_dispatched', 1, 16384, '{}'
-                 FROM fill",
+                         VALUES(1) UNION ALL SELECT n+1 FROM fill WHERE n<?1
+                     )
+                     INSERT INTO workflow_attempt_summaries(
+                         attempt_id, execution_id, ordinal, workflow, task_class, surface,
+                         policy, workload_fingerprint, started_ms, status, prompt_acceptance,
+                         pinned, charged_bytes, reservation_json)
+                     SELECT printf('attempt-pinned-%018d', n),
+                            printf('exec-pinned-%021d', n), 0, 'fixture', 'fixture',
+                            'offline', 'r2f0b', 'shape-fixture', 1, 'active',
+                            'not_dispatched', 1, 16384, '{}'
+                     FROM fill",
                 rusqlite::params![i64::try_from(filler_slots).unwrap()],
             )
             .unwrap();
         transaction
             .execute(
                 "INSERT INTO workflow_history_attachment(attempt_id, charged_bytes)
-                 SELECT attempt_id, 1024 FROM workflow_attempt_summaries
-                 WHERE attempt_id LIKE 'attempt-pinned-%'",
+                     SELECT attempt_id, 1024 FROM workflow_attempt_summaries
+                     WHERE attempt_id LIKE 'attempt-pinned-%'",
                 [],
             )
             .unwrap();
         transaction
             .execute(
                 "UPDATE workflow_history_allocation
-                 SET charged_bytes=?1, slots_used=?2 WHERE singleton=1",
+                     SET charged_bytes=?1, slots_used=?2 WHERE singleton=1",
                 rusqlite::params![
                     i64::try_from(production_slots * CONFIGURED_SLOT_CHARGE).unwrap(),
                     i64::try_from(production_slots).unwrap()
@@ -7069,7 +7069,7 @@ async fn cleanup_pending_plus_user_pins_returns_capacity_protected() {
         .unwrap()
         .query_row(
             "SELECT pinned, cleanup_pending FROM workflow_attempt_summaries
-             WHERE attempt_id=?1",
+                 WHERE attempt_id=?1",
             rusqlite::params![pending_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -7102,7 +7102,7 @@ async fn exact_attempt_reads_reject_corrupt_identity_authority_and_projections()
         .unwrap()
         .execute(
             "UPDATE workflow_attempt_summaries SET reservation_json=?2
-             WHERE attempt_id=?1",
+                 WHERE attempt_id=?1",
             rusqlite::params![row.identity.attempt_id.as_str(), substituted_json],
         )
         .unwrap();
@@ -7147,7 +7147,7 @@ async fn exact_attempt_reads_reject_corrupt_identity_authority_and_projections()
         .unwrap()
         .execute(
             "UPDATE workflow_attempt_summaries SET workflow='different'
-             WHERE attempt_id=?1",
+                 WHERE attempt_id=?1",
             rusqlite::params![row.identity.attempt_id.as_str()],
         )
         .unwrap();
@@ -7174,7 +7174,7 @@ async fn exact_attempt_reads_reject_corrupt_identity_authority_and_projections()
         .unwrap()
         .execute(
             "UPDATE workflow_attempt_summaries SET outcome='failed'
-             WHERE attempt_id=?1",
+                 WHERE attempt_id=?1",
             rusqlite::params![row.identity.attempt_id.as_str()],
         )
         .unwrap();
@@ -7197,7 +7197,7 @@ async fn exact_attempt_reads_reject_corrupt_identity_authority_and_projections()
         .unwrap()
         .execute(
             "UPDATE workflow_attempt_summaries SET ordinal='not-an-integer'
-             WHERE attempt_id=?1",
+                 WHERE attempt_id=?1",
             rusqlite::params![row.identity.attempt_id.as_str()],
         )
         .unwrap();
@@ -7319,7 +7319,7 @@ async fn completed_between_missing_projection_is_migration() {
         .unwrap()
         .execute(
             "UPDATE workflow_attempt_summaries SET ordinal='not-an-integer'
-             WHERE attempt_id=?1",
+                 WHERE attempt_id=?1",
             rusqlite::params![row.identity.attempt_id.as_str()],
         )
         .unwrap();
@@ -7409,7 +7409,7 @@ async fn completed_between_validates_reservation_projection_and_authority() {
         .unwrap()
         .execute(
             "UPDATE workflow_attempt_summaries SET reservation_json=?2
-             WHERE attempt_id=?1",
+                 WHERE attempt_id=?1",
             rusqlite::params![
                 row_a.identity.attempt_id.as_str(),
                 serde_json::to_string(&row_b).unwrap()
@@ -7444,7 +7444,7 @@ async fn completed_between_validates_reservation_projection_and_authority() {
         .unwrap()
         .execute(
             "UPDATE workflow_attempt_summaries SET workflow='drifted-workflow'
-             WHERE attempt_id=?1",
+                 WHERE attempt_id=?1",
             rusqlite::params![row.identity.attempt_id.as_str()],
         )
         .unwrap();
@@ -7519,7 +7519,7 @@ async fn completed_between_validates_reservation_projection_and_authority() {
         .unwrap()
         .execute(
             "UPDATE workflow_attempt_summaries SET prompt_acceptance='not_dispatched'
-             WHERE attempt_id=?1",
+                 WHERE attempt_id=?1",
             rusqlite::params![row.identity.attempt_id.as_str()],
         )
         .unwrap();
@@ -7540,7 +7540,7 @@ async fn completed_between_validates_reservation_projection_and_authority() {
         .unwrap()
         .execute(
             "UPDATE workflow_attempt_summaries SET prompt_acceptance='not_dispatched'
-             WHERE attempt_id=?1",
+                 WHERE attempt_id=?1",
             rusqlite::params![row.identity.attempt_id.as_str()],
         )
         .unwrap();
@@ -7563,7 +7563,7 @@ async fn completed_between_validates_reservation_projection_and_authority() {
         .unwrap()
         .execute(
             "UPDATE workflow_attempt_summaries SET prompt_acceptance='not_dispatched'
-             WHERE attempt_id=?1",
+                 WHERE attempt_id=?1",
             rusqlite::params![row.identity.attempt_id.as_str()],
         )
         .unwrap();
@@ -7607,7 +7607,7 @@ async fn exact_attempt_read_accepts_only_legacy_conservative_prompt_projection()
             .unwrap()
             .execute(
                 "UPDATE workflow_attempt_summaries SET prompt_acceptance='not_dispatched'
-                 WHERE attempt_id=?1",
+                     WHERE attempt_id=?1",
                 rusqlite::params![row.identity.attempt_id.as_str()],
             )
             .unwrap();
@@ -7624,19 +7624,19 @@ async fn exact_attempt_read_accepts_only_legacy_conservative_prompt_projection()
         .unwrap()
         .execute_batch(
             "CREATE TRIGGER fail_seed_prompt_barrier
-             BEFORE UPDATE OF prompt_acceptance ON workflow_attempt_summaries
-             WHEN NEW.prompt_acceptance='dispatch_uncertain'
-             BEGIN
-                 SELECT RAISE(ABORT, 'injected seed prompt barrier failure');
-             END;
-             CREATE TRIGGER preserve_seed_prompt_projection
-             AFTER UPDATE OF terminal_json ON workflow_attempt_summaries
-             WHEN OLD.terminal_json IS NULL AND NEW.terminal_json IS NOT NULL
-             BEGIN
-                 UPDATE workflow_attempt_summaries
-                 SET prompt_acceptance=OLD.prompt_acceptance
-                 WHERE attempt_id=NEW.attempt_id;
-             END;",
+                 BEFORE UPDATE OF prompt_acceptance ON workflow_attempt_summaries
+                 WHEN NEW.prompt_acceptance='dispatch_uncertain'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected seed prompt barrier failure');
+                 END;
+                 CREATE TRIGGER preserve_seed_prompt_projection
+                 AFTER UPDATE OF terminal_json ON workflow_attempt_summaries
+                 WHEN OLD.terminal_json IS NULL AND NEW.terminal_json IS NOT NULL
+                 BEGIN
+                     UPDATE workflow_attempt_summaries
+                     SET prompt_acceptance=OLD.prompt_acceptance
+                     WHERE attempt_id=NEW.attempt_id;
+                 END;",
         )
         .unwrap();
     let row = reservation();
@@ -7655,7 +7655,7 @@ async fn exact_attempt_read_accepts_only_legacy_conservative_prompt_projection()
         .unwrap()
         .query_row(
             "SELECT prompt_acceptance, terminal_json
-             FROM workflow_attempt_summaries WHERE attempt_id=?1",
+                 FROM workflow_attempt_summaries WHERE attempt_id=?1",
             rusqlite::params![row.identity.attempt_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -7728,7 +7728,7 @@ async fn exact_attempt_read_accepts_only_legacy_conservative_prompt_projection()
         .unwrap()
         .execute(
             "UPDATE workflow_attempt_summaries
-             SET prompt_acceptance='unknown' WHERE attempt_id=?1",
+                 SET prompt_acceptance='unknown' WHERE attempt_id=?1",
             rusqlite::params![row.identity.attempt_id.as_str()],
         )
         .unwrap();
@@ -7752,7 +7752,7 @@ async fn exact_attempt_read_accepts_only_legacy_conservative_prompt_projection()
         .unwrap()
         .execute(
             "UPDATE workflow_attempt_summaries
-             SET prompt_acceptance='not_dispatched' WHERE attempt_id=?1",
+                 SET prompt_acceptance='not_dispatched' WHERE attempt_id=?1",
             rusqlite::params![row.identity.attempt_id.as_str()],
         )
         .unwrap();
@@ -7782,8 +7782,8 @@ async fn exact_attempt_read_accepts_only_legacy_conservative_prompt_projection()
         .unwrap()
         .execute(
             "UPDATE workflow_attempt_summaries
-             SET prompt_acceptance='not_dispatched', terminal_json=?2
-             WHERE attempt_id=?1",
+                 SET prompt_acceptance='not_dispatched', terminal_json=?2
+                 WHERE attempt_id=?1",
             rusqlite::params![row.identity.attempt_id.as_str(), terminal_json],
         )
         .unwrap();
@@ -7814,8 +7814,8 @@ async fn exact_attempt_read_accepts_only_legacy_conservative_prompt_projection()
         .unwrap()
         .execute(
             "UPDATE workflow_attempt_summaries
-             SET prompt_acceptance='unknown', terminal_json=?2
-             WHERE attempt_id=?1",
+                 SET prompt_acceptance='unknown', terminal_json=?2
+                 WHERE attempt_id=?1",
             rusqlite::params![row.identity.attempt_id.as_str(), reverse_json],
         )
         .unwrap();
@@ -7971,7 +7971,7 @@ async fn ordinary_readers_reject_payloadless_platform_fixture_rows() {
         .unwrap()
         .execute(
             "UPDATE workflow_attempt_summaries
-             SET reservation_json='{}', terminal_json=NULL",
+                 SET reservation_json='{}', terminal_json=NULL",
             [],
         )
         .unwrap();
@@ -8029,7 +8029,7 @@ async fn latest_reservation_for_task_validates_lineage_projection_and_authority(
         .unwrap()
         .execute(
             "UPDATE workflow_attempt_summaries SET reservation_json=?2
-             WHERE attempt_id=?1",
+                 WHERE attempt_id=?1",
             rusqlite::params![
                 row.identity.attempt_id.as_str(),
                 serde_json::to_string(&wrong_lineage).unwrap()
@@ -8063,7 +8063,7 @@ async fn latest_reservation_for_task_validates_lineage_projection_and_authority(
         .unwrap()
         .execute(
             "UPDATE workflow_attempt_summaries SET reservation_json=?2
-             WHERE attempt_id=?1",
+                 WHERE attempt_id=?1",
             rusqlite::params![
                 row.identity.attempt_id.as_str(),
                 serde_json::to_string(&invalid).unwrap()
@@ -8095,7 +8095,7 @@ async fn latest_reservation_for_task_validates_lineage_projection_and_authority(
         .unwrap()
         .execute(
             "UPDATE workflow_attempt_summaries SET workflow='wrong-projection'
-             WHERE attempt_id=?1",
+                 WHERE attempt_id=?1",
             rusqlite::params![row.identity.attempt_id.as_str()],
         )
         .unwrap();
@@ -8144,7 +8144,7 @@ async fn latest_reservation_for_task_validates_lineage_projection_and_authority(
                 .unwrap()
                 .execute(
                     "UPDATE attempt_identities SET owner_surface='direct_unary'
-                     WHERE attempt_id=?1",
+                         WHERE attempt_id=?1",
                     rusqlite::params![row.identity.attempt_id.as_str()],
                 )
                 .unwrap();
@@ -8663,14 +8663,14 @@ async fn legacy_direct_timing_projection_preserves_raw_bytes_and_replay_authorit
         "completed recovery must validate raw projections before compatibility projection"
     );
     store
-        .conn
-        .lock()
-        .unwrap()
-        .execute(
-            "UPDATE workflow_attempt_summaries SET telemetry_complete='invalid' WHERE attempt_id=?1",
-            rusqlite::params![row.identity.attempt_id.as_str()],
-        )
-        .unwrap();
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE workflow_attempt_summaries SET telemetry_complete='invalid' WHERE attempt_id=?1",
+                rusqlite::params![row.identity.attempt_id.as_str()],
+            )
+            .unwrap();
     assert_eq!(
         store
             .completed_between(0, i64::MAX)
@@ -8716,8 +8716,8 @@ async fn completed_range_recovery_preserves_prompt_monotonicity() {
         .unwrap()
         .execute(
             "UPDATE workflow_attempt_summaries
-             SET prompt_acceptance='not_dispatched', terminal_json=?2
-             WHERE attempt_id=?1",
+                 SET prompt_acceptance='not_dispatched', terminal_json=?2
+                 WHERE attempt_id=?1",
             rusqlite::params![row.identity.attempt_id.as_str(), downgraded_json],
         )
         .unwrap();
@@ -9067,8 +9067,8 @@ async fn configured_history_ignores_large_unrelated_primary_bytes() {
         let conn = primary.conn.lock().unwrap();
         conn.execute_batch(
             "CREATE TABLE unrelated_primary_payload(payload BLOB NOT NULL);
-             INSERT INTO unrelated_primary_payload(payload) VALUES(zeroblob(62914560));
-             PRAGMA wal_checkpoint(TRUNCATE);",
+                 INSERT INTO unrelated_primary_payload(payload) VALUES(zeroblob(62914560));
+                 PRAGMA wal_checkpoint(TRUNCATE);",
         )
         .unwrap();
         let unrelated_bytes: i64 = conn
@@ -9150,7 +9150,7 @@ fn only_platform_context_resumes_platform_migrating_state() {
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute(
         "UPDATE workflow_history_allocation SET allocation_state='migrating'
-         WHERE singleton=1",
+             WHERE singleton=1",
         [],
     )
     .unwrap();
@@ -9208,14 +9208,14 @@ fn platform_migrating_wal_corruption_precedes_availability_and_untyped_open_refu
     writer
         .execute(
             "UPDATE workflow_history_allocation SET allocation_state='migrating'
-             WHERE singleton=1",
+                 WHERE singleton=1",
             [],
         )
         .unwrap();
     let allocation_before: (String, String, i64, i64, i64) = writer
         .query_row(
             "SELECT allocation_kind, allocation_state, charged_bytes, slots_used, terminal_rows
-             FROM workflow_history_allocation WHERE singleton=1",
+                 FROM workflow_history_allocation WHERE singleton=1",
             [],
             |row| {
                 Ok((
@@ -9248,7 +9248,7 @@ fn platform_migrating_wal_corruption_precedes_availability_and_untyped_open_refu
     let allocation_after: (String, String, i64, i64, i64) = writer
         .query_row(
             "SELECT allocation_kind, allocation_state, charged_bytes, slots_used, terminal_rows
-             FROM workflow_history_allocation WHERE singleton=1",
+                 FROM workflow_history_allocation WHERE singleton=1",
             [],
             |row| {
                 Ok((
@@ -9448,11 +9448,11 @@ fn startup_reconciliation_failure_is_bounded_and_fails_opening() {
         let conn = store.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO workflow_attempt_summaries(
-                attempt_id, execution_id, ordinal, workflow, task_class, surface,
-                policy, workload_fingerprint, started_ms, status, charged_bytes,
-                reservation_json)
-             VALUES('corrupt-attempt','exec-11111111111111111111111111111111',0,
-                'review','workflow','offline','r2f0a','shape-a',1,'active',1,'{}')",
+                    attempt_id, execution_id, ordinal, workflow, task_class, surface,
+                    policy, workload_fingerprint, started_ms, status, charged_bytes,
+                    reservation_json)
+                 VALUES('corrupt-attempt','exec-11111111111111111111111111111111',0,
+                    'review','workflow','offline','r2f0a','shape-a',1,'active',1,'{}')",
             [],
         )
         .unwrap();
@@ -9701,9 +9701,9 @@ async fn near_boundary_terminal_expansion_stays_bounded_for_pinned_lifecycle() {
         .unwrap();
     let terminal_bytes = store.live_history_file_bytes();
     assert!(
-        terminal_bytes <= MAX_CHARGED_BYTES,
-        "terminal expansion of a protected row must remain inside its reservation: observed {terminal_bytes} bytes against {MAX_CHARGED_BYTES}"
-    );
+            terminal_bytes <= MAX_CHARGED_BYTES,
+            "terminal expansion of a protected row must remain inside its reservation: observed {terminal_bytes} bytes against {MAX_CHARGED_BYTES}"
+        );
     assert!(store
         .completed_between(0, i64::MAX)
         .await
@@ -9780,8 +9780,8 @@ fn migration_classifier_preserves_non_schema_sqlite_codes() {
     connection
         .execute_batch(
             "CREATE TABLE workflow_attempt_summaries (
-                 attempt_id TEXT PRIMARY KEY
-             );",
+                     attempt_id TEXT PRIMARY KEY
+                 );",
         )
         .unwrap();
     drop(connection);
@@ -9810,7 +9810,7 @@ fn migration_open_refuses_unknown_schema_before_writable_ddl() {
     connection
         .execute_batch(
             "CREATE VIEW workflow_attempt_summaries AS
-             SELECT 'attempt-placeholder' AS attempt_id;",
+                 SELECT 'attempt-placeholder' AS attempt_id;",
         )
         .unwrap();
     drop(connection);
@@ -10247,9 +10247,9 @@ fn real_readonly_parent_lock_and_database_failures_remain_distinct() {
         keeper
             .execute_batch(
                 "PRAGMA journal_mode=WAL;
-                 PRAGMA wal_autocheckpoint=0;
-                 CREATE TABLE IF NOT EXISTS b2_wal_fixture(value INTEGER);
-                 INSERT INTO b2_wal_fixture VALUES(1);",
+                     PRAGMA wal_autocheckpoint=0;
+                     CREATE TABLE IF NOT EXISTS b2_wal_fixture(value INTEGER);
+                     INSERT INTO b2_wal_fixture VALUES(1);",
             )
             .unwrap();
         for lock in [
@@ -10573,43 +10573,43 @@ async fn configured_byte_edge_terminalizes_existing_credit_and_refuses_new_activ
         let tx = conn.transaction().unwrap();
         tx.execute(
             "WITH RECURSIVE fill(n) AS (
-                 VALUES(1) UNION ALL SELECT n+1 FROM fill WHERE n<?1
-             )
-             INSERT INTO attempt_identities(
-                 attempt_id, execution_id, ordinal, task_id, owner_surface,
-                 history_disposition)
-             SELECT printf('attempt-fill-%020d', n),
-                    printf('exec-fill-%023d', n), 0, NULL, 'offline', 1
-             FROM fill",
+                     VALUES(1) UNION ALL SELECT n+1 FROM fill WHERE n<?1
+                 )
+                 INSERT INTO attempt_identities(
+                     attempt_id, execution_id, ordinal, task_id, owner_surface,
+                     history_disposition)
+                 SELECT printf('attempt-fill-%020d', n),
+                        printf('exec-fill-%023d', n), 0, NULL, 'offline', 1
+                 FROM fill",
             rusqlite::params![i64::try_from(fixture_slots).unwrap()],
         )
         .unwrap();
         tx.execute(
             "WITH RECURSIVE fill(n) AS (
-                 VALUES(1) UNION ALL SELECT n+1 FROM fill WHERE n<?1
-             )
-             INSERT INTO workflow_attempt_summaries(
-                 attempt_id, execution_id, ordinal, workflow, task_class, surface,
-                 policy, workload_fingerprint, started_ms, status, prompt_acceptance,
-                 pinned, charged_bytes, reservation_json)
-             SELECT printf('attempt-fill-%020d', n),
-                    printf('exec-fill-%023d', n), 0, 'fixture', 'fixture', 'offline',
-                    'r2f0a', 'shape-fixture', 1, 'active', 'not_dispatched',
-                    0, 16384, '{}'
-             FROM fill",
+                     VALUES(1) UNION ALL SELECT n+1 FROM fill WHERE n<?1
+                 )
+                 INSERT INTO workflow_attempt_summaries(
+                     attempt_id, execution_id, ordinal, workflow, task_class, surface,
+                     policy, workload_fingerprint, started_ms, status, prompt_acceptance,
+                     pinned, charged_bytes, reservation_json)
+                 SELECT printf('attempt-fill-%020d', n),
+                        printf('exec-fill-%023d', n), 0, 'fixture', 'fixture', 'offline',
+                        'r2f0a', 'shape-fixture', 1, 'active', 'not_dispatched',
+                        0, 16384, '{}'
+                 FROM fill",
             rusqlite::params![i64::try_from(fixture_slots).unwrap()],
         )
         .unwrap();
         tx.execute(
             "INSERT INTO workflow_history_attachment(attempt_id, charged_bytes)
-             SELECT attempt_id, 1024 FROM workflow_attempt_summaries",
+                 SELECT attempt_id, 1024 FROM workflow_attempt_summaries",
             [],
         )
         .unwrap();
         tx.execute(
             "UPDATE workflow_history_allocation
-             SET charged_bytes=?1, slots_used=?2
-             WHERE singleton=1",
+                 SET charged_bytes=?1, slots_used=?2
+                 WHERE singleton=1",
             rusqlite::params![
                 i64::try_from(fixture_slots * CONFIGURED_SLOT_CHARGE).unwrap(),
                 i64::try_from(fixture_slots).unwrap()
@@ -10634,7 +10634,7 @@ async fn configured_byte_edge_terminalizes_existing_credit_and_refuses_new_activ
         let counters: (i64, i64, i64) = conn
             .query_row(
                 "SELECT charged_bytes, slots_used, terminal_rows
-             FROM workflow_history_allocation WHERE singleton=1",
+                 FROM workflow_history_allocation WHERE singleton=1",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
@@ -10674,21 +10674,21 @@ async fn configured_retained_out_identities_are_uncharged_and_do_not_brick_admis
         let conn = store.conn.lock().unwrap();
         conn.execute(
             "WITH RECURSIVE fill(n) AS (
-                 VALUES(1) UNION ALL SELECT n+1 FROM fill WHERE n<131072
-             )
-             INSERT INTO attempt_identities(
-                 attempt_id, execution_id, ordinal, task_id, owner_surface,
-                 history_disposition)
-             SELECT printf('attempt-tomb-%019d', n),
-                    printf('exec-tomb-%022d', n), 0, NULL, 'offline', 1
-             FROM fill",
+                     VALUES(1) UNION ALL SELECT n+1 FROM fill WHERE n<131072
+                 )
+                 INSERT INTO attempt_identities(
+                     attempt_id, execution_id, ordinal, task_id, owner_surface,
+                     history_disposition)
+                 SELECT printf('attempt-tomb-%019d', n),
+                        printf('exec-tomb-%022d', n), 0, NULL, 'offline', 1
+                 FROM fill",
             [],
         )
         .unwrap();
         let allocation: (i64, i64) = conn
             .query_row(
                 "SELECT charged_bytes, slots_used
-                 FROM workflow_history_allocation WHERE singleton=1",
+                     FROM workflow_history_allocation WHERE singleton=1",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -10702,7 +10702,7 @@ async fn configured_retained_out_identities_are_uncharged_and_do_not_brick_admis
     let allocation: (i64, i64) = conn
         .query_row(
             "SELECT charged_bytes, slots_used
-             FROM workflow_history_allocation WHERE singleton=1",
+                 FROM workflow_history_allocation WHERE singleton=1",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -10753,7 +10753,7 @@ async fn configured_mutations_ignore_pinned_wal_reader_and_keep_slot_charge() {
     let counters: (i64, i64, i64) = conn
         .query_row(
             "SELECT charged_bytes, slots_used, terminal_rows
-             FROM workflow_history_allocation WHERE singleton=1",
+                 FROM workflow_history_allocation WHERE singleton=1",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -10792,7 +10792,7 @@ async fn configured_retention_reclaims_one_slot_but_never_identity_authority() {
         let counters: (i64, i64, i64) = conn
             .query_row(
                 "SELECT charged_bytes, slots_used, terminal_rows
-             FROM workflow_history_allocation WHERE singleton=1",
+                 FROM workflow_history_allocation WHERE singleton=1",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
@@ -10804,9 +10804,9 @@ async fn configured_retention_reclaims_one_slot_but_never_identity_authority() {
         let retained: (i64, i64, i64) = conn
             .query_row(
                 "SELECT
-                (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
-                (SELECT COUNT(*) FROM workflow_history_attachment WHERE attempt_id=?1),
-                (SELECT history_disposition FROM attempt_identities WHERE attempt_id=?1)",
+                    (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
+                    (SELECT COUNT(*) FROM workflow_history_attachment WHERE attempt_id=?1),
+                    (SELECT history_disposition FROM attempt_identities WHERE attempt_id=?1)",
                 rusqlite::params![old.identity.attempt_id.as_str()],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
@@ -10822,8 +10822,8 @@ async fn configured_retention_reclaims_one_slot_but_never_identity_authority() {
     let unchanged: (i64, i64) = conn
         .query_row(
             "SELECT
-                (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
-                (SELECT COUNT(*) FROM workflow_history_attachment WHERE attempt_id=?1)",
+                    (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
+                    (SELECT COUNT(*) FROM workflow_history_attachment WHERE attempt_id=?1)",
             rusqlite::params![old.identity.attempt_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -10872,7 +10872,7 @@ async fn optional_unavailable_disposition_forbids_later_backfill() {
     let disposition: (i64, String) = conn
         .query_row(
             "SELECT history_disposition, history_unavailable_reason
-             FROM attempt_identities WHERE attempt_id=?1",
+                 FROM attempt_identities WHERE attempt_id=?1",
             rusqlite::params![identity.attempt_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -10881,8 +10881,8 @@ async fn optional_unavailable_disposition_forbids_later_backfill() {
     let allocation: (i64, i64, i64) = conn
         .query_row(
             "SELECT charged_bytes, slots_used,
-                    (SELECT COUNT(*) FROM workflow_history_attachment)
-             FROM workflow_history_allocation WHERE singleton=1",
+                        (SELECT COUNT(*) FROM workflow_history_attachment)
+                 FROM workflow_history_allocation WHERE singleton=1",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -10945,8 +10945,8 @@ fn tagged_configured_coherent_byte_overflow_is_corruption_for_every_opener() {
         .unwrap()
         .query_row(
             "SELECT charged_bytes, slots_used,
-                    (SELECT COUNT(*) FROM workflow_attempt_summaries)
-             FROM workflow_history_allocation WHERE singleton=1",
+                        (SELECT COUNT(*) FROM workflow_attempt_summaries)
+                 FROM workflow_history_allocation WHERE singleton=1",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -11007,7 +11007,7 @@ fn tagged_configured_counter_storage_classes_are_typed_corruption() {
         conn.execute(
             &format!(
                 "UPDATE workflow_history_allocation
-                 SET {column}='not-an-integer' WHERE singleton=1"
+                     SET {column}='not-an-integer' WHERE singleton=1"
             ),
             [],
         )
@@ -11075,22 +11075,22 @@ fn tagged_configured_lookalike_schema_is_migration_without_mutation() {
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
         "DROP TABLE workflow_history_allocation;
-         CREATE TABLE workflow_history_allocation (
-             singleton INTEGER PRIMARY KEY,
-             allocation_kind TEXT NOT NULL,
-             allocation_state TEXT NOT NULL,
-             accounting_version INTEGER NOT NULL,
-             byte_limit INTEGER NOT NULL,
-             slot_limit INTEGER NOT NULL,
-             summary_charge INTEGER NOT NULL,
-             attachment_charge INTEGER NOT NULL,
-             charged_bytes INTEGER NOT NULL,
-             slots_used INTEGER NOT NULL,
-             terminal_rows INTEGER NOT NULL
-         );
-         INSERT INTO workflow_history_allocation VALUES(
-             1, 'configured', 'ready', 1, 134217728, 100000,
-             16384, 1024, 0, 0, 0);",
+             CREATE TABLE workflow_history_allocation (
+                 singleton INTEGER PRIMARY KEY,
+                 allocation_kind TEXT NOT NULL,
+                 allocation_state TEXT NOT NULL,
+                 accounting_version INTEGER NOT NULL,
+                 byte_limit INTEGER NOT NULL,
+                 slot_limit INTEGER NOT NULL,
+                 summary_charge INTEGER NOT NULL,
+                 attachment_charge INTEGER NOT NULL,
+                 charged_bytes INTEGER NOT NULL,
+                 slots_used INTEGER NOT NULL,
+                 terminal_rows INTEGER NOT NULL
+             );
+             INSERT INTO workflow_history_allocation VALUES(
+                 1, 'configured', 'ready', 1, 134217728, 100000,
+                 16384, 1024, 0, 0, 0);",
     )
     .unwrap();
     drop(conn);
@@ -11108,22 +11108,22 @@ fn weak_schema_precedes_impossible_row_classification() {
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
         "DROP TABLE workflow_history_allocation;
-         CREATE TABLE workflow_history_allocation (
-             singleton INTEGER PRIMARY KEY,
-             allocation_kind TEXT NOT NULL,
-             allocation_state TEXT NOT NULL,
-             accounting_version INTEGER NOT NULL,
-             byte_limit INTEGER NOT NULL,
-             slot_limit INTEGER NOT NULL,
-             summary_charge INTEGER NOT NULL,
-             attachment_charge INTEGER NOT NULL,
-             charged_bytes INTEGER NOT NULL,
-             slots_used INTEGER NOT NULL,
-             terminal_rows INTEGER NOT NULL
-         );
-         INSERT INTO workflow_history_allocation VALUES(
-             1, 'CONFIGURED', 'ready', 1, 134217728, 100000,
-             16384, 1024, 0, 0, 0);",
+             CREATE TABLE workflow_history_allocation (
+                 singleton INTEGER PRIMARY KEY,
+                 allocation_kind TEXT NOT NULL,
+                 allocation_state TEXT NOT NULL,
+                 accounting_version INTEGER NOT NULL,
+                 byte_limit INTEGER NOT NULL,
+                 slot_limit INTEGER NOT NULL,
+                 summary_charge INTEGER NOT NULL,
+                 attachment_charge INTEGER NOT NULL,
+                 charged_bytes INTEGER NOT NULL,
+                 slots_used INTEGER NOT NULL,
+                 terminal_rows INTEGER NOT NULL
+             );
+             INSERT INTO workflow_history_allocation VALUES(
+                 1, 'CONFIGURED', 'ready', 1, 134217728, 100000,
+                 16384, 1024, 0, 0, 0);",
     )
     .unwrap();
     drop(conn);
@@ -11139,19 +11139,19 @@ fn allocation_discovery_rejects_case_variant_table_and_same_name_view() {
         (
             "case-variant-table",
             "ALTER TABLE workflow_history_allocation
-                 RENAME TO allocation_case_staging;
-             ALTER TABLE allocation_case_staging
-                 RENAME TO WORKFLOW_HISTORY_ALLOCATION;",
+                     RENAME TO allocation_case_staging;
+                 ALTER TABLE allocation_case_staging
+                     RENAME TO WORKFLOW_HISTORY_ALLOCATION;",
         ),
         (
             "same-name-view",
             "DROP TABLE workflow_history_allocation;
-             CREATE VIEW workflow_history_allocation(
-                 singleton, allocation_kind, allocation_state, accounting_version,
-                 byte_limit, slot_limit, summary_charge, attachment_charge,
-                 charged_bytes, slots_used, terminal_rows
-             ) AS SELECT 1, 'configured', 'ready', 1, 134217728, 100000,
-                         16384, 1024, 0, 0, 0;",
+                 CREATE VIEW workflow_history_allocation(
+                     singleton, allocation_kind, allocation_state, accounting_version,
+                     byte_limit, slot_limit, summary_charge, attachment_charge,
+                     charged_bytes, slots_used, terminal_rows
+                 ) AS SELECT 1, 'configured', 'ready', 1, 134217728, 100000,
+                             16384, 1024, 0, 0, 0;",
         ),
     ] {
         let directory = tempfile::tempdir().unwrap();
@@ -11175,35 +11175,35 @@ fn tagged_schema_normalization_preserves_quoted_check_literals() {
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
         "DROP TABLE workflow_history_allocation;
-         CREATE TABLE workflow_history_allocation (
-             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-             allocation_kind TEXT NOT NULL
-                 CHECK(allocation_kind IN ('CONFIGURED','platform')),
-             allocation_state TEXT NOT NULL
-                 CHECK(allocation_state IN ('migrating','ready')),
-             accounting_version INTEGER NOT NULL CHECK(accounting_version=1),
-             byte_limit INTEGER NOT NULL CHECK(byte_limit=134217728),
-             slot_limit INTEGER NOT NULL CHECK(slot_limit=100000),
-             summary_charge INTEGER NOT NULL CHECK(summary_charge=16384),
-             attachment_charge INTEGER NOT NULL CHECK(attachment_charge=1024),
-             charged_bytes INTEGER NOT NULL
-                 CHECK(charged_bytes>=0 AND charged_bytes<=byte_limit),
-             slots_used INTEGER NOT NULL
-                 CHECK(slots_used>=0 AND slots_used<=slot_limit),
-             terminal_rows INTEGER NOT NULL
-                 CHECK(terminal_rows>=0 AND terminal_rows<=slots_used),
-             CHECK(
-                 (allocation_kind='configured'
-                  AND charged_bytes=slots_used*(summary_charge+attachment_charge))
-                 OR
-                 (allocation_kind='platform' AND charged_bytes=0
-                  AND slots_used=0 AND terminal_rows=0)
-             )
-         );
-         PRAGMA ignore_check_constraints=ON;
-         INSERT INTO workflow_history_allocation VALUES(
-             1, 'configured', 'ready', 1, 134217728, 100000,
-             16384, 1024, 0, 0, 0);",
+             CREATE TABLE workflow_history_allocation (
+                 singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                 allocation_kind TEXT NOT NULL
+                     CHECK(allocation_kind IN ('CONFIGURED','platform')),
+                 allocation_state TEXT NOT NULL
+                     CHECK(allocation_state IN ('migrating','ready')),
+                 accounting_version INTEGER NOT NULL CHECK(accounting_version=1),
+                 byte_limit INTEGER NOT NULL CHECK(byte_limit=134217728),
+                 slot_limit INTEGER NOT NULL CHECK(slot_limit=100000),
+                 summary_charge INTEGER NOT NULL CHECK(summary_charge=16384),
+                 attachment_charge INTEGER NOT NULL CHECK(attachment_charge=1024),
+                 charged_bytes INTEGER NOT NULL
+                     CHECK(charged_bytes>=0 AND charged_bytes<=byte_limit),
+                 slots_used INTEGER NOT NULL
+                     CHECK(slots_used>=0 AND slots_used<=slot_limit),
+                 terminal_rows INTEGER NOT NULL
+                     CHECK(terminal_rows>=0 AND terminal_rows<=slots_used),
+                 CHECK(
+                     (allocation_kind='configured'
+                      AND charged_bytes=slots_used*(summary_charge+attachment_charge))
+                     OR
+                     (allocation_kind='platform' AND charged_bytes=0
+                      AND slots_used=0 AND terminal_rows=0)
+                 )
+             );
+             PRAGMA ignore_check_constraints=ON;
+             INSERT INTO workflow_history_allocation VALUES(
+                 1, 'configured', 'ready', 1, 134217728, 100000,
+                 16384, 1024, 0, 0, 0);",
     )
     .unwrap();
     drop(conn);
@@ -11262,15 +11262,15 @@ fn tagged_configured_fused_primary_key_schema_is_migration_without_mutation() {
     conn.execute_batch(&weak_ddl).unwrap();
     conn.execute(
         "INSERT INTO workflow_history_allocation VALUES(
-             1, 'configured', 'ready', 1, 134217728, 100000,
-             16384, 1024, 0, 0, 0)",
+                 1, 'configured', 'ready', 1, 134217728, 100000,
+                 16384, 1024, 0, 0, 0)",
         [],
     )
     .unwrap();
     let (declared_type, primary_key): (String, i64) = conn
         .query_row(
             "SELECT type, pk FROM pragma_table_info('workflow_history_allocation')
-             WHERE name='singleton'",
+                 WHERE name='singleton'",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -11297,8 +11297,8 @@ fn tagged_allocation_requires_exactly_one_row() {
         .unwrap();
     conn.execute(
         "INSERT INTO workflow_history_allocation VALUES(
-             2, 'configured', 'ready', 1, 134217728, 100000,
-             16384, 1024, 0, 0, 0)",
+                 2, 'configured', 'ready', 1, 134217728, 100000,
+                 16384, 1024, 0, 0, 0)",
         [],
     )
     .unwrap();
@@ -11333,25 +11333,25 @@ fn configured_legacy_migration_normalizes_summary_and_attachment_charge() {
         conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
         conn.execute(
             "INSERT INTO attempt_identities(
-                 attempt_id, execution_id, ordinal, owner_surface, history_disposition)
-             VALUES('attempt-legacy-charge','exec-legacy-charge',0,'offline',1)",
+                     attempt_id, execution_id, ordinal, owner_surface, history_disposition)
+                 VALUES('attempt-legacy-charge','exec-legacy-charge',0,'offline',1)",
             [],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO workflow_attempt_summaries(
-                 attempt_id, execution_id, ordinal, workflow, task_class, surface,
-                 policy, workload_fingerprint, started_ms, completed_ms, status,
-                 prompt_acceptance, pinned, charged_bytes, reservation_json, terminal_json)
-             VALUES('attempt-legacy-charge','exec-legacy-charge',0,'legacy','legacy',
-                    'offline','r2f0a','shape-legacy',1,2,'terminal',
-                    'not_dispatched',0,7,'{}','{}')",
+                     attempt_id, execution_id, ordinal, workflow, task_class, surface,
+                     policy, workload_fingerprint, started_ms, completed_ms, status,
+                     prompt_acceptance, pinned, charged_bytes, reservation_json, terminal_json)
+                 VALUES('attempt-legacy-charge','exec-legacy-charge',0,'legacy','legacy',
+                        'offline','r2f0a','shape-legacy',1,2,'terminal',
+                        'not_dispatched',0,7,'{}','{}')",
             [],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO workflow_history_attachment(attempt_id, charged_bytes)
-             VALUES('attempt-orphan-legacy-charge', 1024)",
+                 VALUES('attempt-orphan-legacy-charge', 1024)",
             [],
         )
         .unwrap();
@@ -11363,12 +11363,12 @@ fn configured_legacy_migration_normalizes_summary_and_attachment_charge() {
     let normalized: (i64, i64, i64, i64, i64) = conn
         .query_row(
             "SELECT summary.charged_bytes, attachment.charged_bytes,
-                    allocation.charged_bytes, allocation.slots_used,
-                    allocation.terminal_rows
-             FROM workflow_attempt_summaries summary
-             JOIN workflow_history_attachment attachment USING(attempt_id)
-             JOIN workflow_history_allocation allocation ON allocation.singleton=1
-             WHERE summary.attempt_id='attempt-legacy-charge'",
+                        allocation.charged_bytes, allocation.slots_used,
+                        allocation.terminal_rows
+                 FROM workflow_attempt_summaries summary
+                 JOIN workflow_history_attachment attachment USING(attempt_id)
+                 JOIN workflow_history_allocation allocation ON allocation.singleton=1
+                 WHERE summary.attempt_id='attempt-legacy-charge'",
             [],
             |row| {
                 Ok((
@@ -11385,7 +11385,7 @@ fn configured_legacy_migration_normalizes_summary_and_attachment_charge() {
     let orphan: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM workflow_history_attachment
-             WHERE attempt_id='attempt-orphan-legacy-charge'",
+                 WHERE attempt_id='attempt-orphan-legacy-charge'",
             [],
             |row| row.get(0),
         )
@@ -11446,21 +11446,21 @@ async fn platform_legacy_migration_normalizes_inflated_active_and_pinned_charges
         ] {
             conn.execute(
                 "INSERT INTO attempt_identities(
-                     attempt_id, execution_id, ordinal, owner_surface, history_disposition)
-                 VALUES(?1, ?2, 0, 'offline', 1)",
+                         attempt_id, execution_id, ordinal, owner_surface, history_disposition)
+                     VALUES(?1, ?2, 0, 'offline', 1)",
                 rusqlite::params![attempt, execution],
             )
             .unwrap();
             conn.execute(
                 "INSERT INTO workflow_attempt_summaries(
-                     attempt_id, execution_id, ordinal, workflow, task_class, surface,
-                     policy, workload_fingerprint, started_ms, completed_ms, status,
-                     prompt_acceptance, pinned, charged_bytes, reservation_json, terminal_json)
-                 VALUES(?1, ?2, 0, 'legacy', 'legacy', 'offline', 'r2f0a',
-                        'shape-legacy', 1,
-                        CASE WHEN ?3='terminal' THEN 2 ELSE NULL END,
-                        ?3, 'not_dispatched', ?4, ?5, '{}',
-                        CASE WHEN ?3='terminal' THEN '{}' ELSE NULL END)",
+                         attempt_id, execution_id, ordinal, workflow, task_class, surface,
+                         policy, workload_fingerprint, started_ms, completed_ms, status,
+                         prompt_acceptance, pinned, charged_bytes, reservation_json, terminal_json)
+                     VALUES(?1, ?2, 0, 'legacy', 'legacy', 'offline', 'r2f0a',
+                            'shape-legacy', 1,
+                            CASE WHEN ?3='terminal' THEN 2 ELSE NULL END,
+                            ?3, 'not_dispatched', ?4, ?5, '{}',
+                            CASE WHEN ?3='terminal' THEN '{}' ELSE NULL END)",
                 rusqlite::params![attempt, execution, status, pinned, charge],
             )
             .unwrap();
@@ -11475,7 +11475,7 @@ async fn platform_legacy_migration_normalizes_inflated_active_and_pinned_charges
         let mut statement = conn
             .prepare(
                 "SELECT charged_bytes FROM workflow_attempt_summaries
-                 ORDER BY attempt_id",
+                     ORDER BY attempt_id",
             )
             .unwrap();
         statement
@@ -11491,7 +11491,7 @@ async fn platform_legacy_migration_normalizes_inflated_active_and_pinned_charges
         .unwrap()
         .query_row(
             "SELECT charged_bytes, slots_used, terminal_rows
-             FROM workflow_history_allocation WHERE singleton=1",
+                 FROM workflow_history_allocation WHERE singleton=1",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -11529,8 +11529,8 @@ async fn tagged_platform_reopen_normalizes_inflated_active_and_pinned_charges() 
         let conn = platform.conn.lock().unwrap();
         conn.execute(
             "UPDATE workflow_attempt_summaries
-             SET charged_bytes=CASE status
-                 WHEN 'active' THEN 134217728 ELSE 67108864 END",
+                 SET charged_bytes=CASE status
+                     WHEN 'active' THEN 134217728 ELSE 67108864 END",
             [],
         )
         .unwrap();
@@ -11544,7 +11544,7 @@ async fn tagged_platform_reopen_normalizes_inflated_active_and_pinned_charges() 
         let mut statement = conn
             .prepare(
                 "SELECT status, charged_bytes FROM workflow_attempt_summaries
-                 ORDER BY attempt_id",
+                     ORDER BY attempt_id",
             )
             .unwrap();
         statement
@@ -11566,7 +11566,7 @@ async fn tagged_platform_reopen_normalizes_inflated_active_and_pinned_charges() 
         .unwrap()
         .query_row(
             "SELECT charged_bytes, slots_used, terminal_rows
-             FROM workflow_history_allocation WHERE singleton=1",
+                 FROM workflow_history_allocation WHERE singleton=1",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -12064,8 +12064,8 @@ fn public_platform_writer_retargets_to_live_untagged_wal_and_migrates_under_lock
         connection
             .execute_batch(
                 "PRAGMA wal_autocheckpoint=0;
-                 CREATE TABLE current_wal_marker(value INTEGER NOT NULL);
-                 INSERT INTO current_wal_marker VALUES(1);",
+                     CREATE TABLE current_wal_marker(value INTEGER NOT NULL);
+                     INSERT INTO current_wal_marker VALUES(1);",
             )
             .unwrap();
     }
@@ -12154,8 +12154,8 @@ fn public_platform_writer_retargets_to_live_untagged_wal_and_migrates_under_lock
     let allocation: (i64, String, String, i64, i64, i64) = connection
         .query_row(
             "SELECT COUNT(*), allocation_kind, allocation_state,
-                    charged_bytes, slots_used, terminal_rows
-             FROM workflow_history_allocation WHERE singleton=1",
+                        charged_bytes, slots_used, terminal_rows
+                 FROM workflow_history_allocation WHERE singleton=1",
             [],
             |row| {
                 Ok((
@@ -12219,8 +12219,8 @@ fn untagged_wal_crash_process_helper() {
     connection
         .execute_batch(
             "PRAGMA wal_autocheckpoint=0;
-             CREATE TABLE crash_wal_marker(value INTEGER NOT NULL);
-             INSERT INTO crash_wal_marker VALUES(1);",
+                 CREATE TABLE crash_wal_marker(value INTEGER NOT NULL);
+                 INSERT INTO crash_wal_marker VALUES(1);",
         )
         .unwrap();
     unsafe { libc::_exit(17) };
@@ -12284,7 +12284,7 @@ fn public_platform_writer_recovers_untagged_crash_residue_wal_and_shm() {
     let allocation: (String, String, i64, i64, i64) = connection
         .query_row(
             "SELECT allocation_kind, allocation_state, charged_bytes, slots_used, terminal_rows
-             FROM workflow_history_allocation WHERE singleton=1",
+                 FROM workflow_history_allocation WHERE singleton=1",
             [],
             |row| {
                 Ok((
@@ -12331,7 +12331,7 @@ fn canonical_probe_preserves_rollback_wrong_kind_and_corruption_precedence() {
                     connection
                         .execute(
                             "UPDATE workflow_history_allocation SET charged_bytes=1
-                             WHERE singleton=1",
+                                 WHERE singleton=1",
                             [],
                         )
                         .unwrap();
@@ -12413,8 +12413,8 @@ fn configured_wal_wrong_kind_inspection_uses_current_state_and_only_sqlite_sidec
     writer
         .execute_batch(
             "PRAGMA wal_autocheckpoint=0;
-             CREATE TABLE IF NOT EXISTS current_wal_marker(value INTEGER);
-             INSERT INTO current_wal_marker VALUES(1);",
+                 CREATE TABLE IF NOT EXISTS current_wal_marker(value INTEGER);
+                 INSERT INTO current_wal_marker VALUES(1);",
         )
         .unwrap();
     assert!(
@@ -12951,182 +12951,182 @@ fn create_pre_history_task_store_fixture_with_task_id(
 ) {
     let conn = rusqlite::Connection::open(path).unwrap();
     let mut schema_and_rows = "CREATE TABLE sessions (
-             task_id TEXT PRIMARY KEY,
-             session_id TEXT,
-             pending_request_id TEXT,
-             pending_kind TEXT,
-             created_at INTEGER NOT NULL DEFAULT 0,
-             peer_task_id TEXT,
-             cancel_requested INTEGER NOT NULL DEFAULT 0,
-             fanout INTEGER NOT NULL DEFAULT 0
-         );
-         CREATE TABLE tasks (
-             __TASK_ID_DEFINITION__,
-             workflow TEXT NOT NULL,
-             status TEXT NOT NULL,
-             result TEXT,
-             error TEXT,
-             created_ms INTEGER NOT NULL,
-             updated_ms INTEGER NOT NULL,
-             last_artifact_ms INTEGER,
-             artifacts_purged_at INTEGER,
-             input TEXT NOT NULL DEFAULT '',
-             workflow_spec_json TEXT,
-             resume_attempts INTEGER NOT NULL DEFAULT 0,
-             last_resume_ms INTEGER,
-             session_cwd TEXT,
-             last_event_seq INTEGER NOT NULL DEFAULT 0,
-             terminal_seq INTEGER,
-             journal_complete_from_birth INTEGER NOT NULL DEFAULT 0,
-             batch_id TEXT,
-             item_id TEXT
-         );
-         CREATE INDEX idx_tasks_updated ON tasks(updated_ms);
-         CREATE UNIQUE INDEX idx_tasks_batch_item
-             ON tasks(batch_id, item_id) WHERE batch_id IS NOT NULL;
-         CREATE INDEX idx_tasks_artifact_retention
-             ON tasks(status, updated_ms, last_artifact_ms);
-         CREATE TABLE task_node_checkpoints (
-             task_id TEXT NOT NULL,
-             node_id TEXT NOT NULL,
-             output TEXT NOT NULL,
-             ok INTEGER NOT NULL,
-             ts INTEGER NOT NULL,
-             usage_json TEXT,
-             seq INTEGER,
-             PRIMARY KEY (task_id, node_id),
-             FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
-         );
-         CREATE TABLE task_node_starts (
-             task_id TEXT NOT NULL,
-             node_id TEXT NOT NULL,
-             seq INTEGER NOT NULL,
-             ts INTEGER NOT NULL,
-             PRIMARY KEY (task_id, node_id),
-             FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
-         );
-         CREATE TABLE task_journal (
-             task_id TEXT NOT NULL,
-             seq INTEGER NOT NULL,
-             event_json TEXT NOT NULL,
-             PRIMARY KEY (task_id, seq),
-             FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
-         );
-         CREATE TABLE turn_log (
-             turn_id TEXT PRIMARY KEY,
-             session_id TEXT NOT NULL,
-             task_id TEXT,
-             workflow TEXT,
-             node TEXT,
-             attempt INTEGER NOT NULL,
-             agent TEXT NOT NULL,
-             model TEXT,
-             effort TEXT,
-             mode TEXT,
-             prompt_id TEXT,
-             started_ms INTEGER,
-             completed_ms INTEGER,
-             latency_ms INTEGER,
-             ttft_ms INTEGER,
-             outcome TEXT,
-             failure_class TEXT,
-             input_tokens INTEGER,
-             output_tokens INTEGER,
-             thought_tokens INTEGER,
-             cached_read_tokens INTEGER,
-             cached_write_tokens INTEGER,
-             cost_amount REAL,
-             cost_currency TEXT,
-             traceparent TEXT,
-             usage_finalized_ms INTEGER,
-             usage_finalization_kind TEXT NOT NULL DEFAULT 'pending'
-         );
-         CREATE INDEX idx_turn_log_completed ON turn_log(completed_ms);
-         CREATE INDEX idx_turn_log_task ON turn_log(task_id, node);
-         CREATE INDEX idx_turn_log_eval ON turn_log(prompt_id, model, effort);
-         CREATE INDEX idx_turn_log_retention
-             ON turn_log(usage_finalized_ms, completed_ms);
-         CREATE TABLE batch (
-             id TEXT PRIMARY KEY,
-             workflow TEXT NOT NULL,
-             concurrency INTEGER NOT NULL,
-             total INTEGER NOT NULL,
-             status TEXT NOT NULL,
-             items_json TEXT NOT NULL,
-             error TEXT,
-             created_ms INTEGER NOT NULL,
-             updated_ms INTEGER NOT NULL
-         );
-         CREATE TABLE harvest_raw_records_v1 (
-             audit_id TEXT PRIMARY KEY NOT NULL,
-             task_id TEXT NOT NULL,
-             run_id TEXT NOT NULL,
-             node_id TEXT NOT NULL,
-             attempt_id INTEGER NOT NULL
-                 CHECK (attempt_id >= 0 AND attempt_id <= 4294967295),
-             turn_id TEXT NOT NULL,
-             backend_id TEXT NOT NULL,
-             producer_id TEXT NOT NULL,
-             declared_capability_json TEXT NOT NULL,
-             raw_body TEXT NOT NULL,
-             raw_len_bytes INTEGER NOT NULL CHECK (raw_len_bytes >= 0),
-             raw_body_sha256 BLOB NOT NULL CHECK (length(raw_body_sha256) = 32),
-             prefix_attestation_json TEXT NOT NULL,
-             provenance_sha256 BLOB NOT NULL CHECK (length(provenance_sha256) = 32),
-             created_at_ms INTEGER NOT NULL,
-             UNIQUE (run_id, node_id, attempt_id, turn_id)
-         );
-         CREATE TABLE harvest_sanitization_decisions_v1 (
-             audit_id TEXT PRIMARY KEY NOT NULL,
-             mode TEXT NOT NULL CHECK (mode IN ('off', 'attested_prefix_v1')),
-             decision TEXT NOT NULL CHECK (decision IN (
-                 'kept_off',
-                 'kept_no_attestation',
-                 'kept_invalid_attestation',
-                 'kept_suspicious_attestation',
-                 'kept_zero_prefix',
-                 'cut_attested'
-             )),
-             reason TEXT,
-             node_id TEXT NOT NULL,
-             producer_id TEXT NOT NULL,
-             issuer_id TEXT,
-             raw_body_sha256 BLOB NOT NULL CHECK (length(raw_body_sha256) = 32),
-             effective_body_sha256 BLOB NOT NULL CHECK (length(effective_body_sha256) = 32),
-             raw_len_bytes INTEGER NOT NULL CHECK (raw_len_bytes >= 0),
-             effective_len_bytes INTEGER NOT NULL CHECK (effective_len_bytes >= 0),
-             cut_byte_offset INTEGER CHECK (cut_byte_offset >= 0),
-             provenance_sha256 BLOB NOT NULL CHECK (length(provenance_sha256) = 32),
-             suspicious_threshold_percent INTEGER NOT NULL
-                 CHECK (suspicious_threshold_percent = 90),
-             created_at_ms INTEGER NOT NULL,
-             FOREIGN KEY (audit_id) REFERENCES harvest_raw_records_v1(audit_id)
-                 ON DELETE CASCADE
-         );
-         CREATE INDEX harvest_raw_records_v1_task_idx
-             ON harvest_raw_records_v1(task_id, created_at_ms, audit_id);
-         CREATE INDEX harvest_raw_records_v1_attempt_idx
-             ON harvest_raw_records_v1(run_id, node_id, attempt_id, turn_id);
-         INSERT INTO tasks(
-             id, workflow, status, result, created_ms, updated_ms, input,
-             last_event_seq, terminal_seq, journal_complete_from_birth
-         ) VALUES(
-             'legacy-task', 'legacy-workflow', 'completed', 'legacy-result',
-             100, 200, 'legacy-input', 2, 2, 1
-         );
-         INSERT INTO sessions(task_id, session_id, created_at)
-             VALUES('legacy-task', 'legacy-session', 100);
-         INSERT INTO task_node_checkpoints(
-             task_id, node_id, output, ok, ts, usage_json, seq
-         ) VALUES(
-             'legacy-task', 'legacy-node', 'legacy-output', 1, 150, NULL, 1
-         );
-         INSERT INTO task_node_starts(task_id, node_id, seq, ts)
-             VALUES('legacy-task', 'legacy-node', 1, 125);
-         INSERT INTO task_journal(task_id, seq, event_json)
-             VALUES('legacy-task', 2, '{\"legacy\":true}');
-         INSERT INTO turn_log(turn_id, session_id, task_id, attempt, agent)
-             VALUES('legacy-turn', 'legacy-session', 'legacy-task', 1, 'codex');"
+                 task_id TEXT PRIMARY KEY,
+                 session_id TEXT,
+                 pending_request_id TEXT,
+                 pending_kind TEXT,
+                 created_at INTEGER NOT NULL DEFAULT 0,
+                 peer_task_id TEXT,
+                 cancel_requested INTEGER NOT NULL DEFAULT 0,
+                 fanout INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE tasks (
+                 __TASK_ID_DEFINITION__,
+                 workflow TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 result TEXT,
+                 error TEXT,
+                 created_ms INTEGER NOT NULL,
+                 updated_ms INTEGER NOT NULL,
+                 last_artifact_ms INTEGER,
+                 artifacts_purged_at INTEGER,
+                 input TEXT NOT NULL DEFAULT '',
+                 workflow_spec_json TEXT,
+                 resume_attempts INTEGER NOT NULL DEFAULT 0,
+                 last_resume_ms INTEGER,
+                 session_cwd TEXT,
+                 last_event_seq INTEGER NOT NULL DEFAULT 0,
+                 terminal_seq INTEGER,
+                 journal_complete_from_birth INTEGER NOT NULL DEFAULT 0,
+                 batch_id TEXT,
+                 item_id TEXT
+             );
+             CREATE INDEX idx_tasks_updated ON tasks(updated_ms);
+             CREATE UNIQUE INDEX idx_tasks_batch_item
+                 ON tasks(batch_id, item_id) WHERE batch_id IS NOT NULL;
+             CREATE INDEX idx_tasks_artifact_retention
+                 ON tasks(status, updated_ms, last_artifact_ms);
+             CREATE TABLE task_node_checkpoints (
+                 task_id TEXT NOT NULL,
+                 node_id TEXT NOT NULL,
+                 output TEXT NOT NULL,
+                 ok INTEGER NOT NULL,
+                 ts INTEGER NOT NULL,
+                 usage_json TEXT,
+                 seq INTEGER,
+                 PRIMARY KEY (task_id, node_id),
+                 FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+             );
+             CREATE TABLE task_node_starts (
+                 task_id TEXT NOT NULL,
+                 node_id TEXT NOT NULL,
+                 seq INTEGER NOT NULL,
+                 ts INTEGER NOT NULL,
+                 PRIMARY KEY (task_id, node_id),
+                 FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+             );
+             CREATE TABLE task_journal (
+                 task_id TEXT NOT NULL,
+                 seq INTEGER NOT NULL,
+                 event_json TEXT NOT NULL,
+                 PRIMARY KEY (task_id, seq),
+                 FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+             );
+             CREATE TABLE turn_log (
+                 turn_id TEXT PRIMARY KEY,
+                 session_id TEXT NOT NULL,
+                 task_id TEXT,
+                 workflow TEXT,
+                 node TEXT,
+                 attempt INTEGER NOT NULL,
+                 agent TEXT NOT NULL,
+                 model TEXT,
+                 effort TEXT,
+                 mode TEXT,
+                 prompt_id TEXT,
+                 started_ms INTEGER,
+                 completed_ms INTEGER,
+                 latency_ms INTEGER,
+                 ttft_ms INTEGER,
+                 outcome TEXT,
+                 failure_class TEXT,
+                 input_tokens INTEGER,
+                 output_tokens INTEGER,
+                 thought_tokens INTEGER,
+                 cached_read_tokens INTEGER,
+                 cached_write_tokens INTEGER,
+                 cost_amount REAL,
+                 cost_currency TEXT,
+                 traceparent TEXT,
+                 usage_finalized_ms INTEGER,
+                 usage_finalization_kind TEXT NOT NULL DEFAULT 'pending'
+             );
+             CREATE INDEX idx_turn_log_completed ON turn_log(completed_ms);
+             CREATE INDEX idx_turn_log_task ON turn_log(task_id, node);
+             CREATE INDEX idx_turn_log_eval ON turn_log(prompt_id, model, effort);
+             CREATE INDEX idx_turn_log_retention
+                 ON turn_log(usage_finalized_ms, completed_ms);
+             CREATE TABLE batch (
+                 id TEXT PRIMARY KEY,
+                 workflow TEXT NOT NULL,
+                 concurrency INTEGER NOT NULL,
+                 total INTEGER NOT NULL,
+                 status TEXT NOT NULL,
+                 items_json TEXT NOT NULL,
+                 error TEXT,
+                 created_ms INTEGER NOT NULL,
+                 updated_ms INTEGER NOT NULL
+             );
+             CREATE TABLE harvest_raw_records_v1 (
+                 audit_id TEXT PRIMARY KEY NOT NULL,
+                 task_id TEXT NOT NULL,
+                 run_id TEXT NOT NULL,
+                 node_id TEXT NOT NULL,
+                 attempt_id INTEGER NOT NULL
+                     CHECK (attempt_id >= 0 AND attempt_id <= 4294967295),
+                 turn_id TEXT NOT NULL,
+                 backend_id TEXT NOT NULL,
+                 producer_id TEXT NOT NULL,
+                 declared_capability_json TEXT NOT NULL,
+                 raw_body TEXT NOT NULL,
+                 raw_len_bytes INTEGER NOT NULL CHECK (raw_len_bytes >= 0),
+                 raw_body_sha256 BLOB NOT NULL CHECK (length(raw_body_sha256) = 32),
+                 prefix_attestation_json TEXT NOT NULL,
+                 provenance_sha256 BLOB NOT NULL CHECK (length(provenance_sha256) = 32),
+                 created_at_ms INTEGER NOT NULL,
+                 UNIQUE (run_id, node_id, attempt_id, turn_id)
+             );
+             CREATE TABLE harvest_sanitization_decisions_v1 (
+                 audit_id TEXT PRIMARY KEY NOT NULL,
+                 mode TEXT NOT NULL CHECK (mode IN ('off', 'attested_prefix_v1')),
+                 decision TEXT NOT NULL CHECK (decision IN (
+                     'kept_off',
+                     'kept_no_attestation',
+                     'kept_invalid_attestation',
+                     'kept_suspicious_attestation',
+                     'kept_zero_prefix',
+                     'cut_attested'
+                 )),
+                 reason TEXT,
+                 node_id TEXT NOT NULL,
+                 producer_id TEXT NOT NULL,
+                 issuer_id TEXT,
+                 raw_body_sha256 BLOB NOT NULL CHECK (length(raw_body_sha256) = 32),
+                 effective_body_sha256 BLOB NOT NULL CHECK (length(effective_body_sha256) = 32),
+                 raw_len_bytes INTEGER NOT NULL CHECK (raw_len_bytes >= 0),
+                 effective_len_bytes INTEGER NOT NULL CHECK (effective_len_bytes >= 0),
+                 cut_byte_offset INTEGER CHECK (cut_byte_offset >= 0),
+                 provenance_sha256 BLOB NOT NULL CHECK (length(provenance_sha256) = 32),
+                 suspicious_threshold_percent INTEGER NOT NULL
+                     CHECK (suspicious_threshold_percent = 90),
+                 created_at_ms INTEGER NOT NULL,
+                 FOREIGN KEY (audit_id) REFERENCES harvest_raw_records_v1(audit_id)
+                     ON DELETE CASCADE
+             );
+             CREATE INDEX harvest_raw_records_v1_task_idx
+                 ON harvest_raw_records_v1(task_id, created_at_ms, audit_id);
+             CREATE INDEX harvest_raw_records_v1_attempt_idx
+                 ON harvest_raw_records_v1(run_id, node_id, attempt_id, turn_id);
+             INSERT INTO tasks(
+                 id, workflow, status, result, created_ms, updated_ms, input,
+                 last_event_seq, terminal_seq, journal_complete_from_birth
+             ) VALUES(
+                 'legacy-task', 'legacy-workflow', 'completed', 'legacy-result',
+                 100, 200, 'legacy-input', 2, 2, 1
+             );
+             INSERT INTO sessions(task_id, session_id, created_at)
+                 VALUES('legacy-task', 'legacy-session', 100);
+             INSERT INTO task_node_checkpoints(
+                 task_id, node_id, output, ok, ts, usage_json, seq
+             ) VALUES(
+                 'legacy-task', 'legacy-node', 'legacy-output', 1, 150, NULL, 1
+             );
+             INSERT INTO task_node_starts(task_id, node_id, seq, ts)
+                 VALUES('legacy-task', 'legacy-node', 1, 125);
+             INSERT INTO task_journal(task_id, seq, event_json)
+                 VALUES('legacy-task', 2, '{\"legacy\":true}');
+             INSERT INTO turn_log(turn_id, session_id, task_id, attempt, agent)
+                 VALUES('legacy-turn', 'legacy-session', 'legacy-task', 1, 'codex');"
         .replace("__TASK_ID_DEFINITION__", task_id_definition);
     if !include_legacy_rows {
         schema_and_rows.truncate(
@@ -13148,13 +13148,13 @@ fn create_tagged_v021_task_store_fixture(path: &std::path::Path) {
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.execute_batch(
         "DROP INDEX idx_tasks_artifact_retention;
-         DROP INDEX idx_turn_log_retention;
-         DROP TABLE harvest_sanitization_decisions_v1;
-         DROP TABLE harvest_raw_records_v1;
-         ALTER TABLE tasks DROP COLUMN last_artifact_ms;
-         ALTER TABLE tasks DROP COLUMN artifacts_purged_at;
-         ALTER TABLE turn_log DROP COLUMN usage_finalized_ms;
-         ALTER TABLE turn_log DROP COLUMN usage_finalization_kind;",
+             DROP INDEX idx_turn_log_retention;
+             DROP TABLE harvest_sanitization_decisions_v1;
+             DROP TABLE harvest_raw_records_v1;
+             ALTER TABLE tasks DROP COLUMN last_artifact_ms;
+             ALTER TABLE tasks DROP COLUMN artifacts_purged_at;
+             ALTER TABLE turn_log DROP COLUMN usage_finalized_ms;
+             ALTER TABLE turn_log DROP COLUMN usage_finalization_kind;",
     )
     .unwrap();
 }
@@ -13189,7 +13189,7 @@ fn configured_writer_migrates_pre_history_task_store_without_data_loss() {
     let task: (String, String, String, String, i64, i64) = conn
         .query_row(
             "SELECT workflow, status, result, input, last_event_seq, terminal_seq
-             FROM tasks WHERE id='legacy-task'",
+                 FROM tasks WHERE id='legacy-task'",
             [],
             |row| {
                 Ok((
@@ -13217,11 +13217,11 @@ fn configured_writer_migrates_pre_history_task_store_without_data_loss() {
     let legacy_rows: (i64, i64, i64, i64, i64) = conn
         .query_row(
             "SELECT
-                 (SELECT COUNT(*) FROM sessions WHERE task_id='legacy-task'),
-                 (SELECT COUNT(*) FROM task_node_checkpoints WHERE task_id='legacy-task'),
-                 (SELECT COUNT(*) FROM task_node_starts WHERE task_id='legacy-task'),
-                 (SELECT COUNT(*) FROM task_journal WHERE task_id='legacy-task'),
-                 (SELECT COUNT(*) FROM turn_log WHERE task_id='legacy-task')",
+                     (SELECT COUNT(*) FROM sessions WHERE task_id='legacy-task'),
+                     (SELECT COUNT(*) FROM task_node_checkpoints WHERE task_id='legacy-task'),
+                     (SELECT COUNT(*) FROM task_node_starts WHERE task_id='legacy-task'),
+                     (SELECT COUNT(*) FROM task_journal WHERE task_id='legacy-task'),
+                     (SELECT COUNT(*) FROM turn_log WHERE task_id='legacy-task')",
             [],
             |row| {
                 Ok((
@@ -13238,8 +13238,8 @@ fn configured_writer_migrates_pre_history_task_store_without_data_loss() {
     let allocation: (String, String, i64, i64, i64) = conn
         .query_row(
             "SELECT allocation_kind, allocation_state, charged_bytes,
-                    slots_used, terminal_rows
-             FROM workflow_history_allocation WHERE singleton=1",
+                        slots_used, terminal_rows
+                 FROM workflow_history_allocation WHERE singleton=1",
             [],
             |row| {
                 Ok((
@@ -13267,7 +13267,7 @@ fn configured_writer_additively_migrates_r2f0a_attachment_columns() {
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
         "ALTER TABLE workflow_history_attachment DROP COLUMN activity_json;
-         ALTER TABLE workflow_history_attachment DROP COLUMN activity_overflow;",
+             ALTER TABLE workflow_history_attachment DROP COLUMN activity_overflow;",
     )
     .unwrap();
     drop(conn);
@@ -13320,9 +13320,9 @@ fn configured_openers_reject_pre_history_store_without_task_primary_key() {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
             "PRAGMA foreign_keys=OFF;
-             INSERT INTO tasks(id, workflow, status, created_ms, updated_ms, input)
-                 VALUES('duplicate-task', 'one', 'working', 1, 1, ''),
-                       ('duplicate-task', 'two', 'working', 2, 2, '');",
+                 INSERT INTO tasks(id, workflow, status, created_ms, updated_ms, input)
+                     VALUES('duplicate-task', 'one', 'working', 1, 1, ''),
+                           ('duplicate-task', 'two', 'working', 2, 2, '');",
         )
         .unwrap();
         drop(conn);
@@ -13415,19 +13415,19 @@ fn configured_openers_reject_noncanonical_pre_history_schema_metadata() {
             "index",
             None,
             "DROP INDEX idx_tasks_updated;
-             CREATE UNIQUE INDEX idx_tasks_updated ON tasks(status);",
+                 CREATE UNIQUE INDEX idx_tasks_updated ON tasks(status);",
         ),
         (
             "trigger",
             None,
             "CREATE TRIGGER unexpected_task_trigger AFTER INSERT ON tasks
-                 BEGIN UPDATE tasks SET updated_ms=updated_ms WHERE id=NEW.id; END;",
+                     BEGIN UPDATE tasks SET updated_ms=updated_ms WHERE id=NEW.id; END;",
         ),
         (
             "generated-column",
             None,
             "ALTER TABLE batch ADD COLUMN generated_status TEXT
-                 GENERATED ALWAYS AS (status) VIRTUAL;",
+                     GENERATED ALWAYS AS (status) VIRTUAL;",
         ),
     ];
 
@@ -13649,10 +13649,10 @@ fn history_writers_reject_unknown_schema_created_after_absence_admission() {
         writer
             .execute_batch(
                 "CREATE TABLE unrelated_payload(
-                     id INTEGER PRIMARY KEY,
-                     payload TEXT NOT NULL
-                 );
-                 INSERT INTO unrelated_payload(payload) VALUES('external');",
+                         id INTEGER PRIMARY KEY,
+                         payload TEXT NOT NULL
+                     );
+                     INSERT INTO unrelated_payload(payload) VALUES('external');",
             )
             .unwrap();
         drop(writer);
@@ -13683,14 +13683,14 @@ fn configured_writer_refuses_partial_pre_history_schema_without_database_mutatio
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
         "CREATE TABLE attempt_identities (
-             attempt_id TEXT PRIMARY KEY,
-             execution_id TEXT NOT NULL,
-             ordinal INTEGER NOT NULL,
-             task_id TEXT,
-             owner_surface TEXT NOT NULL,
-             history_disposition INTEGER NOT NULL DEFAULT 0,
-             history_unavailable_reason TEXT
-         );",
+                 attempt_id TEXT PRIMARY KEY,
+                 execution_id TEXT NOT NULL,
+                 ordinal INTEGER NOT NULL,
+                 task_id TEXT,
+                 owner_surface TEXT NOT NULL,
+                 history_disposition INTEGER NOT NULL DEFAULT 0,
+                 history_unavailable_reason TEXT
+             );",
     )
     .unwrap();
     drop(conn);
@@ -13713,16 +13713,16 @@ fn configured_writer_refuses_case_variant_pre_history_namespace_objects() {
         (
             "case-variant-legacy-table.sqlite",
             "CREATE TABLE Task_Attempt_Identities(
-                 task_id TEXT PRIMARY KEY,
-                 attempt_id TEXT NOT NULL,
-                 execution_id TEXT NOT NULL,
-                 ordinal INTEGER NOT NULL
-             );",
+                     task_id TEXT PRIMARY KEY,
+                     attempt_id TEXT NOT NULL,
+                     execution_id TEXT NOT NULL,
+                     ordinal INTEGER NOT NULL
+                 );",
         ),
         (
             "case-variant-attachment-view.sqlite",
             "CREATE VIEW Workflow_History_Attachment AS
-                 SELECT id AS attempt_id, 1024 AS charged_bytes FROM tasks;",
+                     SELECT id AS attempt_id, 1024 AS charged_bytes FROM tasks;",
         ),
     ] {
         let directory = tempfile::tempdir().unwrap();
@@ -13753,10 +13753,10 @@ fn configured_writer_refuses_current_store_with_history_namespace_removed() {
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
         "DROP TABLE task_attempt_locators;
-         DROP TABLE attempt_identities;
-         DROP TABLE workflow_attempt_summaries;
-         DROP TABLE workflow_history_attachment;
-         DROP TABLE workflow_history_rewrite_reserve;",
+             DROP TABLE attempt_identities;
+             DROP TABLE workflow_attempt_summaries;
+             DROP TABLE workflow_history_attachment;
+             DROP TABLE workflow_history_rewrite_reserve;",
     )
     .unwrap();
     drop(conn);
@@ -13789,8 +13789,8 @@ fn platform_writer_migrates_tagged_v021_pre_history_task_store() {
     let allocation: (String, String, i64, i64, i64) = conn
         .query_row(
             "SELECT allocation_kind, allocation_state, charged_bytes,
-                    slots_used, terminal_rows
-             FROM workflow_history_allocation WHERE singleton=1",
+                        slots_used, terminal_rows
+                 FROM workflow_history_allocation WHERE singleton=1",
             [],
             |row| {
                 Ok((
@@ -13954,7 +13954,7 @@ fn explicit_migration_refuses_unknown_untagged_database_without_mutation() {
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
         "CREATE TABLE unrelated_payload(id INTEGER PRIMARY KEY, payload BLOB);
-         INSERT INTO unrelated_payload(payload) VALUES(zeroblob(4096));",
+             INSERT INTO unrelated_payload(payload) VALUES(zeroblob(4096));",
     )
     .unwrap();
     drop(conn);
@@ -13983,9 +13983,9 @@ fn explicit_migration_refuses_unknown_untagged_database_without_mutation() {
     let bridge_tables: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master
-             WHERE name IN (
-                 ?1, ?2, ?3
-             )",
+                 WHERE name IN (
+                     ?1, ?2, ?3
+                 )",
             rusqlite::params![
                 "workflow_attempt_summaries",
                 "workflow_history_allocation",
@@ -14068,7 +14068,7 @@ async fn configured_legacy_read_only_projects_summary_attached_for_get_and_repor
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
         "ALTER TABLE attempt_identities
-         RENAME COLUMN history_disposition TO summary_attached;",
+             RENAME COLUMN history_disposition TO summary_attached;",
     )
     .unwrap();
     drop(conn);
@@ -14167,12 +14167,12 @@ async fn committed_retention_survives_later_replacement_admission_failure() {
         let state: (i64, i64, i64, i64, i64, i64, i64) = conn
             .query_row(
                 "SELECT
-                     (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
-                     (SELECT COUNT(*) FROM workflow_history_attachment WHERE attempt_id=?1),
-                     (SELECT history_disposition FROM attempt_identities WHERE attempt_id=?1),
-                     (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?2),
-                     charged_bytes, slots_used, terminal_rows
-                 FROM workflow_history_allocation WHERE singleton=1",
+                         (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
+                         (SELECT COUNT(*) FROM workflow_history_attachment WHERE attempt_id=?1),
+                         (SELECT history_disposition FROM attempt_identities WHERE attempt_id=?1),
+                         (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?2),
+                         charged_bytes, slots_used, terminal_rows
+                     FROM workflow_history_allocation WHERE singleton=1",
                 rusqlite::params![
                     old.identity.attempt_id.as_str(),
                     replacement.identity.attempt_id.as_str()
@@ -14200,7 +14200,7 @@ async fn committed_retention_survives_later_replacement_admission_failure() {
         .unwrap()
         .query_row(
             "SELECT charged_bytes, slots_used, terminal_rows
-             FROM workflow_history_allocation WHERE singleton=1",
+                 FROM workflow_history_allocation WHERE singleton=1",
             [],
             |record| Ok((record.get(0)?, record.get(1)?, record.get(2)?)),
         )
@@ -14362,7 +14362,7 @@ async fn configured_admin_and_reopen_refuse_tagged_corruption_without_repair() {
     let conn = rusqlite::Connection::open(&admin_path).unwrap();
     conn.execute_batch(
         "PRAGMA foreign_keys=OFF;
-         DELETE FROM workflow_history_attachment;",
+             DELETE FROM workflow_history_attachment;",
     )
     .unwrap();
     drop(conn);
@@ -14464,41 +14464,41 @@ async fn configured_capacity_refusal_atomically_records_unavailable_disposition(
         let tx = conn.transaction().unwrap();
         tx.execute(
             "WITH RECURSIVE fill(n) AS (
-                 VALUES(1) UNION ALL SELECT n+1 FROM fill WHERE n<?1
-             )
-             INSERT INTO attempt_identities(
-                 attempt_id, execution_id, ordinal, owner_surface, history_disposition)
-             SELECT printf('attempt-cap-%021d', n),
-                    printf('exec-cap-%024d', n), 0, 'offline', 1
-             FROM fill",
+                     VALUES(1) UNION ALL SELECT n+1 FROM fill WHERE n<?1
+                 )
+                 INSERT INTO attempt_identities(
+                     attempt_id, execution_id, ordinal, owner_surface, history_disposition)
+                 SELECT printf('attempt-cap-%021d', n),
+                        printf('exec-cap-%024d', n), 0, 'offline', 1
+                 FROM fill",
             rusqlite::params![i64::try_from(production_slots).unwrap()],
         )
         .unwrap();
         tx.execute(
             "WITH RECURSIVE fill(n) AS (
-                 VALUES(1) UNION ALL SELECT n+1 FROM fill WHERE n<?1
-             )
-             INSERT INTO workflow_attempt_summaries(
-                 attempt_id, execution_id, ordinal, workflow, task_class, surface,
-                 policy, workload_fingerprint, started_ms, status, prompt_acceptance,
-                 pinned, charged_bytes, reservation_json)
-             SELECT printf('attempt-cap-%021d', n),
-                    printf('exec-cap-%024d', n), 0, 'fixture', 'fixture', 'offline',
-                    'r2f0a', 'shape-fixture', 1, 'active', 'not_dispatched',
-                    1, 16384, '{}'
-             FROM fill",
+                     VALUES(1) UNION ALL SELECT n+1 FROM fill WHERE n<?1
+                 )
+                 INSERT INTO workflow_attempt_summaries(
+                     attempt_id, execution_id, ordinal, workflow, task_class, surface,
+                     policy, workload_fingerprint, started_ms, status, prompt_acceptance,
+                     pinned, charged_bytes, reservation_json)
+                 SELECT printf('attempt-cap-%021d', n),
+                        printf('exec-cap-%024d', n), 0, 'fixture', 'fixture', 'offline',
+                        'r2f0a', 'shape-fixture', 1, 'active', 'not_dispatched',
+                        1, 16384, '{}'
+                 FROM fill",
             rusqlite::params![i64::try_from(production_slots).unwrap()],
         )
         .unwrap();
         tx.execute(
             "INSERT INTO workflow_history_attachment(attempt_id, charged_bytes)
-             SELECT attempt_id, 1024 FROM workflow_attempt_summaries",
+                 SELECT attempt_id, 1024 FROM workflow_attempt_summaries",
             [],
         )
         .unwrap();
         tx.execute(
             "UPDATE workflow_history_allocation
-             SET charged_bytes=?1, slots_used=?2 WHERE singleton=1",
+                 SET charged_bytes=?1, slots_used=?2 WHERE singleton=1",
             rusqlite::params![
                 i64::try_from(production_slots * CONFIGURED_SLOT_CHARGE).unwrap(),
                 i64::try_from(production_slots).unwrap()
@@ -14522,10 +14522,10 @@ async fn configured_capacity_refusal_atomically_records_unavailable_disposition(
         let disposition: (i64, Option<String>, String) = conn
             .query_row(
                 "SELECT identity.history_disposition,
-                        identity.history_unavailable_reason, locator.locator_json
-                 FROM attempt_identities identity
-                 JOIN task_attempt_locators locator ON locator.task_id=identity.task_id
-                 WHERE identity.attempt_id=?1",
+                            identity.history_unavailable_reason, locator.locator_json
+                     FROM attempt_identities identity
+                     JOIN task_attempt_locators locator ON locator.task_id=identity.task_id
+                     WHERE identity.attempt_id=?1",
                 rusqlite::params![identity.attempt_id.as_str()],
                 |record| Ok((record.get(0)?, record.get(1)?, record.get(2)?)),
             )
@@ -14537,8 +14537,8 @@ async fn configured_capacity_refusal_atomically_records_unavailable_disposition(
         let leaked: (i64, i64) = conn
             .query_row(
                 "SELECT
-                     (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
-                     (SELECT COUNT(*) FROM workflow_history_attachment WHERE attempt_id=?1)",
+                         (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
+                         (SELECT COUNT(*) FROM workflow_history_attachment WHERE attempt_id=?1)",
                 rusqlite::params![identity.attempt_id.as_str()],
                 |record| Ok((record.get(0)?, record.get(1)?)),
             )
@@ -14551,14 +14551,14 @@ async fn configured_capacity_refusal_atomically_records_unavailable_disposition(
         let tx = conn.transaction().unwrap();
         tx.execute(
             "DELETE FROM workflow_attempt_summaries
-             WHERE attempt_id='attempt-cap-000000000000000000001'",
+                 WHERE attempt_id='attempt-cap-000000000000000000001'",
             [],
         )
         .unwrap();
         tx.execute(
             "UPDATE workflow_history_allocation
-             SET charged_bytes=charged_bytes-17408, slots_used=slots_used-1
-             WHERE singleton=1",
+                 SET charged_bytes=charged_bytes-17408, slots_used=slots_used-1
+                 WHERE singleton=1",
             [],
         )
         .unwrap();
@@ -14574,8 +14574,8 @@ async fn configured_capacity_refusal_atomically_records_unavailable_disposition(
     let counters: (i64, i64, i64) = conn
         .query_row(
             "SELECT charged_bytes, slots_used,
-                    (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1)
-             FROM workflow_history_allocation WHERE singleton=1",
+                        (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1)
+                 FROM workflow_history_allocation WHERE singleton=1",
             rusqlite::params![identity.attempt_id.as_str()],
             |record| Ok((record.get(0)?, record.get(1)?, record.get(2)?)),
         )
@@ -14615,11 +14615,11 @@ async fn configured_admission_interruption_rolls_back_every_durable_component() 
         let state: (i64, i64, i64, i64, i64) = conn
             .query_row(
                 "SELECT
-                     (SELECT COUNT(*) FROM attempt_identities WHERE attempt_id=?1),
-                     (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
-                     (SELECT COUNT(*) FROM workflow_history_attachment WHERE attempt_id=?1),
-                     charged_bytes, slots_used
-                 FROM workflow_history_allocation WHERE singleton=1",
+                         (SELECT COUNT(*) FROM attempt_identities WHERE attempt_id=?1),
+                         (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
+                         (SELECT COUNT(*) FROM workflow_history_attachment WHERE attempt_id=?1),
+                         charged_bytes, slots_used
+                     FROM workflow_history_allocation WHERE singleton=1",
                 rusqlite::params![row.identity.attempt_id.as_str()],
                 |record| {
                     Ok((
@@ -14644,7 +14644,7 @@ async fn configured_admission_interruption_rolls_back_every_durable_component() 
         .unwrap()
         .query_row(
             "SELECT charged_bytes, slots_used
-             FROM workflow_history_allocation WHERE singleton=1",
+                 FROM workflow_history_allocation WHERE singleton=1",
             [],
             |record| Ok((record.get(0)?, record.get(1)?)),
         )
@@ -14695,11 +14695,11 @@ async fn configured_mutation_failpoints_are_isolated_by_store() {
             .unwrap()
             .query_row(
                 "SELECT
-                     (SELECT COUNT(*) FROM attempt_identities WHERE attempt_id=?1),
-                     (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
-                     (SELECT COUNT(*) FROM workflow_history_attachment WHERE attempt_id=?1),
-                     charged_bytes, slots_used
-                 FROM workflow_history_allocation WHERE singleton=1",
+                         (SELECT COUNT(*) FROM attempt_identities WHERE attempt_id=?1),
+                         (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
+                         (SELECT COUNT(*) FROM workflow_history_attachment WHERE attempt_id=?1),
+                         charged_bytes, slots_used
+                     FROM workflow_history_allocation WHERE singleton=1",
                 rusqlite::params![row.identity.attempt_id.as_str()],
                 |record| {
                     Ok((
@@ -14724,7 +14724,7 @@ async fn configured_mutation_failpoints_are_isolated_by_store() {
             .unwrap()
             .query_row(
                 "SELECT charged_bytes, slots_used
-                 FROM workflow_history_allocation WHERE singleton=1",
+                     FROM workflow_history_allocation WHERE singleton=1",
                 [],
                 |record| Ok((record.get(0)?, record.get(1)?)),
             )
@@ -14781,11 +14781,11 @@ async fn configured_mutation_failpoint_mismatches_do_not_consume_exact_entry() {
         .unwrap()
         .query_row(
             "SELECT
-                 (SELECT COUNT(*) FROM attempt_identities WHERE attempt_id=?1),
-                 (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
-                 (SELECT COUNT(*) FROM workflow_history_attachment WHERE attempt_id=?1),
-                 charged_bytes, slots_used
-             FROM workflow_history_allocation WHERE singleton=1",
+                     (SELECT COUNT(*) FROM attempt_identities WHERE attempt_id=?1),
+                     (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
+                     (SELECT COUNT(*) FROM workflow_history_attachment WHERE attempt_id=?1),
+                     charged_bytes, slots_used
+                 FROM workflow_history_allocation WHERE singleton=1",
             rusqlite::params![row.identity.attempt_id.as_str()],
             |record| {
                 Ok((
@@ -14807,7 +14807,7 @@ async fn configured_mutation_failpoint_mismatches_do_not_consume_exact_entry() {
         .unwrap()
         .query_row(
             "SELECT charged_bytes, slots_used
-             FROM workflow_history_allocation WHERE singleton=1",
+                 FROM workflow_history_allocation WHERE singleton=1",
             [],
             |record| Ok((record.get(0)?, record.get(1)?)),
         )
@@ -14886,10 +14886,10 @@ async fn configured_retention_interruption_rolls_back_then_reopens_retryably() {
         let state: (i64, i64, i64, i64, i64) = conn
             .query_row(
                 "SELECT
-                     (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
-                     (SELECT COUNT(*) FROM workflow_history_attachment WHERE attempt_id=?1),
-                     charged_bytes, slots_used, terminal_rows
-                 FROM workflow_history_allocation WHERE singleton=1",
+                         (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
+                         (SELECT COUNT(*) FROM workflow_history_attachment WHERE attempt_id=?1),
+                         charged_bytes, slots_used, terminal_rows
+                     FROM workflow_history_allocation WHERE singleton=1",
                 rusqlite::params![old.identity.attempt_id.as_str()],
                 |record| {
                     Ok((
@@ -14914,9 +14914,9 @@ async fn configured_retention_interruption_rolls_back_then_reopens_retryably() {
         .unwrap()
         .query_row(
             "SELECT
-                 (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
-                 charged_bytes, slots_used, terminal_rows
-             FROM workflow_history_allocation WHERE singleton=1",
+                     (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
+                     charged_bytes, slots_used, terminal_rows
+                 FROM workflow_history_allocation WHERE singleton=1",
             rusqlite::params![old.identity.attempt_id.as_str()],
             |record| {
                 Ok((
@@ -14964,13 +14964,13 @@ async fn configured_terminal_sqlite_full_is_io_and_preserves_retry_credit() {
         let state: (String, i64, i64, i64, i64) = conn
             .query_row(
                 "SELECT summary.status,
-                        summary.terminal_json IS NULL,
-                        allocation.charged_bytes,
-                        allocation.slots_used,
-                        allocation.terminal_rows
-                 FROM workflow_attempt_summaries summary
-                 JOIN workflow_history_allocation allocation ON allocation.singleton=1
-                 WHERE summary.attempt_id=?1",
+                            summary.terminal_json IS NULL,
+                            allocation.charged_bytes,
+                            allocation.slots_used,
+                            allocation.terminal_rows
+                     FROM workflow_attempt_summaries summary
+                     JOIN workflow_history_allocation allocation ON allocation.singleton=1
+                     WHERE summary.attempt_id=?1",
                 rusqlite::params![row.identity.attempt_id.as_str()],
                 |record| {
                     Ok((
@@ -15001,10 +15001,10 @@ async fn configured_terminal_sqlite_full_is_io_and_preserves_retry_credit() {
         .unwrap()
         .query_row(
             "SELECT summary.status, allocation.charged_bytes,
-                    allocation.slots_used, allocation.terminal_rows
-             FROM workflow_attempt_summaries summary
-             JOIN workflow_history_allocation allocation ON allocation.singleton=1
-             WHERE summary.attempt_id=?1",
+                        allocation.slots_used, allocation.terminal_rows
+                 FROM workflow_attempt_summaries summary
+                 JOIN workflow_history_allocation allocation ON allocation.singleton=1
+                 WHERE summary.attempt_id=?1",
             rusqlite::params![row.identity.attempt_id.as_str()],
             |record| {
                 Ok((
@@ -15074,7 +15074,7 @@ async fn configured_recovery_commits_one_row_then_resumes_after_interruption() {
         let counters: (i64, i64, i64) = conn
             .query_row(
                 "SELECT charged_bytes, slots_used, terminal_rows
-                 FROM workflow_history_allocation WHERE singleton=1",
+                     FROM workflow_history_allocation WHERE singleton=1",
                 [],
                 |record| Ok((record.get(0)?, record.get(1)?, record.get(2)?)),
             )
@@ -15091,7 +15091,7 @@ async fn configured_recovery_commits_one_row_then_resumes_after_interruption() {
         .unwrap()
         .query_row(
             "SELECT charged_bytes, slots_used, terminal_rows
-             FROM workflow_history_allocation WHERE singleton=1",
+                 FROM workflow_history_allocation WHERE singleton=1",
             [],
             |record| Ok((record.get(0)?, record.get(1)?, record.get(2)?)),
         )
@@ -15202,7 +15202,7 @@ async fn r2f0a_b3_configured_migration_rolls_back_completely_then_retries() {
     let original: String = conn
         .query_row(
             "SELECT reservation_json FROM workflow_attempt_summaries
-             WHERE attempt_id=?1",
+                 WHERE attempt_id=?1",
             [sensitivity_identity.attempt_id.as_str()],
             |row| row.get(0),
         )
@@ -15211,14 +15211,14 @@ async fn r2f0a_b3_configured_migration_rolls_back_completely_then_retries() {
     assert_eq!(changed.len(), original.len());
     conn.execute(
         "UPDATE workflow_attempt_summaries SET reservation_json=?1
-         WHERE attempt_id=?2",
+             WHERE attempt_id=?2",
         rusqlite::params![&changed, sensitivity_identity.attempt_id.as_str()],
     )
     .unwrap();
     assert_ne!(legacy_configured_snapshot(&path), before);
     conn.execute(
         "UPDATE workflow_attempt_summaries SET reservation_json=?1
-         WHERE attempt_id=?2",
+             WHERE attempt_id=?2",
         rusqlite::params![&original, sensitivity_identity.attempt_id.as_str()],
     )
     .unwrap();
@@ -15249,7 +15249,7 @@ async fn r2f0a_b3_configured_migration_rolls_back_completely_then_retries() {
     let original_terminal_reserve: Vec<u8> = conn
         .query_row(
             "SELECT terminal_reserve FROM workflow_attempt_summaries
-             WHERE attempt_id=?1",
+                 WHERE attempt_id=?1",
             [sensitivity_identity.attempt_id.as_str()],
             |row| row.get(0),
         )
@@ -15258,7 +15258,7 @@ async fn r2f0a_b3_configured_migration_rolls_back_completely_then_retries() {
     let null_terminal_reserves: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM workflow_attempt_summaries
-             WHERE terminal_reserve IS NULL",
+                 WHERE terminal_reserve IS NULL",
             [],
             |row| row.get(0),
         )
@@ -15272,7 +15272,7 @@ async fn r2f0a_b3_configured_migration_rolls_back_completely_then_retries() {
     );
     conn.execute(
         "UPDATE workflow_attempt_summaries SET terminal_reserve=?1
-         WHERE attempt_id=?2",
+             WHERE attempt_id=?2",
         rusqlite::params![
             &changed_terminal_reserve,
             sensitivity_identity.attempt_id.as_str()
@@ -15282,7 +15282,7 @@ async fn r2f0a_b3_configured_migration_rolls_back_completely_then_retries() {
     assert_ne!(legacy_configured_snapshot(&path), before);
     conn.execute(
         "UPDATE workflow_attempt_summaries SET terminal_reserve=?1
-         WHERE attempt_id=?2",
+             WHERE attempt_id=?2",
         rusqlite::params![
             &original_terminal_reserve,
             sensitivity_identity.attempt_id.as_str()
@@ -15327,10 +15327,10 @@ async fn r2f0a_b3_configured_migration_rolls_back_completely_then_retries() {
         Some(rusqlite::ffi::SQLITE_IOERR)
     );
     assert_eq!(
-        legacy_configured_snapshot(&path),
-        before,
-        "BEGIN IMMEDIATE must roll back schema, disposition, attachment, charge, retention, and allocation changes"
-    );
+            legacy_configured_snapshot(&path),
+            before,
+            "BEGIN IMMEDIATE must roll back schema, disposition, attachment, charge, retention, and allocation changes"
+        );
 
     let configured = SqliteStore::open_shared_history(&path)
         .expect("the same untagged database must retry after the one-shot failure");
@@ -15340,14 +15340,14 @@ async fn r2f0a_b3_configured_migration_rolls_back_completely_then_retries() {
         .unwrap()
         .query_row(
             "SELECT
-                 (SELECT COUNT(*) FROM workflow_attempt_summaries),
-                 (SELECT COUNT(*) FROM workflow_history_attachment),
-                 (SELECT COUNT(*) FROM attempt_identities
-                  WHERE history_disposition=1),
-                 (SELECT COUNT(*) FROM workflow_attempt_summaries
-                  WHERE charged_bytes<>16384),
-                 charged_bytes, slots_used, terminal_rows
-             FROM workflow_history_allocation WHERE singleton=1",
+                     (SELECT COUNT(*) FROM workflow_attempt_summaries),
+                     (SELECT COUNT(*) FROM workflow_history_attachment),
+                     (SELECT COUNT(*) FROM attempt_identities
+                      WHERE history_disposition=1),
+                     (SELECT COUNT(*) FROM workflow_attempt_summaries
+                      WHERE charged_bytes<>16384),
+                     charged_bytes, slots_used, terminal_rows
+                 FROM workflow_history_allocation WHERE singleton=1",
             [],
             |row| {
                 Ok((
@@ -15381,9 +15381,9 @@ async fn r2f0a_b3_configured_migration_rolls_back_completely_then_retries() {
         .unwrap()
         .query_row(
             "SELECT
-                 (SELECT reserve FROM workflow_history_rewrite_reserve WHERE singleton=1),
-                 (SELECT terminal_reserve FROM workflow_attempt_summaries
-                  WHERE attempt_id=?1)",
+                     (SELECT reserve FROM workflow_history_rewrite_reserve WHERE singleton=1),
+                     (SELECT terminal_reserve FROM workflow_attempt_summaries
+                      WHERE attempt_id=?1)",
             [legacy_configured_fixture_identity(4).attempt_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -15402,8 +15402,8 @@ async fn r2f0a_b3_configured_migration_rolls_back_completely_then_retries() {
             .unwrap()
             .query_row(
                 "SELECT execution_id, ordinal, task_id, owner_surface,
-                    history_disposition, history_unavailable_reason
-             FROM attempt_identities WHERE attempt_id=?1",
+                        history_disposition, history_unavailable_reason
+                 FROM attempt_identities WHERE attempt_id=?1",
                 [LEGACY_TASK_ATTEMPT_ID],
                 |row| {
                     Ok((
@@ -15434,7 +15434,7 @@ async fn r2f0a_b3_configured_migration_rolls_back_completely_then_retries() {
         .unwrap()
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master
-         WHERE type='table' AND name='task_attempt_identities'",
+             WHERE type='table' AND name='task_attempt_identities'",
             [],
             |row| row.get(0),
         )
@@ -15504,19 +15504,19 @@ async fn r2f0a_b3_protected_over_cap_migration_is_atomic_and_collects_oldest_eli
         let conn = configured.conn.lock().unwrap();
         conn.query_row(
             "SELECT
-                 (SELECT COUNT(*) FROM workflow_attempt_summaries
-                  WHERE attempt_id=?1),
-                 (SELECT COUNT(*) FROM workflow_attempt_summaries
-                  WHERE attempt_id=?2
-                    AND status='terminal' AND pinned=0),
-                 (SELECT COUNT(*) FROM workflow_attempt_summaries
-                  WHERE attempt_id=?3
-                    AND status='terminal' AND pinned=1),
-                 (SELECT COUNT(*) FROM workflow_attempt_summaries
-                  WHERE status='active'),
-                 (SELECT COUNT(*) FROM workflow_history_attachment),
-                 charged_bytes, slots_used, terminal_rows
-             FROM workflow_history_allocation WHERE singleton=1",
+                     (SELECT COUNT(*) FROM workflow_attempt_summaries
+                      WHERE attempt_id=?1),
+                     (SELECT COUNT(*) FROM workflow_attempt_summaries
+                      WHERE attempt_id=?2
+                        AND status='terminal' AND pinned=0),
+                     (SELECT COUNT(*) FROM workflow_attempt_summaries
+                      WHERE attempt_id=?3
+                        AND status='terminal' AND pinned=1),
+                     (SELECT COUNT(*) FROM workflow_attempt_summaries
+                      WHERE status='active'),
+                     (SELECT COUNT(*) FROM workflow_history_attachment),
+                     charged_bytes, slots_used, terminal_rows
+                 FROM workflow_history_allocation WHERE singleton=1",
             rusqlite::params![
                 first.attempt_id.as_str(),
                 second.attempt_id.as_str(),
@@ -15571,7 +15571,7 @@ async fn legacy_pending_cleanup_is_protected_during_over_cap_migration() {
         .unwrap()
         .execute(
             "UPDATE workflow_attempt_summaries SET terminal_json=?2
-             WHERE attempt_id=?1",
+                 WHERE attempt_id=?1",
             rusqlite::params![
                 first.attempt_id.as_str(),
                 serde_json::to_string(&pending).unwrap()
@@ -15602,7 +15602,7 @@ async fn legacy_pending_cleanup_is_protected_during_over_cap_migration() {
         .unwrap()
         .query_row(
             "SELECT pinned, cleanup_pending FROM workflow_attempt_summaries
-             WHERE attempt_id=?1",
+                 WHERE attempt_id=?1",
             rusqlite::params![first.attempt_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -15625,15 +15625,15 @@ async fn r2f0a_b3_configured_lifecycle_ignores_shared_primary_main_and_pinned_wa
         let conn = primary.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO tasks(
-                 id, workflow, status, result, created_ms, updated_ms)
-             VALUES('task-b3-large-main', 'unrelated', 'completed',
-                    zeroblob(62914560), 1, 1)",
+                     id, workflow, status, result, created_ms, updated_ms)
+                 VALUES('task-b3-large-main', 'unrelated', 'completed',
+                        zeroblob(62914560), 1, 1)",
             [],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO turn_log(turn_id, session_id, attempt, agent, outcome)
-             VALUES('turn-b3-main', 'session-b3-main', 0, 'unrelated', 'completed')",
+                 VALUES('turn-b3-main', 'session-b3-main', 0, 'unrelated', 'completed')",
             [],
         )
         .unwrap();
@@ -15654,15 +15654,15 @@ async fn r2f0a_b3_configured_lifecycle_ignores_shared_primary_main_and_pinned_wa
         let conn = primary.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO tasks(
-                 id, workflow, status, result, created_ms, updated_ms)
-             VALUES('task-b3-large-wal', 'unrelated', 'completed',
-                    zeroblob(8388608), 2, 2)",
+                     id, workflow, status, result, created_ms, updated_ms)
+                 VALUES('task-b3-large-wal', 'unrelated', 'completed',
+                        zeroblob(8388608), 2, 2)",
             [],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO turn_log(turn_id, session_id, attempt, agent, outcome)
-             VALUES('turn-b3-wal', 'session-b3-wal', 0, 'unrelated', 'completed')",
+                 VALUES('turn-b3-wal', 'session-b3-wal', 0, 'unrelated', 'completed')",
             [],
         )
         .unwrap();
@@ -15774,7 +15774,7 @@ async fn r2f0a_b3_configured_lifecycle_ignores_shared_primary_main_and_pinned_wa
         .unwrap()
         .query_row(
             "SELECT charged_bytes, slots_used, terminal_rows
-             FROM workflow_history_allocation WHERE singleton=1",
+                 FROM workflow_history_allocation WHERE singleton=1",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -15802,7 +15802,7 @@ async fn r2f0a_b3_configured_lifecycle_ignores_shared_primary_main_and_pinned_wa
         .unwrap()
         .query_row(
             "SELECT charged_bytes, slots_used, terminal_rows
-             FROM workflow_history_allocation WHERE singleton=1",
+                 FROM workflow_history_allocation WHERE singleton=1",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -15819,9 +15819,9 @@ async fn r2f0a_b3_configured_lifecycle_ignores_shared_primary_main_and_pinned_wa
         .unwrap()
         .execute(
             "INSERT INTO tasks(
-                 id, workflow, status, result, created_ms, updated_ms)
-             VALUES('task-b3-platform-main', 'unrelated', 'completed',
-                    zeroblob(62914560), 1, 1)",
+                     id, workflow, status, result, created_ms, updated_ms)
+                 VALUES('task-b3-platform-main', 'unrelated', 'completed',
+                        zeroblob(62914560), 1, 1)",
             [],
         )
         .unwrap();
@@ -15949,10 +15949,10 @@ async fn r2f0a_b3_admin_pin_and_retention_linearize_in_both_commit_orders() {
         .unwrap()
         .query_row(
             "SELECT
-                 (SELECT COUNT(*) FROM workflow_history_attachment WHERE attempt_id=?1),
-                 (SELECT history_disposition FROM attempt_identities WHERE attempt_id=?1),
-                 charged_bytes, slots_used, terminal_rows
-             FROM workflow_history_allocation WHERE singleton=1",
+                     (SELECT COUNT(*) FROM workflow_history_attachment WHERE attempt_id=?1),
+                     (SELECT history_disposition FROM attempt_identities WHERE attempt_id=?1),
+                     charged_bytes, slots_used, terminal_rows
+                 FROM workflow_history_allocation WHERE singleton=1",
             rusqlite::params![pin_first_old.identity.attempt_id.as_str()],
             |row| {
                 Ok((
@@ -16071,11 +16071,11 @@ async fn r2f0a_b3_admin_pin_and_retention_linearize_in_both_commit_orders() {
         .unwrap()
         .query_row(
             "SELECT
-                     (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
-                     (SELECT COUNT(*) FROM workflow_history_attachment WHERE attempt_id=?1),
-                     (SELECT history_disposition FROM attempt_identities WHERE attempt_id=?1),
-                     charged_bytes, slots_used, terminal_rows
-                 FROM workflow_history_allocation WHERE singleton=1",
+                         (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
+                         (SELECT COUNT(*) FROM workflow_history_attachment WHERE attempt_id=?1),
+                         (SELECT history_disposition FROM attempt_identities WHERE attempt_id=?1),
+                         charged_bytes, slots_used, terminal_rows
+                     FROM workflow_history_allocation WHERE singleton=1",
             rusqlite::params![retention_first_old.identity.attempt_id.as_str()],
             |row| {
                 Ok((
@@ -16167,9 +16167,9 @@ async fn r2f0a_b3_retained_identity_remains_collision_authority_and_parent_linea
         .unwrap()
         .query_row(
             "SELECT
-                 (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
-                 (SELECT COUNT(*) FROM workflow_history_attachment WHERE attempt_id=?1),
-                 (SELECT history_disposition FROM attempt_identities WHERE attempt_id=?1)",
+                     (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
+                     (SELECT COUNT(*) FROM workflow_history_attachment WHERE attempt_id=?1),
+                     (SELECT history_disposition FROM attempt_identities WHERE attempt_id=?1)",
             rusqlite::params![retained.identity.attempt_id.as_str()],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -16189,11 +16189,11 @@ async fn r2f0a_b3_retained_identity_remains_collision_authority_and_parent_linea
         .unwrap()
         .query_row(
             "SELECT
-                 (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
-                 (SELECT COUNT(*) FROM workflow_history_attachment WHERE attempt_id=?1),
-                 (SELECT history_disposition FROM attempt_identities WHERE attempt_id=?1),
-                 charged_bytes, slots_used
-             FROM workflow_history_allocation WHERE singleton=1",
+                     (SELECT COUNT(*) FROM workflow_attempt_summaries WHERE attempt_id=?1),
+                     (SELECT COUNT(*) FROM workflow_history_attachment WHERE attempt_id=?1),
+                     (SELECT history_disposition FROM attempt_identities WHERE attempt_id=?1),
+                     charged_bytes, slots_used
+                 FROM workflow_history_allocation WHERE singleton=1",
             rusqlite::params![retained.identity.attempt_id.as_str()],
             |row| {
                 Ok((

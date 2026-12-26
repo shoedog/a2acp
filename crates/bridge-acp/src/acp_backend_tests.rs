@@ -243,7 +243,12 @@ fn trace_source_guard_rejects_direct_calls_outside_typed_funnel() {
     let mut violations = Vec::new();
     for entry in std::fs::read_dir(src).unwrap() {
         let path = entry.unwrap().path();
-        if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
+        if path.extension().and_then(|extension| extension.to_str()) == Some("rs")
+            && !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with("_tests.rs"))
+        {
             let file = std::fs::read_to_string(&path).unwrap();
             let allow_typed_funnel = path
                 .file_name()
@@ -272,9 +277,9 @@ fn trace_source_guard_rejects_direct_calls_outside_typed_funnel() {
     )
     .is_empty());
     assert!(!trace_source_violations(
-        "enum AcpTraceEvent { Safe } impl AcpTraceEvent { fn helper(self) { tracing::warn!(\"leak\"); } }"
-    )
-    .is_empty());
+            "enum AcpTraceEvent { Safe } impl AcpTraceEvent { fn helper(self) { tracing::warn!(\"leak\"); } }"
+        )
+        .is_empty());
     assert!(!trace_source_violations(
         "enum AcpTraceEvent { Safe } impl AcpTraceEvent { fn emit(self) { leak!(self); } }"
     )
@@ -284,28 +289,28 @@ fn trace_source_guard_rejects_direct_calls_outside_typed_funnel() {
     )
     .is_empty());
     assert!(!trace_source_violations(
-        "trait Leak { fn emit(self, secret: &str); } enum AcpTraceEvent { Safe } \
-         impl Leak for AcpTraceEvent { fn emit(self, secret: &str) { tracing::warn!(%secret); } }"
-    )
-    .is_empty());
+            "trait Leak { fn emit(self, secret: &str); } enum AcpTraceEvent { Safe } \
+             impl Leak for AcpTraceEvent { fn emit(self, secret: &str) { tracing::warn!(%secret); } }"
+        )
+        .is_empty());
     assert!(!trace_source_violations(
         "#[tracing::instrument] fn leak(secret: &str) { let _ = secret; }"
     )
     .is_empty());
     assert!(!trace_source_violations(
         "macro_rules! leak { ($secret:expr) => { tracing::warn!(%$secret); } } \
-         fn expose(secret: &str) { leak!(secret); }"
+             fn expose(secret: &str) { leak!(secret); }"
     )
     .is_empty());
     assert!(!trace_source_violations(
         "mod nested { enum AcpTraceEvent { Leak(String) } \
-         impl AcpTraceEvent { fn emit(self) { tracing::warn!(\"leak\"); } } }"
+             impl AcpTraceEvent { fn emit(self) { tracing::warn!(\"leak\"); } } }"
     )
     .is_empty());
     assert!(
         !trace_source_violations_with_funnel(
             "enum AcpTraceEvent { Leak } \
-             impl AcpTraceEvent { fn emit(self) { tracing::warn!(\"sibling leak\"); } }",
+                 impl AcpTraceEvent { fn emit(self) { tracing::warn!(\"sibling leak\"); } }",
             false,
         )
         .is_empty(),
@@ -313,7 +318,7 @@ fn trace_source_guard_rejects_direct_calls_outside_typed_funnel() {
     );
     assert!(!trace_source_violations(
         "extern crate tracing as telemetry; \
-         macro_rules! leak { () => { telemetry::warn!(\"leak\"); } } fn expose() { leak!(); }"
+             macro_rules! leak { () => { telemetry::warn!(\"leak\"); } } fn expose() { leak!(); }"
     )
     .is_empty());
     assert!(trace_source_violations(
@@ -1217,14 +1222,14 @@ async fn r2f0b_owned_child_output_advances_while_child_is_still_live() {
     ));
     let progress = Arc::new(TurnProgress::new(recorder.clone()));
     let mut child = OwnedProcessTreeV1::spawn(
-        "/bin/sh",
-        &[
-            "-c",
-            "echo READY; read _; printf first >&2; echo FRAGMENT; read _; printf '\n' >&2; echo NEWLINE; read _; printf second >&2; echo SECOND; read _",
-        ],
-        None,
-    )
-    .expect("spawn bridge-owned test child");
+            "/bin/sh",
+            &[
+                "-c",
+                "echo READY; read _; printf first >&2; echo FRAGMENT; read _; printf '\n' >&2; echo NEWLINE; read _; printf second >&2; echo SECOND; read _",
+            ],
+            None,
+        )
+        .expect("spawn bridge-owned test child");
     let ring = child.stderr_ring();
     let cursor = ring.origin();
     let done = spawn_owned_child_output_sampler(progress, ring.clone(), cursor);
@@ -3184,17 +3189,17 @@ async fn connected_backend_does_not_retain_initialization_observer() {
 async fn from_child_installs_configured_stderr_redactor_on_adopted_process() {
     const SECRET: &str = "from-child-known-secret";
     let process = OwnedProcessTreeV1::spawn(
-        "/bin/sh",
-        &[
-            "-c",
-            r#"echo from-child-known-secret 1>&2; IFS= read -r request; \
-               id=$(printf '%s\n' "$request" | sed -n 's/.*"id":\([^,}]*\).*/\1/p'); \
-               printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}}\n' "$id"; \
-               echo from-child-known-secret 1>&2; sleep 30"#,
-        ],
-        None,
-    )
-    .unwrap();
+            "/bin/sh",
+            &[
+                "-c",
+                r#"echo from-child-known-secret 1>&2; IFS= read -r request; \
+                   id=$(printf '%s\n' "$request" | sed -n 's/.*"id":\([^,}]*\).*/\1/p'); \
+                   printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}}\n' "$id"; \
+                   echo from-child-known-secret 1>&2; sleep 30"#,
+            ],
+            None,
+        )
+        .unwrap();
     let ring = process.stderr_ring();
     for _ in 0..100 {
         if ring.metadata_since(ring.origin()).line_count() == 1 {
@@ -3251,17 +3256,17 @@ async fn from_child_installs_configured_stderr_redactor_on_adopted_process() {
 async fn from_child_initialize_failure_preserves_bounded_stderr_metadata() {
     const SECRET: &str = "from-child-initialize-secret";
     let process = OwnedProcessTreeV1::spawn(
-        "/bin/sh",
-        &[
-            "-c",
-            r#"echo from-child-initialize-secret 1>&2; IFS= read -r request; \
-               id=$(printf '%s\n' "$request" | sed -n 's/.*"id":\([^,}]*\).*/\1/p'); \
-               printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"initialize rejected"}}\n' "$id"; \
-               sleep 30"#,
-        ],
-        None,
-    )
-    .unwrap();
+            "/bin/sh",
+            &[
+                "-c",
+                r#"echo from-child-initialize-secret 1>&2; IFS= read -r request; \
+                   id=$(printf '%s\n' "$request" | sed -n 's/.*"id":\([^,}]*\).*/\1/p'); \
+                   printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"initialize rejected"}}\n' "$id"; \
+                   sleep 30"#,
+            ],
+            None,
+        )
+        .unwrap();
     let ring = process.stderr_ring();
     for _ in 0..100 {
         if ring.metadata_since(ring.origin()).line_count() == 1 {
@@ -4239,562 +4244,562 @@ fn spawn_recording_agent(channel: Channel, rec: Recorder) {
         let r_close = rec.clone();
         let r_title = rec.clone();
         let _ = Agent
-            .v1()
-            .name("recording-agent")
-            .on_receive_request(
-                move |_req: InitializeRequest,
-                      responder: agent_client_protocol::v1::Responder<InitializeResponse>,
-                      _cx| {
-                    let r = r_init.clone();
-                    async move {
-                        // Advertise the configured auth methods (default: none)
-                        // so the backend's `authenticate` step can be exercised.
-                        let methods = r.auth_methods.lock().await.clone();
-                        let mut response =
-                            InitializeResponse::new(ProtocolVersion::V1).auth_methods(methods);
-                        let mut session_caps = SessionCapabilities::new();
-                        let mut has_session_caps = false;
-                        if r.advertise_close.load(Ordering::SeqCst) {
-                            session_caps = session_caps.close(SessionCloseCapabilities::new());
-                            has_session_caps = true;
-                        }
-                        if r.advertise_title.load(Ordering::SeqCst) {
-                            session_caps = session_caps.title(
-                                agent_client_protocol::v1::schema::SessionTitleCapabilities::new(
-                                ),
-                            );
-                            has_session_caps = true;
-                        }
-                        if has_session_caps {
-                            response = response.agent_capabilities(
-                                AgentCapabilities::new().session_capabilities(session_caps),
-                            );
-                        }
-                        responder.respond(response)?;
-                        Ok(())
-                    }
-                },
-                agent_client_protocol::on_receive_request!(),
-            )
-            .on_receive_request(
-                move |req: SetSessionTitleRequest,
-                      responder: agent_client_protocol::v1::Responder<
-                    agent_client_protocol::v1::schema::SetSessionTitleResponse,
-                >,
-                      cx: ConnectionTo<Client>| {
-                    let r = r_title.clone();
-                    async move {
-                        r.wire_log.lock().await.push("session/set_title");
-                        r.set_titles
-                            .lock()
-                            .await
-                            .push((req.session_id.0.to_string(), req.title.clone()));
-                        if r.hang_set_title.load(Ordering::SeqCst) {
-                            cx.spawn(async move {
-                                std::future::pending::<()>().await;
-                                drop(responder);
-                                Ok(())
-                            })?;
-                        } else if r.reject_set_title.load(Ordering::SeqCst) {
-                            responder.respond_with_internal_error("set_title rejected")?;
-                        } else {
-                            responder.respond(
-                                agent_client_protocol::v1::schema::SetSessionTitleResponse::new(
-                                    req.title,
-                                ),
-                            )?;
-                        }
-                        Ok(())
-                    }
-                },
-                agent_client_protocol::on_receive_request!(),
-            )
-            // Registered whether or not the capability is advertised, so a
-            // `session/close` the backend should not have sent is still recorded.
-            .on_receive_request(
-                move |req: CloseSessionRequest,
-                      responder: agent_client_protocol::v1::Responder<CloseSessionResponse>,
-                      cx: ConnectionTo<Client>| {
-                    let r = r_close.clone();
-                    async move {
-                        let id = req.session_id.0.to_string();
-                        r.teardown_log.lock().await.push(format!("close:{id}"));
-                        r.closes.lock().await.push(id);
-                        if r.hang_close.load(Ordering::SeqCst) {
-                            // Park the responder on the connection's task set so it is neither
-                            // answered nor dropped (dropping a v5 Responder sends -32603).
-                            cx.spawn(async move {
-                                std::future::pending::<()>().await;
-                                drop(responder);
-                                Ok(())
-                            })?;
-                        } else if r.reject_close.load(Ordering::SeqCst) {
-                            responder.respond_with_internal_error("close rejected")?;
-                        } else {
-                            responder.respond(CloseSessionResponse::new())?;
-                        }
-                        Ok(())
-                    }
-                },
-                agent_client_protocol::on_receive_request!(),
-            )
-            .on_receive_request(
-                move |req: AuthenticateRequest,
-                      responder: agent_client_protocol::v1::Responder<AuthenticateResponse>,
-                      _cx| {
-                    let r = r_auth.clone();
-                    async move {
-                        r.authenticates
-                            .lock()
-                            .await
-                            .push(req.method_id.0.to_string());
-                        if r.reject_authenticate.load(Ordering::SeqCst) {
-                            responder.respond_with_internal_error("auth rejected")?;
-                        } else {
-                            responder.respond(AuthenticateResponse::new())?;
-                        }
-                        Ok(())
-                    }
-                },
-                agent_client_protocol::on_receive_request!(),
-            )
-            .on_receive_request(
-                move |req: SetSessionModeRequest,
-                      responder: agent_client_protocol::v1::Responder<SetSessionModeResponse>,
-                      _cx| {
-                    let r = r_mode.clone();
-                    async move {
-                        r.wire_log.lock().await.push("session/set_mode");
-                        r.set_modes.lock().await.push(req.mode_id.0.to_string());
-                        r.set_mode_seen.notify_one();
-                        if r.gate_set_mode.load(Ordering::SeqCst) {
-                            r.set_mode_gate.notified().await;
-                        }
-                        if r.reject_set_mode.load(Ordering::SeqCst) {
-                            responder.respond_with_internal_error("unknown mode id")?;
-                        } else {
-                            responder.respond(SetSessionModeResponse::new())?;
-                        }
-                        Ok(())
-                    }
-                },
-                agent_client_protocol::on_receive_request!(),
-            )
-            .on_receive_request(
-                move |req: SetSessionModelRequest,
-                      responder: agent_client_protocol::v1::Responder<SetSessionModelResponse>,
-                      _cx| {
-                    let r = r_model.clone();
-                    async move {
-                        r.wire_log.lock().await.push("session/set_model");
-                        r.set_models.lock().await.push(req.model_id.clone());
-                        r.set_model_seen.notify_one();
-                        if r.reject_set_model.load(Ordering::SeqCst) {
-                            responder.respond_with_internal_error("unknown model id")?;
-                        } else {
-                            r.refresh_session_model_current(&req.model_id).await;
-                            responder.respond(SetSessionModelResponse::new())?;
-                        }
-                        Ok(())
-                    }
-                },
-                agent_client_protocol::on_receive_request!(),
-            )
-            .on_receive_request(
-                move |req: SetSessionConfigOptionRequest,
-                      responder: agent_client_protocol::v1::Responder<
-                    SetSessionConfigOptionResponse,
-                >,
-                      cx: ConnectionTo<Client>| {
-                    let r = r_config.clone();
-                    async move {
-                        r.wire_log
-                            .lock()
-                            .await
-                            .push("session/set_config_option");
-                        let value_str = match &req.value {
-                            agent_client_protocol::v1::schema::SessionConfigOptionValue::ValueId { value } => {
-                                value.0.to_string()
+                .v1()
+                .name("recording-agent")
+                .on_receive_request(
+                    move |_req: InitializeRequest,
+                          responder: agent_client_protocol::v1::Responder<InitializeResponse>,
+                          _cx| {
+                        let r = r_init.clone();
+                        async move {
+                            // Advertise the configured auth methods (default: none)
+                            // so the backend's `authenticate` step can be exercised.
+                            let methods = r.auth_methods.lock().await.clone();
+                            let mut response =
+                                InitializeResponse::new(ProtocolVersion::V1).auth_methods(methods);
+                            let mut session_caps = SessionCapabilities::new();
+                            let mut has_session_caps = false;
+                            if r.advertise_close.load(Ordering::SeqCst) {
+                                session_caps = session_caps.close(SessionCloseCapabilities::new());
+                                has_session_caps = true;
                             }
-                            agent_client_protocol::v1::schema::SessionConfigOptionValue::Boolean { value } => {
-                                value.to_string()
+                            if r.advertise_title.load(Ordering::SeqCst) {
+                                session_caps = session_caps.title(
+                                    agent_client_protocol::v1::schema::SessionTitleCapabilities::new(
+                                    ),
+                                );
+                                has_session_caps = true;
                             }
-                            other => panic!("unexpected config option value: {other:?}"),
-                        };
-                        let call_number = {
-                            let mut set_config_options = r.set_config_options.lock().await;
-                            set_config_options
-                                .push((req.config_id.0.to_string(), value_str.clone()));
-                            set_config_options.len()
-                        };
-                        r.set_config_seen.notify_one();
-                        let gated = r.gate_set_config.load(Ordering::SeqCst);
-                        let respond = async move {
-                            if gated {
-                                r.set_config_gate.notified().await;
-                            }
-                            let reject_call = *r.reject_set_config_call.lock().await;
-                            if r.reject_set_config.load(Ordering::SeqCst)
-                                || reject_call == Some(call_number)
-                            {
-                                let body = r.set_config_error_body.lock().await.clone();
-                                responder.respond_with_internal_error(body)?;
-                            } else {
-                                r.refresh_config_current(&req.config_id.0, &value_str)
-                                    .await;
-                                let config_options =
-                                    if r.empty_config_response_on_set.load(Ordering::SeqCst) {
-                                        Vec::new()
-                                    } else {
-                                        r.advertised_config_options().await
-                                    };
-                                responder.respond(SetSessionConfigOptionResponse::new(
-                                    config_options,
-                                ))?;
-                            }
-                            Ok(())
-                        };
-                        if gated {
-                            // Parking in the handler would park the
-                            // dispatch loop, and with it every later frame.
-                            cx.spawn(respond)?;
-                            Ok(())
-                        } else {
-                            respond.await
-                        }
-                    }
-                },
-                agent_client_protocol::on_receive_request!(),
-            )
-            .on_receive_request(
-                move |req: ModelAwareNewSessionRequest,
-                      responder: agent_client_protocol::v1::Responder<ModelAwareNewSessionResponse>,
-                      _cx| {
-                    let r = r_new.clone();
-                    async move {
-                        r.wire_log.lock().await.push("session/new");
-                        let mint_sequence =
-                            r.new_session_calls.fetch_add(1, Ordering::SeqCst) + 1;
-                        *r.new_session_request.lock().await =
-                            Some(serde_json::to_value(&req.0).expect("serialize session/new"));
-                        // Record the cwd the client sent so Task-4 tests can
-                        // assert the correct cwd reached the wire.
-                        *r.new_session_cwd.lock().await = Some(req.0.cwd);
-                        // Signal entry BEFORE awaiting the gate so a driver can
-                        // deterministically know the mint is in flight (no sleep).
-                        r.new_session_started.notify_one();
-                        if r.gate_new_session.load(Ordering::SeqCst) {
-                            // Hold the reply until the test opens the gate,
-                            // widening the create/cancel + concurrency window.
-                            r.new_session_gate.notified().await;
-                        }
-                        let modes = r.session_modes.lock().await.clone();
-                        let models = r.session_models.lock().await.clone();
-                        let minted_id = if r.unique_minted_ids.load(Ordering::SeqCst) {
-                            format!("{}-{mint_sequence}", r.minted_id)
-                        } else {
-                            r.minted_id.to_string()
-                        };
-                        responder.respond(
-                            ModelAwareNewSessionResponse::new(AgentSessionId::new(minted_id))
-                                .modes(modes)
-                                .models(models)
-                                .config_options(r.advertised_config_options().await),
-                        )?;
-                        Ok(())
-                    }
-                },
-                agent_client_protocol::on_receive_request!(),
-            )
-            .on_receive_request(
-                move |req: UsageAwarePromptRequest,
-                      responder: agent_client_protocol::v1::Responder<UsageAwarePromptResponse>,
-                      cx: ConnectionTo<Client>| {
-                    let req = req.0;
-                    let r = r_prompt.clone();
-                    async move {
-                        r.wire_log.lock().await.push("session/prompt");
-                        r.prompts.lock().await.push((
-                            req.session_id.0.to_string(),
-                            serde_json::to_value(&req.prompt).expect("serialize prompt"),
-                        ));
-                        if let Some(command) = Recorder::rename_command(&req) {
-                            // The adapter's slash command, not a turn: it is
-                            // answered locally and leaves `prompt_log` alone.
-                            // Off the dispatch loop, so that a gated or
-                            // unanswered rename parks nothing else.
-                            let title = command["/rename ".len()..].to_owned();
-                            let sid = req.session_id.clone();
-                            let cx2 = cx.clone();
-                            r.rename_seen.notify_one();
-                            cx.spawn(async move {
-                                if r.gate_rename.load(Ordering::SeqCst) {
-                                    r.rename_gate.notified().await;
-                                }
-                                let mut updates = vec![SessionUpdate::SessionInfoUpdate(
-                                    SessionInfoUpdate::new().title(title),
-                                )];
-                                if r.rename_chatter.load(Ordering::SeqCst) {
-                                    updates.push(SessionUpdate::AgentMessageChunk(
-                                        ContentChunk::new(ContentBlock::Text(
-                                            TextContent::new("rename chatter"),
-                                        )),
-                                    ));
-                                    updates.push(SessionUpdate::UsageUpdate(
-                                        agent_client_protocol::v1::schema::UsageUpdate::new(
-                                            7, 70,
-                                        ),
-                                    ));
-                                }
-                                for update in updates {
-                                    cx2.send_notification(SessionNotification::new(
-                                        sid.clone(),
-                                        update,
-                                    ))?;
-                                }
-                                if r.hang_rename.load(Ordering::SeqCst) {
-                                    // Park the responder on this connection task so the
-                                    // request stays unanswered (dropping a v5 Responder
-                                    // auto-sends -32603). Notify settled before parking.
-                                    r.rename_settled.notify_one();
-                                    std::future::pending::<()>().await;
-                                    drop(responder);
-                                    return Ok(());
-                                } else if r.reject_rename.load(Ordering::SeqCst) {
-                                    responder.respond_with_internal_error("rename rejected")?;
-                                } else {
-                                    responder.respond(UsageAwarePromptResponse::new(
-                                        StopReason::EndTurn,
-                                    ))?;
-                                }
-                                r.rename_settled.notify_one();
-                                Ok(())
-                            })?;
-                            return Ok(());
-                        }
-                        r.prompt_log.lock().await.push("start");
-                        r.prompt_started.notify_one();
-
-                        // Offload the WHOLE turn body (update emission + optional
-                        // reverse permission request + gate-wait + response) to a
-                        // spawned task via `cx.spawn`, then RETURN from the handler
-                        // immediately. REQUIRED: SDK request handlers run inside the
-                        // dispatch loop and block all further message processing
-                        // while awaiting — so a handler that parked (on a gate, or
-                        // on the client's reply to a reverse permission request)
-                        // would prevent the agent from dispatching incoming messages
-                        // (the cancel, the permission reply). Spawning frees the loop.
-                        let r2 = r.clone();
-                        let sid = req.session_id.clone();
-                        let cx2 = cx.clone();
-                        cx.spawn(async move {
-                            // Helper: emit the scripted `session/update`s (the
-                            // streaming fan-in the backend routes). `cx2` is the
-                            // agent's connection to the client; a `SessionNotification`
-                            // is the wire `session/update`.
-                            let emit_updates = || async {
-                                let scripted =
-                                    r2.session_updates.lock().await.get(&*sid.0).cloned();
-                                let updates = match scripted {
-                                    Some(updates) => updates,
-                                    None => r2.prompt_updates.lock().await.clone(),
-                                };
-                                for u in updates {
-                                    let update = match u {
-                                        ScriptedUpdate::Text(t) => {
-                                            SessionUpdate::AgentMessageChunk(ContentChunk::new(
-                                                ContentBlock::Text(TextContent::new(t)),
-                                            ))
-                                        }
-                                        ScriptedUpdate::Thought(t) => {
-                                            SessionUpdate::AgentThoughtChunk(ContentChunk::new(
-                                                ContentBlock::Text(TextContent::new(t)),
-                                            ))
-                                        }
-                                        ScriptedUpdate::Delay(delay) => {
-                                            tokio::time::sleep(delay).await;
-                                            continue;
-                                        }
-                                        ScriptedUpdate::Plan => SessionUpdate::Plan(
-                                            agent_client_protocol::v1::schema::Plan::new(
-                                                vec![],
-                                            ),
-                                        ),
-                                        ScriptedUpdate::ToolCall => SessionUpdate::ToolCall(
-                                            ToolCall::new("tool-1", "read file")
-                                                .kind(ToolKind::Read),
-                                        ),
-                                        ScriptedUpdate::Usage(used, size) => {
-                                            SessionUpdate::UsageUpdate(
-                                                agent_client_protocol::v1::schema::UsageUpdate::new(
-                                                    used, size,
-                                                ),
-                                            )
-                                        }
-                                        ScriptedUpdate::UsageCost(used, size, cost) => {
-                                            SessionUpdate::UsageUpdate(
-                                                agent_client_protocol::v1::schema::UsageUpdate::new(
-                                                    used, size,
-                                                )
-                                                .cost(cost.map(|(amount, currency)| {
-                                                    agent_client_protocol::v1::schema::Cost::new(
-                                                        amount, currency,
-                                                    )
-                                                })),
-                                            )
-                                        }
-                                        ScriptedUpdate::OpenTool(id, status) => {
-                                            SessionUpdate::ToolCall(
-                                                ToolCall::new(id, "cargo test")
-                                                    .kind(ToolKind::Execute)
-                                                    .status(status),
-                                            )
-                                        }
-                                        ScriptedUpdate::ToolStatus(id, status) => {
-                                            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                                                id,
-                                                ToolCallUpdateFields::new().status(status),
-                                            ))
-                                        }
-                                        ScriptedUpdate::Hang => std::future::pending().await,
-                                    };
-                                    cx2.send_notification(SessionNotification::new(
-                                        sid.clone(),
-                                        update,
-                                    ))?;
-                                }
-                                Ok::<(), agent_client_protocol::Error>(())
-                            };
-
-                            // Whether the rest of the turn (chunks + response) is
-                            // gated on the reverse permission reply.
-                            let gate_on_perm = r2.request_permission.load(Ordering::SeqCst)
-                                && r2.gate_turn_on_permission.load(Ordering::SeqCst);
-
-                            // If NOT gating on the permission, emit the chunks now
-                            // (preserves the original "stream then respond" order).
-                            if !gate_on_perm {
-                                emit_updates().await?;
-                            }
-
-                            // Optionally issue a reverse `session/request_permission`
-                            // BACK to the client mid-turn and record its reply. This
-                            // is the bidirectional-peer path the backend's handler
-                            // answers. We send the request and `block_task().await`
-                            // the reply — which can ONLY arrive if the client's
-                            // permission handler did not stall the client's loop.
-                            if r2.request_permission.load(Ordering::SeqCst) {
-                                r2.permission_requested.notify_one();
-                                let options = r2.permission_options.lock().await.clone();
-                                let tool_ids = r2.permission_tool_ids.lock().await.clone();
-                                // Every request is in flight at once; the reply recorded
-                                // is the first request's.
-                                let replies: Vec<RequestPermissionResponse> =
-                                    futures::future::try_join_all(tool_ids.into_iter().map(
-                                        |tool_id| {
-                                            cx2.send_request(RequestPermissionRequest::new(
-                                                sid.clone(),
-                                                ToolCallUpdate::new(
-                                                    ToolCallId::new(tool_id),
-                                                    ToolCallUpdateFields::default(),
-                                                ),
-                                                options.clone(),
-                                            ))
-                                            .block_task()
-                                        },
-                                    ))
-                                    .await?;
-                                let resp = replies
-                                    .into_iter()
-                                    .next()
-                                    .expect("at least one scripted permission request");
-                                let recorded = match resp.outcome {
-                                    RequestPermissionOutcome::Selected(sel) => {
-                                        Some(sel.option_id.0.to_string())
-                                    }
-                                    RequestPermissionOutcome::Cancelled => None,
-                                    _ => None,
-                                };
-                                *r2.permission_reply.lock().await = Some(recorded);
-                                r2.permission_replied.notify_one();
-                            }
-
-                            // If gating on the permission, NOW emit the remaining
-                            // chunks (after the reply) — so a stalled client loop
-                            // would prevent them (and the response) from ever arriving.
-                            if gate_on_perm {
-                                emit_updates().await?;
-                            }
-
-                            // Optionally hold the turn open until released, so a
-                            // second concurrent turn — if the lock failed — would
-                            // interleave and be caught by the ordering log.
-                            if r2.gate_prompt.load(Ordering::SeqCst) {
-                                r2.prompt_gate.notified().await;
-                            }
-                            // Optionally WAIT for `session/cancel` before ending
-                            // the turn (agent only ends once it sees the cancel).
-                            // `notify_one` holds a permit if the cancel already
-                            // arrived, so this is race-safe for the single cancel
-                            // these tests send.
-                            if r2.wait_cancel_before_respond.load(Ordering::SeqCst) {
-                                r2.cancel_arrived.notified().await;
-                                // Optionally HANG forever after observing the
-                                // cancel (agent ignores it): backend must escalate.
-                                if r2.hang_after_cancel.load(Ordering::SeqCst) {
-                                    std::future::pending::<()>().await;
-                                }
-                            }
-                            // Optionally FAIL the turn: respond with a JSON-RPC
-                            // error so the client's `send_request` returns `Err`,
-                            // exercising the transport/agent-error path. Logged as
-                            // "fail" (not "end") so a test can distinguish.
-                            if r2.fail_prompt.load(Ordering::SeqCst) {
-                                r2.prompt_log.lock().await.push("fail");
-                                if let Some(error) = r2.prompt_error.lock().await.clone() {
-                                    responder.respond_with_error(error)?;
-                                } else {
-                                    responder.respond_with_internal_error(
-                                        "agent failed the turn",
-                                    )?;
-                                }
-                                return Ok(());
-                            }
-                            r2.prompt_log.lock().await.push("end");
-                            let sr = *r2.stop_reason.lock().await;
-                            let mut response = UsageAwarePromptResponse::new(sr);
-                            if let Some((total, input, output)) =
-                                *r2.terminal_usage.lock().await
-                            {
-                                response = response.usage(
-                                    Usage::new(total).input_tokens(input).output_tokens(output),
+                            if has_session_caps {
+                                response = response.agent_capabilities(
+                                    AgentCapabilities::new().session_capabilities(session_caps),
                                 );
                             }
                             responder.respond(response)?;
                             Ok(())
-                        })?;
-                        Ok(())
-                    }
-                },
-                agent_client_protocol::on_receive_request!(),
-            )
-            .on_receive_notification(
-                move |notif: CancelNotification, _cx| {
-                    let r = r_cancel.clone();
-                    async move {
-                        let id = notif.session_id.0.to_string();
-                        r.wire_log.lock().await.push("session/cancel");
-                        r.teardown_log.lock().await.push(format!("cancel:{id}"));
-                        r.cancels.lock().await.push(id);
-                        r.cancel_seen.notify_one();
-                        r.cancel_arrived.notify_one();
-                        Ok(())
-                    }
-                },
-                agent_client_protocol::on_receive_notification!(),
-            )
-            .connect_to(channel)
-            .await;
+                        }
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    move |req: SetSessionTitleRequest,
+                          responder: agent_client_protocol::v1::Responder<
+                        agent_client_protocol::v1::schema::SetSessionTitleResponse,
+                    >,
+                          cx: ConnectionTo<Client>| {
+                        let r = r_title.clone();
+                        async move {
+                            r.wire_log.lock().await.push("session/set_title");
+                            r.set_titles
+                                .lock()
+                                .await
+                                .push((req.session_id.0.to_string(), req.title.clone()));
+                            if r.hang_set_title.load(Ordering::SeqCst) {
+                                cx.spawn(async move {
+                                    std::future::pending::<()>().await;
+                                    drop(responder);
+                                    Ok(())
+                                })?;
+                            } else if r.reject_set_title.load(Ordering::SeqCst) {
+                                responder.respond_with_internal_error("set_title rejected")?;
+                            } else {
+                                responder.respond(
+                                    agent_client_protocol::v1::schema::SetSessionTitleResponse::new(
+                                        req.title,
+                                    ),
+                                )?;
+                            }
+                            Ok(())
+                        }
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                // Registered whether or not the capability is advertised, so a
+                // `session/close` the backend should not have sent is still recorded.
+                .on_receive_request(
+                    move |req: CloseSessionRequest,
+                          responder: agent_client_protocol::v1::Responder<CloseSessionResponse>,
+                          cx: ConnectionTo<Client>| {
+                        let r = r_close.clone();
+                        async move {
+                            let id = req.session_id.0.to_string();
+                            r.teardown_log.lock().await.push(format!("close:{id}"));
+                            r.closes.lock().await.push(id);
+                            if r.hang_close.load(Ordering::SeqCst) {
+                                // Park the responder on the connection's task set so it is neither
+                                // answered nor dropped (dropping a v5 Responder sends -32603).
+                                cx.spawn(async move {
+                                    std::future::pending::<()>().await;
+                                    drop(responder);
+                                    Ok(())
+                                })?;
+                            } else if r.reject_close.load(Ordering::SeqCst) {
+                                responder.respond_with_internal_error("close rejected")?;
+                            } else {
+                                responder.respond(CloseSessionResponse::new())?;
+                            }
+                            Ok(())
+                        }
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    move |req: AuthenticateRequest,
+                          responder: agent_client_protocol::v1::Responder<AuthenticateResponse>,
+                          _cx| {
+                        let r = r_auth.clone();
+                        async move {
+                            r.authenticates
+                                .lock()
+                                .await
+                                .push(req.method_id.0.to_string());
+                            if r.reject_authenticate.load(Ordering::SeqCst) {
+                                responder.respond_with_internal_error("auth rejected")?;
+                            } else {
+                                responder.respond(AuthenticateResponse::new())?;
+                            }
+                            Ok(())
+                        }
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    move |req: SetSessionModeRequest,
+                          responder: agent_client_protocol::v1::Responder<SetSessionModeResponse>,
+                          _cx| {
+                        let r = r_mode.clone();
+                        async move {
+                            r.wire_log.lock().await.push("session/set_mode");
+                            r.set_modes.lock().await.push(req.mode_id.0.to_string());
+                            r.set_mode_seen.notify_one();
+                            if r.gate_set_mode.load(Ordering::SeqCst) {
+                                r.set_mode_gate.notified().await;
+                            }
+                            if r.reject_set_mode.load(Ordering::SeqCst) {
+                                responder.respond_with_internal_error("unknown mode id")?;
+                            } else {
+                                responder.respond(SetSessionModeResponse::new())?;
+                            }
+                            Ok(())
+                        }
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    move |req: SetSessionModelRequest,
+                          responder: agent_client_protocol::v1::Responder<SetSessionModelResponse>,
+                          _cx| {
+                        let r = r_model.clone();
+                        async move {
+                            r.wire_log.lock().await.push("session/set_model");
+                            r.set_models.lock().await.push(req.model_id.clone());
+                            r.set_model_seen.notify_one();
+                            if r.reject_set_model.load(Ordering::SeqCst) {
+                                responder.respond_with_internal_error("unknown model id")?;
+                            } else {
+                                r.refresh_session_model_current(&req.model_id).await;
+                                responder.respond(SetSessionModelResponse::new())?;
+                            }
+                            Ok(())
+                        }
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    move |req: SetSessionConfigOptionRequest,
+                          responder: agent_client_protocol::v1::Responder<
+                        SetSessionConfigOptionResponse,
+                    >,
+                          cx: ConnectionTo<Client>| {
+                        let r = r_config.clone();
+                        async move {
+                            r.wire_log
+                                .lock()
+                                .await
+                                .push("session/set_config_option");
+                            let value_str = match &req.value {
+                                agent_client_protocol::v1::schema::SessionConfigOptionValue::ValueId { value } => {
+                                    value.0.to_string()
+                                }
+                                agent_client_protocol::v1::schema::SessionConfigOptionValue::Boolean { value } => {
+                                    value.to_string()
+                                }
+                                other => panic!("unexpected config option value: {other:?}"),
+                            };
+                            let call_number = {
+                                let mut set_config_options = r.set_config_options.lock().await;
+                                set_config_options
+                                    .push((req.config_id.0.to_string(), value_str.clone()));
+                                set_config_options.len()
+                            };
+                            r.set_config_seen.notify_one();
+                            let gated = r.gate_set_config.load(Ordering::SeqCst);
+                            let respond = async move {
+                                if gated {
+                                    r.set_config_gate.notified().await;
+                                }
+                                let reject_call = *r.reject_set_config_call.lock().await;
+                                if r.reject_set_config.load(Ordering::SeqCst)
+                                    || reject_call == Some(call_number)
+                                {
+                                    let body = r.set_config_error_body.lock().await.clone();
+                                    responder.respond_with_internal_error(body)?;
+                                } else {
+                                    r.refresh_config_current(&req.config_id.0, &value_str)
+                                        .await;
+                                    let config_options =
+                                        if r.empty_config_response_on_set.load(Ordering::SeqCst) {
+                                            Vec::new()
+                                        } else {
+                                            r.advertised_config_options().await
+                                        };
+                                    responder.respond(SetSessionConfigOptionResponse::new(
+                                        config_options,
+                                    ))?;
+                                }
+                                Ok(())
+                            };
+                            if gated {
+                                // Parking in the handler would park the
+                                // dispatch loop, and with it every later frame.
+                                cx.spawn(respond)?;
+                                Ok(())
+                            } else {
+                                respond.await
+                            }
+                        }
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    move |req: ModelAwareNewSessionRequest,
+                          responder: agent_client_protocol::v1::Responder<ModelAwareNewSessionResponse>,
+                          _cx| {
+                        let r = r_new.clone();
+                        async move {
+                            r.wire_log.lock().await.push("session/new");
+                            let mint_sequence =
+                                r.new_session_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                            *r.new_session_request.lock().await =
+                                Some(serde_json::to_value(&req.0).expect("serialize session/new"));
+                            // Record the cwd the client sent so Task-4 tests can
+                            // assert the correct cwd reached the wire.
+                            *r.new_session_cwd.lock().await = Some(req.0.cwd);
+                            // Signal entry BEFORE awaiting the gate so a driver can
+                            // deterministically know the mint is in flight (no sleep).
+                            r.new_session_started.notify_one();
+                            if r.gate_new_session.load(Ordering::SeqCst) {
+                                // Hold the reply until the test opens the gate,
+                                // widening the create/cancel + concurrency window.
+                                r.new_session_gate.notified().await;
+                            }
+                            let modes = r.session_modes.lock().await.clone();
+                            let models = r.session_models.lock().await.clone();
+                            let minted_id = if r.unique_minted_ids.load(Ordering::SeqCst) {
+                                format!("{}-{mint_sequence}", r.minted_id)
+                            } else {
+                                r.minted_id.to_string()
+                            };
+                            responder.respond(
+                                ModelAwareNewSessionResponse::new(AgentSessionId::new(minted_id))
+                                    .modes(modes)
+                                    .models(models)
+                                    .config_options(r.advertised_config_options().await),
+                            )?;
+                            Ok(())
+                        }
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    move |req: UsageAwarePromptRequest,
+                          responder: agent_client_protocol::v1::Responder<UsageAwarePromptResponse>,
+                          cx: ConnectionTo<Client>| {
+                        let req = req.0;
+                        let r = r_prompt.clone();
+                        async move {
+                            r.wire_log.lock().await.push("session/prompt");
+                            r.prompts.lock().await.push((
+                                req.session_id.0.to_string(),
+                                serde_json::to_value(&req.prompt).expect("serialize prompt"),
+                            ));
+                            if let Some(command) = Recorder::rename_command(&req) {
+                                // The adapter's slash command, not a turn: it is
+                                // answered locally and leaves `prompt_log` alone.
+                                // Off the dispatch loop, so that a gated or
+                                // unanswered rename parks nothing else.
+                                let title = command["/rename ".len()..].to_owned();
+                                let sid = req.session_id.clone();
+                                let cx2 = cx.clone();
+                                r.rename_seen.notify_one();
+                                cx.spawn(async move {
+                                    if r.gate_rename.load(Ordering::SeqCst) {
+                                        r.rename_gate.notified().await;
+                                    }
+                                    let mut updates = vec![SessionUpdate::SessionInfoUpdate(
+                                        SessionInfoUpdate::new().title(title),
+                                    )];
+                                    if r.rename_chatter.load(Ordering::SeqCst) {
+                                        updates.push(SessionUpdate::AgentMessageChunk(
+                                            ContentChunk::new(ContentBlock::Text(
+                                                TextContent::new("rename chatter"),
+                                            )),
+                                        ));
+                                        updates.push(SessionUpdate::UsageUpdate(
+                                            agent_client_protocol::v1::schema::UsageUpdate::new(
+                                                7, 70,
+                                            ),
+                                        ));
+                                    }
+                                    for update in updates {
+                                        cx2.send_notification(SessionNotification::new(
+                                            sid.clone(),
+                                            update,
+                                        ))?;
+                                    }
+                                    if r.hang_rename.load(Ordering::SeqCst) {
+                                        // Park the responder on this connection task so the
+                                        // request stays unanswered (dropping a v5 Responder
+                                        // auto-sends -32603). Notify settled before parking.
+                                        r.rename_settled.notify_one();
+                                        std::future::pending::<()>().await;
+                                        drop(responder);
+                                        return Ok(());
+                                    } else if r.reject_rename.load(Ordering::SeqCst) {
+                                        responder.respond_with_internal_error("rename rejected")?;
+                                    } else {
+                                        responder.respond(UsageAwarePromptResponse::new(
+                                            StopReason::EndTurn,
+                                        ))?;
+                                    }
+                                    r.rename_settled.notify_one();
+                                    Ok(())
+                                })?;
+                                return Ok(());
+                            }
+                            r.prompt_log.lock().await.push("start");
+                            r.prompt_started.notify_one();
+
+                            // Offload the WHOLE turn body (update emission + optional
+                            // reverse permission request + gate-wait + response) to a
+                            // spawned task via `cx.spawn`, then RETURN from the handler
+                            // immediately. REQUIRED: SDK request handlers run inside the
+                            // dispatch loop and block all further message processing
+                            // while awaiting — so a handler that parked (on a gate, or
+                            // on the client's reply to a reverse permission request)
+                            // would prevent the agent from dispatching incoming messages
+                            // (the cancel, the permission reply). Spawning frees the loop.
+                            let r2 = r.clone();
+                            let sid = req.session_id.clone();
+                            let cx2 = cx.clone();
+                            cx.spawn(async move {
+                                // Helper: emit the scripted `session/update`s (the
+                                // streaming fan-in the backend routes). `cx2` is the
+                                // agent's connection to the client; a `SessionNotification`
+                                // is the wire `session/update`.
+                                let emit_updates = || async {
+                                    let scripted =
+                                        r2.session_updates.lock().await.get(&*sid.0).cloned();
+                                    let updates = match scripted {
+                                        Some(updates) => updates,
+                                        None => r2.prompt_updates.lock().await.clone(),
+                                    };
+                                    for u in updates {
+                                        let update = match u {
+                                            ScriptedUpdate::Text(t) => {
+                                                SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                                    ContentBlock::Text(TextContent::new(t)),
+                                                ))
+                                            }
+                                            ScriptedUpdate::Thought(t) => {
+                                                SessionUpdate::AgentThoughtChunk(ContentChunk::new(
+                                                    ContentBlock::Text(TextContent::new(t)),
+                                                ))
+                                            }
+                                            ScriptedUpdate::Delay(delay) => {
+                                                tokio::time::sleep(delay).await;
+                                                continue;
+                                            }
+                                            ScriptedUpdate::Plan => SessionUpdate::Plan(
+                                                agent_client_protocol::v1::schema::Plan::new(
+                                                    vec![],
+                                                ),
+                                            ),
+                                            ScriptedUpdate::ToolCall => SessionUpdate::ToolCall(
+                                                ToolCall::new("tool-1", "read file")
+                                                    .kind(ToolKind::Read),
+                                            ),
+                                            ScriptedUpdate::Usage(used, size) => {
+                                                SessionUpdate::UsageUpdate(
+                                                    agent_client_protocol::v1::schema::UsageUpdate::new(
+                                                        used, size,
+                                                    ),
+                                                )
+                                            }
+                                            ScriptedUpdate::UsageCost(used, size, cost) => {
+                                                SessionUpdate::UsageUpdate(
+                                                    agent_client_protocol::v1::schema::UsageUpdate::new(
+                                                        used, size,
+                                                    )
+                                                    .cost(cost.map(|(amount, currency)| {
+                                                        agent_client_protocol::v1::schema::Cost::new(
+                                                            amount, currency,
+                                                        )
+                                                    })),
+                                                )
+                                            }
+                                            ScriptedUpdate::OpenTool(id, status) => {
+                                                SessionUpdate::ToolCall(
+                                                    ToolCall::new(id, "cargo test")
+                                                        .kind(ToolKind::Execute)
+                                                        .status(status),
+                                                )
+                                            }
+                                            ScriptedUpdate::ToolStatus(id, status) => {
+                                                SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                                                    id,
+                                                    ToolCallUpdateFields::new().status(status),
+                                                ))
+                                            }
+                                            ScriptedUpdate::Hang => std::future::pending().await,
+                                        };
+                                        cx2.send_notification(SessionNotification::new(
+                                            sid.clone(),
+                                            update,
+                                        ))?;
+                                    }
+                                    Ok::<(), agent_client_protocol::Error>(())
+                                };
+
+                                // Whether the rest of the turn (chunks + response) is
+                                // gated on the reverse permission reply.
+                                let gate_on_perm = r2.request_permission.load(Ordering::SeqCst)
+                                    && r2.gate_turn_on_permission.load(Ordering::SeqCst);
+
+                                // If NOT gating on the permission, emit the chunks now
+                                // (preserves the original "stream then respond" order).
+                                if !gate_on_perm {
+                                    emit_updates().await?;
+                                }
+
+                                // Optionally issue a reverse `session/request_permission`
+                                // BACK to the client mid-turn and record its reply. This
+                                // is the bidirectional-peer path the backend's handler
+                                // answers. We send the request and `block_task().await`
+                                // the reply — which can ONLY arrive if the client's
+                                // permission handler did not stall the client's loop.
+                                if r2.request_permission.load(Ordering::SeqCst) {
+                                    r2.permission_requested.notify_one();
+                                    let options = r2.permission_options.lock().await.clone();
+                                    let tool_ids = r2.permission_tool_ids.lock().await.clone();
+                                    // Every request is in flight at once; the reply recorded
+                                    // is the first request's.
+                                    let replies: Vec<RequestPermissionResponse> =
+                                        futures::future::try_join_all(tool_ids.into_iter().map(
+                                            |tool_id| {
+                                                cx2.send_request(RequestPermissionRequest::new(
+                                                    sid.clone(),
+                                                    ToolCallUpdate::new(
+                                                        ToolCallId::new(tool_id),
+                                                        ToolCallUpdateFields::default(),
+                                                    ),
+                                                    options.clone(),
+                                                ))
+                                                .block_task()
+                                            },
+                                        ))
+                                        .await?;
+                                    let resp = replies
+                                        .into_iter()
+                                        .next()
+                                        .expect("at least one scripted permission request");
+                                    let recorded = match resp.outcome {
+                                        RequestPermissionOutcome::Selected(sel) => {
+                                            Some(sel.option_id.0.to_string())
+                                        }
+                                        RequestPermissionOutcome::Cancelled => None,
+                                        _ => None,
+                                    };
+                                    *r2.permission_reply.lock().await = Some(recorded);
+                                    r2.permission_replied.notify_one();
+                                }
+
+                                // If gating on the permission, NOW emit the remaining
+                                // chunks (after the reply) — so a stalled client loop
+                                // would prevent them (and the response) from ever arriving.
+                                if gate_on_perm {
+                                    emit_updates().await?;
+                                }
+
+                                // Optionally hold the turn open until released, so a
+                                // second concurrent turn — if the lock failed — would
+                                // interleave and be caught by the ordering log.
+                                if r2.gate_prompt.load(Ordering::SeqCst) {
+                                    r2.prompt_gate.notified().await;
+                                }
+                                // Optionally WAIT for `session/cancel` before ending
+                                // the turn (agent only ends once it sees the cancel).
+                                // `notify_one` holds a permit if the cancel already
+                                // arrived, so this is race-safe for the single cancel
+                                // these tests send.
+                                if r2.wait_cancel_before_respond.load(Ordering::SeqCst) {
+                                    r2.cancel_arrived.notified().await;
+                                    // Optionally HANG forever after observing the
+                                    // cancel (agent ignores it): backend must escalate.
+                                    if r2.hang_after_cancel.load(Ordering::SeqCst) {
+                                        std::future::pending::<()>().await;
+                                    }
+                                }
+                                // Optionally FAIL the turn: respond with a JSON-RPC
+                                // error so the client's `send_request` returns `Err`,
+                                // exercising the transport/agent-error path. Logged as
+                                // "fail" (not "end") so a test can distinguish.
+                                if r2.fail_prompt.load(Ordering::SeqCst) {
+                                    r2.prompt_log.lock().await.push("fail");
+                                    if let Some(error) = r2.prompt_error.lock().await.clone() {
+                                        responder.respond_with_error(error)?;
+                                    } else {
+                                        responder.respond_with_internal_error(
+                                            "agent failed the turn",
+                                        )?;
+                                    }
+                                    return Ok(());
+                                }
+                                r2.prompt_log.lock().await.push("end");
+                                let sr = *r2.stop_reason.lock().await;
+                                let mut response = UsageAwarePromptResponse::new(sr);
+                                if let Some((total, input, output)) =
+                                    *r2.terminal_usage.lock().await
+                                {
+                                    response = response.usage(
+                                        Usage::new(total).input_tokens(input).output_tokens(output),
+                                    );
+                                }
+                                responder.respond(response)?;
+                                Ok(())
+                            })?;
+                            Ok(())
+                        }
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_notification(
+                    move |notif: CancelNotification, _cx| {
+                        let r = r_cancel.clone();
+                        async move {
+                            let id = notif.session_id.0.to_string();
+                            r.wire_log.lock().await.push("session/cancel");
+                            r.teardown_log.lock().await.push(format!("cancel:{id}"));
+                            r.cancels.lock().await.push(id);
+                            r.cancel_seen.notify_one();
+                            r.cancel_arrived.notify_one();
+                            Ok(())
+                        }
+                    },
+                    agent_client_protocol::on_receive_notification!(),
+                )
+                .connect_to(channel)
+                .await;
     });
 }
 
@@ -5923,9 +5928,9 @@ async fn observed_prompt_sdk_failure_is_post_barrier_fatal() {
 fn raw_acp_json_rejects_duplicate_members_before_sdk_value_collapse() {
     let duplicate = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"limited","data":{"retry_after_ms":1,"retry_after_ms":2}}}"#;
     assert!(
-        validate_unique_acp_json_line(duplicate.to_string()).is_err(),
-        "the raw line boundary must reject duplicate object members before serde_json::Value keeps only the last value"
-    );
+            validate_unique_acp_json_line(duplicate.to_string()).is_err(),
+            "the raw line boundary must reject duplicate object members before serde_json::Value keeps only the last value"
+        );
 
     let distinct_paths = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"limited","data":{"retry_after_ms":1,"error":{"retry_after_ms":1}}}}"#;
     assert_eq!(
@@ -6105,14 +6110,14 @@ async fn prompt_failure_uses_attempt_cursor_and_persists_stderr_metadata_only() 
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let mut process = OwnedProcessTreeV1::spawn(
-        "/bin/sh",
-        &[
-            "-c",
-            "echo old-process-line 1>&2; echo READY; read _; echo new-unlabeled-secret 1>&2; sleep 30",
-        ],
-        None,
-    )
-    .unwrap();
+            "/bin/sh",
+            &[
+                "-c",
+                "echo old-process-line 1>&2; echo READY; read _; echo new-unlabeled-secret 1>&2; sleep 30",
+            ],
+            None,
+        )
+        .unwrap();
     let ring = process.stderr_ring();
     let stdout = process.child_mut().stdout.take().unwrap();
     let mut stdout = BufReader::new(stdout).lines();
@@ -6190,15 +6195,15 @@ async fn prompt_failure_includes_bounded_redacted_stderr_only_for_opted_in_obser
     const TRANSFORMED_LINE: &str = "encoded-secret=cjJjLWtub3duLXNlY3JldC12YWx1ZQ==";
 
     let mut process = OwnedProcessTreeV1::spawn_with_stderr_redactor(
-        "/bin/sh",
-        &[
-            "-c",
-            "echo READY; read _; echo encoded-secret=cjJjLWtub3duLXNlY3JldC12YWx1ZQ== 1>&2; sleep 30",
-        ],
-        None,
-        DiagnosticRedactor::new([KNOWN_SECRET]),
-    )
-    .unwrap();
+            "/bin/sh",
+            &[
+                "-c",
+                "echo READY; read _; echo encoded-secret=cjJjLWtub3duLXNlY3JldC12YWx1ZQ== 1>&2; sleep 30",
+            ],
+            None,
+            DiagnosticRedactor::new([KNOWN_SECRET]),
+        )
+        .unwrap();
     let ring = process.stderr_ring();
     let stdout = process.child_mut().stdout.take().unwrap();
     let mut stdout = BufReader::new(stdout).lines();
@@ -7302,7 +7307,7 @@ async fn cancel_latched_during_mint_fires_exactly_once_no_double_send() {
         cancels.as_slice(),
         &["agent-sess-B2", "agent-sess-B2"],
         "latched cancel fires exactly once (not lost, not doubled); the later \
-         cancel fires once via the observable-id path"
+             cancel fires once via the observable-id path"
     );
 }
 
@@ -7361,7 +7366,7 @@ async fn second_prompt_on_active_session_serializes() {
             .await
             .is_err(),
         "second turn must stay blocked on the lock while turn 1 holds it \
-         (a broken lock would fire prompt_started before the bound)"
+             (a broken lock would fire prompt_started before the bound)"
     );
     // And the agent's own log confirms exactly one start outstanding.
     assert_eq!(
@@ -10291,7 +10296,7 @@ async fn set_mode_bad_id_is_hard_error_and_leaves_cell_uninitialized() {
         }
         other => panic!(
             "a re-attempt after a set_mode failure must re-run and error, \
-             not silently proceed unconfigured, got {other:?}"
+                 not silently proceed unconfigured, got {other:?}"
         ),
     }
     assert_eq!(
@@ -11051,9 +11056,9 @@ async fn unconfirmed_model_option_clears_session_catalog_current_model() {
         .session_catalog(&session)
         .expect("session catalog retained even when model confirmation was empty");
     assert_eq!(
-        catalog.current_model, None,
-        "empty refreshed config_options must clear current_model rather than report stale pre-change model"
-    );
+            catalog.current_model, None,
+            "empty refreshed config_options must clear current_model rather than report stale pre-change model"
+        );
 }
 
 #[tokio::test]
@@ -11317,29 +11322,27 @@ async fn two_nodes_one_generation_signal_once_and_share_result_host_signal_seman
     ));
     let rows = observed.journal_records().unwrap();
     assert_eq!(
-        rows.iter()
-            .filter(|row| matches!(
-                row.event,
-                bridge_core::retained_resource_flight::ResourceFlightJournalEventV1::ProcessSignalsObserved {
-                    ..
-                }
-            ))
-            .count(),
-        1,
-        "both ACP escalations must join one observed signal batch"
-    );
+            rows.iter()
+                .filter(|row| matches!(
+                    row.event,
+                    bridge_core::retained_resource_flight::ResourceFlightJournalEventV1::ProcessSignalsObserved {
+                        ..
+                    }
+                ))
+                .count(),
+            1,
+            "both ACP escalations must join one observed signal batch"
+        );
     let owners = rows
-        .iter()
-        .find_map(|row| {
-            match &row.event {
-            bridge_core::retained_resource_flight::ResourceFlightJournalEventV1::IntentJournaled {
-                owner_snapshot,
-                ..
-            } => Some(owner_snapshot),
-            _ => None,
-        }
-        })
-        .expect("journaled owner snapshot");
+            .iter()
+            .find_map(|row| match &row.event {
+                bridge_core::retained_resource_flight::ResourceFlightJournalEventV1::IntentJournaled {
+                    owner_snapshot,
+                    ..
+                } => Some(owner_snapshot),
+                _ => None,
+            })
+            .expect("journaled owner snapshot");
     assert!(owners.contains(&first));
     assert!(owners.contains(&second));
 }
@@ -11631,11 +11634,11 @@ async fn blocked_current_model_requires_confirmed_nonblocked_apply_at_mint() {
             );
             let reason = diagnostic.causes().join(" ");
             assert!(
-                reason.contains(
-                    "could not confirm model=sonnet replaced blocked current model=claude-fable-5[1m]"
-                ),
-                "{reason}"
-            );
+                    reason.contains(
+                        "could not confirm model=sonnet replaced blocked current model=claude-fable-5[1m]"
+                    ),
+                    "{reason}"
+                );
         }
         other => {
             panic!("blocked current model must require confirmed non-blocked apply, got {other:?}")
@@ -12571,7 +12574,7 @@ async fn release_is_bounded_when_session_close_never_answers() {
     assert!(
         waited < grace,
         "release waited {waited:?} on an answer that never comes; \
-         the {grace:?} cancel grace bounds the close flight, not the caller"
+             the {grace:?} cancel grace bounds the close flight, not the caller"
     );
     settle_recording_agent(&backend).await;
     assert_eq!(*rec.closes.lock().await, vec![agent_id.0.to_string()]);
@@ -12826,7 +12829,7 @@ async fn release_gives_up_on_a_mint_that_outlives_the_grace() {
     assert!(
         (grace..grace * 2).contains(&waited),
         "release waited {waited:?} for the mint; it must wait out the \
-         {grace:?} cancel grace and no longer"
+             {grace:?} cancel grace and no longer"
     );
     assert_bridge_state_released(&backend, &session).await;
 
@@ -13142,8 +13145,8 @@ async fn prompt_queued_on_a_released_session_is_refused_while_its_close_is_unans
     assert!(
         waited < grace,
         "the prompt was refused only after {waited:?}; the close flight \
-         holds the turn lock to send its close, not for the {grace:?} it \
-         then waits on the answer"
+             holds the turn lock to send its close, not for the {grace:?} it \
+             then waits on the answer"
     );
     settle_recording_agent(&backend).await;
     assert!(
@@ -13268,7 +13271,7 @@ async fn release_while_the_turn_lock_stays_held(
     assert!(
         (grace..grace * 2).contains(&waited),
         "release waited {waited:?} on the pending close; it must wait out \
-         the {grace:?} cancel grace and no longer"
+             the {grace:?} cancel grace and no longer"
     );
     assert!(backend.sessions.lock().await.get(session).is_none());
     settle_recording_agent(backend).await;
@@ -13749,7 +13752,7 @@ async fn close_flight_closes_its_whole_backlog_after_the_caller_has_returned() {
     assert!(
         (grace..grace + dispatch_delay / 2).contains(&waited),
         "release waited {waited:?} on dispatch; the {grace:?} cancel grace \
-         bounds its wait however long the backlog is"
+             bounds its wait however long the backlog is"
     );
     assert!(
         !flight.is_finished(),
@@ -13773,7 +13776,7 @@ async fn close_flight_closes_its_whole_backlog_after_the_caller_has_returned() {
     assert_eq!(
         outcomes, [acknowledged; 4],
         "one outcome per distinct agent session, closed and answered \
-         whichever side of the caller's deadline it was sent on"
+             whichever side of the caller's deadline it was sent on"
     );
     settle_recording_agent(&backend).await;
     assert_eq!(
@@ -13833,18 +13836,18 @@ async fn close_flight_yields_to_the_runtime_between_batches_of_its_backlog() {
     assert!(
         (1..backlog.len()).contains(&witnessed),
         "another task first ran with {witnessed} of {} closes sent; the \
-         flight must yield to the runtime between batches of its backlog",
+             flight must yield to the runtime between batches of its backlog",
         backlog.len()
     );
     assert!(
         (grace..grace * 2).contains(&waited),
         "release waited {waited:?} on dispatch; the {grace:?} cancel grace \
-         bounds its wait however long the backlog is"
+             bounds its wait however long the backlog is"
     );
     assert!(
         flying_on_return && sent_on_return < backlog.len(),
         "the flight works through the rest of the backlog on its own; \
-         {sent_on_return} of {} closes were sent when release returned",
+             {sent_on_return} of {} closes were sent when release returned",
         backlog.len()
     );
     let outcomes = tokio::time::timeout(Duration::from_secs(5), flight)
@@ -13898,7 +13901,7 @@ async fn close_flight_yields_to_the_runtime_between_batches_of_its_outcomes() {
     assert!(
         !flight.is_finished(),
         "the flight must signal dispatch, which lets the release caller \
-         go, without first settling its whole backlog in one poll"
+             go, without first settling its whole backlog in one poll"
     );
 
     let outcomes = tokio::time::timeout(Duration::from_secs(5), flight)
@@ -14022,7 +14025,7 @@ async fn close_flight_settles_sent_closes_while_the_published_id_waits_for_the_t
             },
         ],
         "a close already sent is answered or not within its own grace, \
-         whatever the published id is still waiting for"
+             whatever the published id is still waiting for"
     );
     settle_recording_agent(&backend).await;
     assert_eq!(*rec.closes.lock().await, vec!["abandoned"]);
@@ -14051,7 +14054,7 @@ async fn close_pending_behind_a_held_turn_lock_ends_when_the_connection_is_fence
     assert!(
         (grace..grace * 2).contains(&waited),
         "release waited {waited:?} on the pending close; the {grace:?} \
-         cancel grace bounds its wait"
+             cancel grace bounds its wait"
     );
     tokio::time::sleep(grace * 4).await;
     assert!(
@@ -14129,7 +14132,7 @@ async fn close_sent_after_the_release_deadline_has_its_own_grace_to_be_answered(
             owner_key_fingerprint
         }],
         "an answer is awaited from when its close was sent, not from a \
-         release deadline that had already passed by then"
+             release deadline that had already passed by then"
     );
     assert!(
         settled_in < grace,
@@ -14148,7 +14151,7 @@ async fn close_sent_after_the_release_deadline_has_its_own_grace_to_be_answered(
     assert!(
         (grace..grace * 2).contains(&settled_in),
         "an unanswered close was waited on for {settled_in:?}; its answer \
-         is given one {grace:?} grace from when it was sent"
+             is given one {grace:?} grace from when it was sent"
     );
 
     tokio::time::resume();
@@ -14734,7 +14737,7 @@ async fn mint_uses_stashed_cwd() {
         recorded.as_deref(),
         Some(std::path::Path::new("/req")),
         "ensure_session must pass the stashed SessionSpec.cwd (/req) to session/new, \
-         not the static AcpConfig.cwd (/tmp); got {recorded:?}"
+             not the static AcpConfig.cwd (/tmp); got {recorded:?}"
     );
 }
 
@@ -14852,7 +14855,7 @@ async fn mint_falls_back_to_static_cwd() {
         recorded.as_deref(),
         Some(std::path::Path::new("/tmp")),
         "with no stashed cwd, ensure_session must use the static AcpConfig.cwd (/tmp); \
-         got {recorded:?}"
+             got {recorded:?}"
     );
 }
 
@@ -15348,7 +15351,7 @@ async fn unanswered_rename_ends_at_its_bound_and_the_same_session_serves_the_fir
     assert!(
         (bound..=bound + Duration::from_millis(1)).contains(&waited),
         "the mint waited {waited:?} on the rename; it must wait out the \
-         {bound:?} bound and no longer"
+             {bound:?} bound and no longer"
     );
     assert!(backend.session_catalog(&session).is_some());
     let entry = backend.session_entry(&session).await.unwrap();
@@ -15913,9 +15916,9 @@ fn process_catalog_redactor_blocks_cross_session_cwd_expanded_mcp_credential() {
     };
     AcpBackend::sanitize_catalog_current_model(&mut catalog_b, &redactor_for_b);
     assert_eq!(
-        catalog_b.current_model, None,
-        "shared adapter process redactor must block session A's cwd-expanded MCP credential on session B"
-    );
+            catalog_b.current_model, None,
+            "shared adapter process redactor must block session A's cwd-expanded MCP credential on session B"
+        );
 }
 
 #[tokio::test(flavor = "current_thread")]

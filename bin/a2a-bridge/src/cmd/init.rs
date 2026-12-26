@@ -1,5 +1,7 @@
 use crate::*;
 
+/// The review prompt files embedded in the binary so `init` is self-contained
+/// (no bridge repo needed at runtime). `(relative-output-path, contents)`.
 pub(crate) const INIT_PROMPTS: &[(&str, &str)] = &[
     (
         "prompts/review-sol-risk.md",

@@ -3011,7 +3011,7 @@ async fn streaming_cancelled_done_yields_terminal_canceled() {
         .filter_map(|p| serde_json::from_str::<a2a::StreamResponse>(p).ok())
         .filter(|sr| {
             matches!(sr, a2a::StreamResponse::StatusUpdate(e)
-                if e.status.state == a2a::TaskState::Completed)
+                    if e.status.state == a2a::TaskState::Completed)
         })
         .count();
     assert_eq!(
@@ -8179,9 +8179,9 @@ async fn ready_usage_burst_cannot_starve_inbound_disconnect() {
     let consumed = updates.load(Ordering::SeqCst);
     let max_allowed = 1 + bridge_core::translator::MAX_POST_DISCONNECT_READY_UPDATES;
     assert!(
-        consumed <= max_allowed,
-        "bounded post-disconnect ready drain must stop at or before {max_allowed} raw updates (consumed {consumed})"
-    );
+            consumed <= max_allowed,
+            "bounded post-disconnect ready drain must stop at or before {max_allowed} raw updates (consumed {consumed})"
+        );
 }
 
 #[tokio::test]
@@ -8709,13 +8709,13 @@ async fn unary_producer_pre_cancelled_abort_never_prompts() {
     ));
 
     let resp = router(srv)
-        .oneshot(post_request(
-            methods::SEND_MESSAGE,
-            json!({ "message": { "contextId": ctx.as_str(), "text": "hi", "metadata": { "a2a-bridge.agent": "a" } } }),
-            "1.0",
-        ))
-        .await
-        .unwrap();
+            .oneshot(post_request(
+                methods::SEND_MESSAGE,
+                json!({ "message": { "contextId": ctx.as_str(), "text": "hi", "metadata": { "a2a-bridge.agent": "a" } } }),
+                "1.0",
+            ))
+            .await
+            .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let v: Value = serde_json::from_str(&body_string(resp).await).unwrap();
     assert_eq!(v["result"]["task"]["state"], "TASK_STATE_CANCELED");
@@ -9087,10 +9087,10 @@ fn liveness_unary_msg(identity: &bridge_core::ids::AttemptIdentity, extra: Value
         metadata[key] = value.clone();
     }
     json!({ "message": {
-        "taskId": identity.execution_id.as_str(),
-        "text": "go",
-        "metadata": metadata,
-    } })
+            "taskId": identity.execution_id.as_str(),
+            "text": "go",
+            "metadata": metadata,
+        } })
 }
 
 async fn task_liveness_response(srv: Arc<InboundServer>, task: &str) -> (StatusCode, Value) {
@@ -9244,9 +9244,9 @@ async fn a_watched_unary_turn_ends_when_its_client_socket_closes() {
     .unwrap();
     let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
     let head = format!(
-        "POST / HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\n{SVC_PARAM_VERSION}: 1.0\r\ncontent-length: {}\r\n\r\n",
-        body.len()
-    );
+            "POST / HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\n{SVC_PARAM_VERSION}: 1.0\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        );
     socket.write_all(head.as_bytes()).await.unwrap();
     socket.write_all(&body).await.unwrap();
     notified_within(&stub.started, "the unary turn never started").await;
@@ -11416,80 +11416,80 @@ async fn bound_cold_claim(srv: &Arc<InboundServer>, task: &str) -> ColdTurnClaim
 
 async fn capped_cleanup_case(drop_applying: Option<bool>) {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        let backend = WarmRecordingBackend::new();
-        let running = TrackingBackend::new("b", true);
-        let registry = CountingRegistry::new("a", vec![
-            (bare_entry("a"), backend.clone() as Arc<dyn AgentBackend>),
-            (bare_entry("b"), running.clone() as Arc<dyn AgentBackend>),
-        ]);
-        let srv = build_registry_store(registry, Arc::new(FakeStore::default()), "a");
-        let response_b = router(srv.clone()).oneshot(post_request(
-            methods::SEND_STREAMING_MESSAGE,
-            json!({"taskId":"cleanup-b", "message":{"text":"go", "metadata":{"a2a-bridge.agent":"b"}}}),
-            "1.0",
-        )).await.unwrap();
-        await_binding(&srv, "cleanup-b", true).await;
-        let (finish_c, gate) = oneshot::channel();
-        *backend.stream_gate.lock().unwrap() = Some(gate);
-        let response_c = router(srv.clone()).oneshot(post_request(
-            methods::SEND_STREAMING_MESSAGE,
-            json!({"taskId":"cleanup-c", "message":{"text":"go"}}), "1.0",
-        )).await.unwrap();
-        wait_until(|| backend.sessions.lock().unwrap().len() == 1).await;
-        let session_c = backend.sessions.lock().unwrap()[0].clone();
-        let claim = bound_cold_claim(&srv, "cleanup-a").await;
-        let session_a = claim.session.clone();
-        let (release_a, gate) = oneshot::channel();
-        let forget = drop_applying == Some(false);
-        if forget {
-            *backend.forget_gate.lock().unwrap() = Some(gate);
-        } else {
-            *backend.release_gate.lock().unwrap() = Some(gate);
-        }
-        let cleanup = if let Some(applying) = drop_applying {
-            claim.applying.store(applying, Ordering::SeqCst);
-            drop(claim);
-            None
-        } else {
-            let cleanup = claim.start_cleanup();
-            assert!(claim.cleaned.load(Ordering::SeqCst));
-            drop(claim);
-            Some(cleanup)
-        };
-        if forget {
-            backend.forget_entered.notified().await;
-        } else {
-            backend.wait_release_started().await;
-        }
+            let backend = WarmRecordingBackend::new();
+            let running = TrackingBackend::new("b", true);
+            let registry = CountingRegistry::new("a", vec![
+                (bare_entry("a"), backend.clone() as Arc<dyn AgentBackend>),
+                (bare_entry("b"), running.clone() as Arc<dyn AgentBackend>),
+            ]);
+            let srv = build_registry_store(registry, Arc::new(FakeStore::default()), "a");
+            let response_b = router(srv.clone()).oneshot(post_request(
+                methods::SEND_STREAMING_MESSAGE,
+                json!({"taskId":"cleanup-b", "message":{"text":"go", "metadata":{"a2a-bridge.agent":"b"}}}),
+                "1.0",
+            )).await.unwrap();
+            await_binding(&srv, "cleanup-b", true).await;
+            let (finish_c, gate) = oneshot::channel();
+            *backend.stream_gate.lock().unwrap() = Some(gate);
+            let response_c = router(srv.clone()).oneshot(post_request(
+                methods::SEND_STREAMING_MESSAGE,
+                json!({"taskId":"cleanup-c", "message":{"text":"go"}}), "1.0",
+            )).await.unwrap();
+            wait_until(|| backend.sessions.lock().unwrap().len() == 1).await;
+            let session_c = backend.sessions.lock().unwrap()[0].clone();
+            let claim = bound_cold_claim(&srv, "cleanup-a").await;
+            let session_a = claim.session.clone();
+            let (release_a, gate) = oneshot::channel();
+            let forget = drop_applying == Some(false);
+            if forget {
+                *backend.forget_gate.lock().unwrap() = Some(gate);
+            } else {
+                *backend.release_gate.lock().unwrap() = Some(gate);
+            }
+            let cleanup = if let Some(applying) = drop_applying {
+                claim.applying.store(applying, Ordering::SeqCst);
+                drop(claim);
+                None
+            } else {
+                let cleanup = claim.start_cleanup();
+                assert!(claim.cleaned.load(Ordering::SeqCst));
+                drop(claim);
+                Some(cleanup)
+            };
+            if forget {
+                backend.forget_entered.notified().await;
+            } else {
+                backend.wait_release_started().await;
+            }
 
-        // All three operations must finish BEFORE the parked cleanup is released.
-        let canceled = spawn_cancel(&srv, "cleanup-b").await.unwrap().unwrap();
-        assert!(body_string(canceled).await.contains("TASK_STATE_CANCELED"));
-        assert!(running.cancelled.load(Ordering::SeqCst));
-        let independent = router(srv.clone()).oneshot(post_request(
-            methods::SEND_MESSAGE,
-            json!({"taskId":"cleanup-d", "message":{"text":"go"}}), "1.0",
-        )).await.unwrap();
-        assert!(body_string(independent).await.contains("TASK_STATE_COMPLETED"));
-        finish_c.send(()).unwrap();
-        assert!(body_string(response_c).await.contains("TASK_STATE_COMPLETED"));
-        await_binding(&srv, "cleanup-c", false).await;
-        wait_until(|| backend.forgotten().contains(&session_c)).await;
-        assert!(srv.bindings().lock().await[&TaskId::parse("cleanup-a").unwrap()].lease.is_retired());
+            // All three operations must finish BEFORE the parked cleanup is released.
+            let canceled = spawn_cancel(&srv, "cleanup-b").await.unwrap().unwrap();
+            assert!(body_string(canceled).await.contains("TASK_STATE_CANCELED"));
+            assert!(running.cancelled.load(Ordering::SeqCst));
+            let independent = router(srv.clone()).oneshot(post_request(
+                methods::SEND_MESSAGE,
+                json!({"taskId":"cleanup-d", "message":{"text":"go"}}), "1.0",
+            )).await.unwrap();
+            assert!(body_string(independent).await.contains("TASK_STATE_COMPLETED"));
+            finish_c.send(()).unwrap();
+            assert!(body_string(response_c).await.contains("TASK_STATE_COMPLETED"));
+            await_binding(&srv, "cleanup-c", false).await;
+            wait_until(|| backend.forgotten().contains(&session_c)).await;
+            assert!(srv.bindings().lock().await[&TaskId::parse("cleanup-a").unwrap()].lease.is_retired());
 
-        release_a.send(()).unwrap();
-        if let Some(cleanup) = cleanup {
-            assert_eq!(cleanup.await.unwrap().unwrap(), BackendCleanupDispositionV1::Complete);
-        }
-        if forget {
-            wait_until(|| backend.forgotten().contains(&session_a.as_str().to_owned())).await;
-        } else {
-            backend.release_finished.notified().await;
-        }
-        await_binding(&srv, "cleanup-a", false).await;
-        assert_eq!(backend.forgotten().iter().filter(|s| *s == session_a.as_str()).count(), 1);
-        drop(response_b);
-    }).await.expect("cancel, bind and eviction must finish while capped cleanup is parked");
+            release_a.send(()).unwrap();
+            if let Some(cleanup) = cleanup {
+                assert_eq!(cleanup.await.unwrap().unwrap(), BackendCleanupDispositionV1::Complete);
+            }
+            if forget {
+                wait_until(|| backend.forgotten().contains(&session_a.as_str().to_owned())).await;
+            } else {
+                backend.release_finished.notified().await;
+            }
+            await_binding(&srv, "cleanup-a", false).await;
+            assert_eq!(backend.forgotten().iter().filter(|s| *s == session_a.as_str()).count(), 1);
+            drop(response_b);
+        }).await.expect("cancel, bind and eviction must finish while capped cleanup is parked");
 }
 
 #[tokio::test]
@@ -12067,11 +12067,11 @@ fn cwd_allowed_root_enforced() {
 
     // /other is NOT under /work → rejected.
     match session_cwd_from_params(&mk("/other"), Some("/work")) {
-        Err(BridgeError::InvalidRequest { field: "a2a-bridge.cwd" }) => {}
-        other => panic!(
-            "/other outside /work must return InvalidRequest{{field:\"a2a-bridge.cwd\"}}, got: {other:?}"
-        ),
-    }
+            Err(BridgeError::InvalidRequest { field: "a2a-bridge.cwd" }) => {}
+            other => panic!(
+                "/other outside /work must return InvalidRequest{{field:\"a2a-bridge.cwd\"}}, got: {other:?}"
+            ),
+        }
 
     // /work-evil is not under /work (component-wise check must not match str prefix).
     match session_cwd_from_params(&mk("/work-evil"), Some("/work")) {
@@ -12209,7 +12209,7 @@ async fn per_request_cwd_does_not_respawn() {
         registry.spawn_count("a"),
         1,
         "changing a2a-bridge.cwd must NOT spawn a new backend; \
-         the warm process is shared across distinct cwds (only the ACP session mint differs)"
+             the warm process is shared across distinct cwds (only the ACP session mint differs)"
     );
 }
 
@@ -14939,10 +14939,10 @@ async fn sse_disconnect_observes_fatal_error_behind_more_than_two_buffered_event
                 ) {
                     let polled = empty_polls.load(Ordering::SeqCst);
                     assert!(
-                        polled
-                            <= 1 + bridge_core::translator::MAX_POST_DISCONNECT_READY_UPDATES,
-                        "empty-text burst must stay within raw post-disconnect budget (polled {polled})"
-                    );
+                            polled
+                                <= 1 + bridge_core::translator::MAX_POST_DISCONNECT_READY_UPDATES,
+                            "empty-text burst must stay within raw post-disconnect budget (polled {polled})"
+                        );
                 }
                 let mut idle = false;
                 for _ in 0..200 {

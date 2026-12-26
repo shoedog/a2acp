@@ -6553,7 +6553,7 @@ async fn a_fresh_cell_after_eviction_re_derives_the_preserved_disposition_from_d
             .iter()
             .any(|(_, code)| code == "worktree.teardown.preserved"),
         "a flight on a rebuilt cell must read the durable disposition, not default to \
-         Retained: {:?}",
+             Retained: {:?}",
         second.codes.lock().unwrap()
     );
     std::fs::remove_dir_all(&tmp).unwrap();
