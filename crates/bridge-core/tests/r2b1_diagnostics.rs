@@ -849,6 +849,10 @@ fn production_sources_construct_agent_failure_only_through_central_builder() {
                 && path
                     .components()
                     .any(|component| component.as_os_str() == "src")
+                && !path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with("_tests.rs"))
             {
                 let source = std::fs::read_to_string(&path).unwrap();
                 syn::parse_file(&source).unwrap_or_else(|error| {

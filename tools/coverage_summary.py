@@ -10,14 +10,16 @@ from pathlib import PurePosixPath
 
 
 # Floors are the integer floor of each crate's measured line coverage from the single
-# instrumented workspace run (all tests together), PR #218 CI, 2026-10-24.
+# instrumented workspace run (all tests together). bridge-acp and bridge-workflow were
+# re-baselined on PR #297 (2026-12-26) after extracting inline tests into `*_tests.rs`
+# (which cargo-llvm-cov excludes by default, so these floors now measure production code only).
 THRESHOLDS = {
-    "bridge-core": 92.0,  # measured 92.996%
-    "bridge-acp": 95.0,  # measured 95.558%
-    "bridge-api": 96.0,  # measured 96.318%
-    "bridge-workflow": 91.0,  # measured 91.279%
-    "bridge-coordinator": 92.0,  # measured 92.427%
-    "bridge-mcp": 80.0,  # measured 80.995%
+    "bridge-core": 92.0,  # measured 93.29% (PR #297)
+    "bridge-acp": 89.0,  # measured 89.63% prod-only (PR #297)
+    "bridge-api": 96.0,  # measured 96.32% (PR #297)
+    "bridge-workflow": 88.0,  # measured 88.16% prod-only (PR #297)
+    "bridge-coordinator": 92.0,  # measured 93.19% (PR #297)
+    "bridge-mcp": 80.0,  # measured 84.54% (PR #297)
 }
 
 

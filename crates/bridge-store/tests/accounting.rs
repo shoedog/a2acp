@@ -1075,7 +1075,9 @@ impl tracing::Subscriber for Notices {
     fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
-        event.record(&mut Notices(self.0.clone()));
+        if event.metadata().target() == "bridge_store::sqlite" {
+            event.record(&mut Notices(self.0.clone()));
+        }
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}

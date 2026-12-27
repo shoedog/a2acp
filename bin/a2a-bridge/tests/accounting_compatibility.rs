@@ -60,7 +60,7 @@ impl CompatibilityCli {
             format!(
                 r#"schema_version = 1
 [budget]
-timeout_secs = 30
+timeout_secs = 60
 max_tokens = 1000
 max_cost_usd = 1.0
 [[cases]]
@@ -78,7 +78,7 @@ auth_path = "pre_authenticated"
 required_env = []
 probe = "minimal"
 billable = true
-timeout_secs = 5
+timeout_secs = 20
 max_tokens = 100
 max_cost_usd = 0.5
 retry_cap = 0

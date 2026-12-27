@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+# Held/parked ADR-0041 custody-restore capsule reader/git/payload plane (~56k LOC).
+# Preserved intact behind an opt-in feature so default builds and CI stay lean.
+adr0041-custody-restore = []
+
 [dependencies]
 thiserror.workspace = true
 async-trait.workspace = true
