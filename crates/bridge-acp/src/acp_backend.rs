@@ -42,8 +42,9 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::model_effort::{
     caps_from_config_options, effort_level_name, effort_opt, is_blocked_model,
-    is_unsupported_effort_error, model_id_effort, model_values, resolve_effort, resolve_model,
-    resolve_model_state, EffortDecision, ModelDecision, ModelResolutionError, EFFORT_ORDER,
+    is_unsupported_effort_error, model_id_effort, model_options, model_values, resolve_effort,
+    resolve_model_options, resolve_model_state, EffortDecision, ModelDecision,
+    ModelResolutionError, ModelSelectOption, EFFORT_ORDER,
 };
 use bridge_core::attempt_activity::{
     ActivityReason, AttemptPhase, AttemptRecorder, NoopAttemptRecorder,
@@ -2464,8 +2465,8 @@ impl AcpBackend {
         ),
         BridgeError,
     > {
-        if let Some((config_id, current, values)) = model_values(opts0) {
-            return match Self::resolve_model_or_invalid(agent_id, model, &values)? {
+        if let Some((config_id, current, options)) = model_options(opts0) {
+            return match Self::resolve_model_options_or_invalid(agent_id, model, &options)? {
                 ModelDecision::Default => {
                     if is_blocked_model(&current) {
                         return Err(BridgeError::config_invalid(format!(
@@ -2557,12 +2558,12 @@ impl AcpBackend {
 
     /// Validate a configured model against the advertised values, mapping a miss to
     /// a fatal `config_invalid` that lists them (logged/CLI; redacted on the wire).
-    fn resolve_model_or_invalid(
+    fn resolve_model_options_or_invalid(
         agent_id: &str,
         model: Option<&str>,
-        values: &[String],
+        options: &[ModelSelectOption],
     ) -> Result<ModelDecision, BridgeError> {
-        resolve_model(model, values).map_err(|err| match err {
+        resolve_model_options(model, options).map_err(|err| match err {
             ModelResolutionError::Blocked { want, valid } => BridgeError::config_invalid(format!(
                 "agent {agent_id} model={want} is blocked by this bridge; valid models: {}",
                 valid.join(", ")

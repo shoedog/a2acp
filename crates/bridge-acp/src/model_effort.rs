@@ -10,6 +10,98 @@ use bridge_core::domain::Effort;
 /// Static shorthand to advertised-id map, applied before validation.
 pub const MODEL_ALIASES: &[(&str, &str)] = &[("opus", "default"), ("gpt-5-6-sol", "gpt-5.6-sol")];
 
+const CLAUDE_FAMILIES: &[&str] = &["opus", "sonnet", "fable", "haiku"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelSelectOption {
+    pub value: String,
+    pub name: String,
+}
+
+fn split_context_suffix(id: &str) -> (&str, &str) {
+    if let Some(without_close) = id.strip_suffix(']') {
+        if let Some((base, suffix)) = without_close.rsplit_once('[') {
+            if let Some(digits) = suffix.strip_suffix(['m', 'M']) {
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return (base, &id[base.len()..]);
+                }
+            }
+        }
+    }
+    (id, "")
+}
+
+fn parse_major_minor(token: &str, allow_hyphen: bool) -> Option<String> {
+    if token.is_empty() {
+        return None;
+    }
+    if token.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(token.to_string());
+    }
+    let sep = if token.contains('.') {
+        '.'
+    } else if allow_hyphen && token.contains('-') {
+        '-'
+    } else {
+        return None;
+    };
+    let (major, minor) = token.split_once(sep)?;
+    if !major.is_empty()
+        && !minor.is_empty()
+        && major.bytes().all(|b| b.is_ascii_digit())
+        && minor.bytes().all(|b| b.is_ascii_digit())
+    {
+        Some(format!("{major}-{minor}"))
+    } else {
+        None
+    }
+}
+
+/// Derive an explicit versioned Claude model ID (e.g. `claude-opus-5-6`, `claude-sonnet-5-6`,
+/// `claude-fable-5-2`) when an adapter advertises an unversioned Claude family alias (`opus`,
+/// `sonnet`, `fable`, `haiku`, optionally with a context suffix like `[1m]`) whose display `name`
+/// carries the concrete version (e.g. `"Opus 5.6"`, `"Sonnet 5.6"`, `"Fable 5.2"`).
+pub fn derive_versioned_claude_id(value: &str, name: &str) -> Option<String> {
+    let (base_value, context_suffix) = split_context_suffix(value);
+    let family = base_value.to_ascii_lowercase();
+    if !CLAUDE_FAMILIES.contains(&family.as_str()) {
+        return None;
+    }
+
+    let trimmed = name.trim();
+    let without_claude = trimmed
+        .get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("claude "))
+        .map_or(trimmed, |_| trimmed[7..].trim_start());
+    let mut parts = without_claude.split_whitespace();
+    let name_family = parts.next()?;
+    if !name_family.eq_ignore_ascii_case(&family) {
+        return None;
+    }
+    let version = parse_major_minor(parts.next()?, false)?;
+    Some(format!("claude-{family}-{version}{context_suffix}"))
+}
+
+/// Normalize shorthand or dot-versioned Claude model spellings (e.g. `opus-5.6`, `sonnet-5.6`,
+/// `fable-5.2`, `opus-5.5`, `sonnet-5.5`, `claude-opus-5.6`) to the canonical hyphenated ID
+/// (`claude-opus-5-6`, `claude-sonnet-5-6`, `claude-fable-5-2`, `claude-opus-5-5`, etc.).
+/// Returns `None` when `want` is not a Claude family+version spelling or is already canonical.
+pub fn normalize_claude_shorthand(want: &str) -> Option<String> {
+    let (base, context_suffix) = split_context_suffix(want);
+    let stripped = base
+        .get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("claude-"))
+        .map_or(base, |_| &base[7..]);
+    let (family_raw, version_raw) = stripped.split_once('-')?;
+    let family = family_raw.to_ascii_lowercase();
+    if !CLAUDE_FAMILIES.contains(&family.as_str()) {
+        return None;
+    }
+    let version = parse_major_minor(version_raw, true)?;
+    let canonical = format!("claude-{family}-{version}{context_suffix}");
+    (canonical != want).then_some(canonical)
+}
+
 pub fn apply_alias(want: &str) -> &str {
     MODEL_ALIASES
         .iter()
@@ -31,6 +123,32 @@ fn allowed_model_values(values: &[String]) -> Vec<String> {
         .collect()
 }
 
+fn exposed_model_values(options: &[ModelSelectOption]) -> Vec<String> {
+    let raw_allowed: Vec<&str> = options
+        .iter()
+        .map(|opt| opt.value.as_str())
+        .filter(|value| !is_blocked_model(value))
+        .collect();
+    let mut out = Vec::with_capacity(raw_allowed.len());
+    for opt in options {
+        if is_blocked_model(&opt.value) {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == &opt.value) {
+            out.push(opt.value.clone());
+        }
+        if let Some(derived) = derive_versioned_claude_id(&opt.value, &opt.name) {
+            if !is_blocked_model(&derived)
+                && !raw_allowed.iter().any(|raw| *raw == derived)
+                && !out.iter().any(|existing| existing == &derived)
+            {
+                out.push(derived);
+            }
+        }
+    }
+    out
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ModelDecision {
     Default,
@@ -50,9 +168,10 @@ pub enum ModelResolutionError {
 }
 
 /// `want == None` leaves the agent default. Otherwise: prefer the RAW id when the agent
-/// advertises it directly, then fall back to the alias map. The raw-first order matters
-/// because the advertised id is adapter-version-dependent for non-blocked models. Blocked
-/// models fail before validation even if an agent advertises them.
+/// advertises it directly, then fall back to Claude shorthand normalization and the alias map.
+/// The raw-first order matters because the advertised id is adapter-version-dependent for
+/// non-blocked models. Blocked models fail before validation even if an agent advertises them.
+#[cfg(test)]
 pub fn resolve_model(
     want: Option<&str>,
     values: &[String],
@@ -70,8 +189,67 @@ pub fn resolve_model(
     if valid.iter().any(|value| value == raw) {
         return Ok(ModelDecision::Apply(raw.to_string()));
     }
+    if let Some(canonical) = normalize_claude_shorthand(raw) {
+        if valid.iter().any(|value| value == &canonical) {
+            return Ok(ModelDecision::Apply(canonical));
+        }
+    }
     let mapped = apply_alias(raw);
     if valid.iter().any(|value| value == mapped) {
+        Ok(ModelDecision::Apply(mapped.to_string()))
+    } else {
+        Err(ModelResolutionError::NotAdvertised(ModelNotAdvertised {
+            want: raw.to_string(),
+            valid,
+        }))
+    }
+}
+
+/// Resolve a requested model against ACP `configOptions` select entries (carrying both `value`
+/// and display `name`). Accepts exact advertised values, derived versioned Claude IDs
+/// (`claude-opus-5-6` → `opus`), shorthand/dot-versioned Claude spellings (`opus-5.6` → `opus`,
+/// `opus-5.5` → `claude-opus-5-5`), and static `MODEL_ALIASES`, always returning the adapter's
+/// underlying `option.value` for `session/set_config_option`.
+pub fn resolve_model_options(
+    want: Option<&str>,
+    options: &[ModelSelectOption],
+) -> Result<ModelDecision, ModelResolutionError> {
+    let Some(raw) = want else {
+        return Ok(ModelDecision::Default);
+    };
+    let valid = exposed_model_values(options);
+    if is_blocked_model(raw) {
+        return Err(ModelResolutionError::Blocked {
+            want: raw.to_string(),
+            valid,
+        });
+    }
+    let allowed: Vec<&ModelSelectOption> = options
+        .iter()
+        .filter(|opt| !is_blocked_model(&opt.value))
+        .collect();
+
+    if allowed.iter().any(|opt| opt.value == raw) {
+        return Ok(ModelDecision::Apply(raw.to_string()));
+    }
+    if let Some(opt) = allowed
+        .iter()
+        .find(|opt| derive_versioned_claude_id(&opt.value, &opt.name).as_deref() == Some(raw))
+    {
+        return Ok(ModelDecision::Apply(opt.value.clone()));
+    }
+    if let Some(canonical) = normalize_claude_shorthand(raw) {
+        if allowed.iter().any(|opt| opt.value == canonical) {
+            return Ok(ModelDecision::Apply(canonical));
+        }
+        if let Some(opt) = allowed.iter().find(|opt| {
+            derive_versioned_claude_id(&opt.value, &opt.name).as_deref() == Some(canonical.as_str())
+        }) {
+            return Ok(ModelDecision::Apply(opt.value.clone()));
+        }
+    }
+    let mapped = apply_alias(raw);
+    if allowed.iter().any(|opt| opt.value == mapped) {
         Ok(ModelDecision::Apply(mapped.to_string()))
     } else {
         Err(ModelResolutionError::NotAdvertised(ModelNotAdvertised {
@@ -185,13 +363,19 @@ pub fn resolve_model_state(
     }
 
     if let Some(raw) = want {
-        let candidates = if apply_alias(raw) == raw {
-            vec![raw]
-        } else {
-            vec![raw, apply_alias(raw)]
-        };
+        let mut candidates: Vec<String> = vec![raw.to_string()];
+        if let Some(canonical) = normalize_claude_shorthand(raw) {
+            if !candidates.iter().any(|c| c == &canonical) {
+                candidates.push(canonical);
+            }
+        }
+        let mapped = apply_alias(raw);
+        if !candidates.iter().any(|c| c == mapped) {
+            candidates.push(mapped.to_string());
+        }
 
-        for candidate in candidates {
+        for candidate in &candidates {
+            let candidate = candidate.as_str();
             if effort.is_none() && valid.iter().any(|value| value == candidate) {
                 return Ok(ModelDecision::Apply(candidate.to_string()));
             }
@@ -230,23 +414,33 @@ pub fn resolve_model_state(
     }))
 }
 
-fn select_values(sel_options: &SessionConfigSelectOptions) -> Vec<String> {
+fn select_options(sel_options: &SessionConfigSelectOptions) -> Vec<ModelSelectOption> {
     match sel_options {
         SessionConfigSelectOptions::Ungrouped(options) => options
             .iter()
-            .map(|option| option.value.0.to_string())
+            .map(|option| ModelSelectOption {
+                value: option.value.0.to_string(),
+                name: option.name.clone(),
+            })
             .collect(),
         SessionConfigSelectOptions::Grouped(groups) => groups
             .iter()
             .flat_map(|group| {
-                group
-                    .options
-                    .iter()
-                    .map(|option| option.value.0.to_string())
+                group.options.iter().map(|option| ModelSelectOption {
+                    value: option.value.0.to_string(),
+                    name: option.name.clone(),
+                })
             })
             .collect(),
         _ => Vec::new(),
     }
+}
+
+fn select_values(sel_options: &SessionConfigSelectOptions) -> Vec<String> {
+    select_options(sel_options)
+        .into_iter()
+        .map(|option| option.value)
+        .collect()
 }
 
 fn matches_category_or_id(opt: &SessionConfigOption, cat: Cat, ids: &[&str]) -> bool {
@@ -278,9 +472,27 @@ fn find_select(
     })
 }
 
+pub fn model_options(
+    opts: &[SessionConfigOption],
+) -> Option<(String, String, Vec<ModelSelectOption>)> {
+    opts.iter().find_map(|opt| {
+        if !matches_category_or_id(opt, Cat::Model, &["model"]) {
+            return None;
+        }
+        match &opt.kind {
+            SessionConfigKind::Select(select) => Some((
+                opt.id.0.to_string(),
+                select.current_value.0.to_string(),
+                select_options(&select.options),
+            )),
+            _ => None,
+        }
+    })
+}
+
 pub fn model_values(opts: &[SessionConfigOption]) -> Option<(String, String, Vec<String>)> {
-    find_select(opts, Cat::Model, &["model"]).map(|(id, current, values)| {
-        let values = allowed_model_values(&values);
+    model_options(opts).map(|(id, current, options)| {
+        let values = exposed_model_values(&options);
         (id, current, values)
     })
 }
@@ -498,52 +710,40 @@ mod tests {
     }
 
     #[test]
-    fn raw_advertised_fable_id_is_blocked() {
+    fn raw_advertised_fable_id_is_applied() {
         let values = strings(&["default", "fable", "sonnet", "sonnet[1m]", "haiku"]);
-        let err = resolve_model(Some("fable"), &values).unwrap_err();
         assert_eq!(
-            err,
-            ModelResolutionError::Blocked {
-                want: "fable".into(),
-                valid: strings(&["default", "sonnet", "sonnet[1m]", "haiku"])
-            }
+            resolve_model(Some("fable"), &values).unwrap(),
+            ModelDecision::Apply("fable".into())
         );
     }
 
     #[test]
-    fn fable_alias_is_blocked() {
+    fn unadvertised_fable_errors_as_not_advertised() {
         let err = resolve_model(Some("fable"), &claude_values()).unwrap_err();
         assert_eq!(
             err,
-            ModelResolutionError::Blocked {
+            ModelResolutionError::NotAdvertised(ModelNotAdvertised {
                 want: "fable".into(),
-                valid: strings(&["default", "sonnet", "sonnet[1m]", "haiku"])
-            }
+                valid: claude_values()
+            })
         );
     }
 
     #[test]
-    fn concrete_fable_model_is_blocked() {
-        let err = resolve_model(Some("claude-fable-5[1m]"), &claude_values()).unwrap_err();
+    fn concrete_fable_model_is_applied() {
         assert_eq!(
-            err,
-            ModelResolutionError::Blocked {
-                want: "claude-fable-5[1m]".into(),
-                valid: strings(&["default", "sonnet", "sonnet[1m]", "haiku"])
-            }
+            resolve_model(Some("claude-fable-5[1m]"), &claude_values()).unwrap(),
+            ModelDecision::Apply("claude-fable-5[1m]".into())
         );
     }
 
     #[test]
-    fn future_fable_family_model_is_blocked() {
+    fn future_fable_family_model_is_applied() {
         let values = strings(&["default", "claude-fable-5.1[1m]", "sonnet"]);
-        let err = resolve_model(Some("claude-fable-5.1[1m]"), &values).unwrap_err();
         assert_eq!(
-            err,
-            ModelResolutionError::Blocked {
-                want: "claude-fable-5.1[1m]".into(),
-                valid: strings(&["default", "sonnet"])
-            }
+            resolve_model(Some("claude-fable-5.1[1m]"), &values).unwrap(),
+            ModelDecision::Apply("claude-fable-5.1[1m]".into())
         );
     }
 
@@ -571,20 +771,153 @@ mod tests {
             err,
             ModelResolutionError::NotAdvertised(ModelNotAdvertised {
                 want: "bogus".into(),
-                valid: strings(&["default", "sonnet", "sonnet[1m]", "haiku"])
+                valid: claude_values()
             })
         );
     }
 
     #[test]
-    fn fable_blocks_even_when_target_not_advertised() {
+    fn unadvertised_fable_lists_valid_models() {
         assert_eq!(
             resolve_model(Some("fable"), &["sonnet".to_string()]).unwrap_err(),
-            ModelResolutionError::Blocked {
+            ModelResolutionError::NotAdvertised(ModelNotAdvertised {
                 want: "fable".into(),
                 valid: strings(&["sonnet"])
-            }
+            })
         );
+    }
+
+    #[test]
+    fn derives_versioned_claude_ids_from_acp_option_names() {
+        assert_eq!(
+            derive_versioned_claude_id("opus", "Opus 5.6").as_deref(),
+            Some("claude-opus-5-6")
+        );
+        assert_eq!(
+            derive_versioned_claude_id("sonnet", "Sonnet 5.6").as_deref(),
+            Some("claude-sonnet-5-6")
+        );
+        assert_eq!(
+            derive_versioned_claude_id("fable", "Fable 5.2").as_deref(),
+            Some("claude-fable-5-2")
+        );
+        assert_eq!(
+            derive_versioned_claude_id("haiku", "Haiku 5.5").as_deref(),
+            Some("claude-haiku-5-5")
+        );
+        assert_eq!(
+            derive_versioned_claude_id("sonnet[1m]", "Claude Sonnet 5.6 (1M context)").as_deref(),
+            Some("claude-sonnet-5-6[1m]")
+        );
+        assert_eq!(
+            derive_versioned_claude_id("default", "Default (recommended)"),
+            None
+        );
+        assert_eq!(
+            derive_versioned_claude_id("claude-opus-5-5", "Opus 5.5"),
+            None
+        );
+        assert_eq!(derive_versioned_claude_id("opus", "opus"), None);
+    }
+
+    #[test]
+    fn normalizes_claude_shorthand_model_spellings() {
+        assert_eq!(
+            normalize_claude_shorthand("opus-5.6").as_deref(),
+            Some("claude-opus-5-6")
+        );
+        assert_eq!(
+            normalize_claude_shorthand("sonnet-5.6").as_deref(),
+            Some("claude-sonnet-5-6")
+        );
+        assert_eq!(
+            normalize_claude_shorthand("fable-5.2").as_deref(),
+            Some("claude-fable-5-2")
+        );
+        assert_eq!(
+            normalize_claude_shorthand("opus-5.5").as_deref(),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(
+            normalize_claude_shorthand("sonnet-5.5").as_deref(),
+            Some("claude-sonnet-5-5")
+        );
+        assert_eq!(
+            normalize_claude_shorthand("claude-opus-5.6").as_deref(),
+            Some("claude-opus-5-6")
+        );
+        assert_eq!(normalize_claude_shorthand("claude-opus-5-6"), None);
+        assert_eq!(normalize_claude_shorthand("gpt-5.6-sol"), None);
+    }
+
+    #[test]
+    fn caps_and_resolve_expose_latest_claude_versions_alongside_5_5() {
+        let named = |pairs: &[(&str, &str)]| -> Vec<SessionConfigSelectOption> {
+            pairs
+                .iter()
+                .map(|(v, n)| SessionConfigSelectOption::new((*v).to_string(), (*n).to_string()))
+                .collect()
+        };
+        let opts = vec![SessionConfigOption::select(
+            "model",
+            "Model",
+            "default",
+            named(&[
+                ("default", "Default (recommended)"),
+                ("opus", "Opus 5.6"),
+                ("fable", "Fable 5.2"),
+                ("sonnet", "Sonnet 5.6"),
+                ("haiku", "Haiku 5.5"),
+                ("claude-opus-5-5", "Opus 5.5"),
+                ("claude-sonnet-5-5", "Sonnet 5.5"),
+                ("claude-fable-5-1", "Fable 5.1"),
+            ]),
+        )
+        .category(Cat::Model)];
+
+        let caps = caps_from_config_options(&opts);
+        assert_eq!(
+            caps.models,
+            strings(&[
+                "default",
+                "opus",
+                "claude-opus-5-6",
+                "fable",
+                "claude-fable-5-2",
+                "sonnet",
+                "claude-sonnet-5-6",
+                "haiku",
+                "claude-haiku-5-5",
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+                "claude-fable-5-1",
+            ])
+        );
+
+        let (_, _, select_opts) = model_options(&opts).unwrap();
+        for (req, expected) in [
+            ("claude-opus-5-6", "opus"),
+            ("opus-5.6", "opus"),
+            ("claude-sonnet-5-6", "sonnet"),
+            ("sonnet-5.6", "sonnet"),
+            ("claude-fable-5-2", "fable"),
+            ("fable-5.2", "fable"),
+            ("claude-haiku-5-5", "haiku"),
+            ("haiku-5.5", "haiku"),
+            ("claude-opus-5-5", "claude-opus-5-5"),
+            ("opus-5.5", "claude-opus-5-5"),
+            ("claude-sonnet-5-5", "claude-sonnet-5-5"),
+            ("sonnet-5.5", "claude-sonnet-5-5"),
+            ("opus", "opus"),
+            ("sonnet", "sonnet"),
+            ("fable", "fable"),
+        ] {
+            assert_eq!(
+                resolve_model_options(Some(req), &select_opts).unwrap(),
+                ModelDecision::Apply(expected.to_string()),
+                "request {req} should resolve to {expected}"
+            );
+        }
     }
 
     #[test]
@@ -740,13 +1073,13 @@ mod tests {
             Some((
                 "model".into(),
                 "default".into(),
-                strings(&["default", "haiku", "gpt-5.5"])
+                strings(&["default", "claude-fable-5[1m]", "haiku", "gpt-5.5"])
             ))
         );
     }
 
     #[test]
-    fn caps_from_config_options_filters_blocked_models() {
+    fn caps_from_config_options_exposes_fable_models() {
         let opts = vec![select_opt(
             "model",
             Some(Cat::Model),
@@ -761,7 +1094,16 @@ mod tests {
         )];
         let caps = caps_from_config_options(&opts);
         assert_eq!(caps.current_model.as_deref(), Some("sonnet"));
-        assert_eq!(caps.models, vec!["default", "sonnet"]);
+        assert_eq!(
+            caps.models,
+            vec![
+                "default",
+                "claude-fable-5[1m]",
+                "claude-fable-5.1[1m]",
+                "fable",
+                "sonnet",
+            ]
+        );
         assert!(caps.model_configurable);
     }
 

@@ -181,21 +181,28 @@ async fn bare_429_is_unknown_not_legacy_overload() {
 }
 
 #[tokio::test]
-async fn blocked_model_remains_pre_send_and_records_no_prompt_phase() {
+async fn fable_model_is_not_blocked_pre_send() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices": [{ "message": { "content": "ok" } }]
+        })))
+        .mount(&server)
+        .await;
     let observer = Arc::new(InMemoryDiagnosticObserver::new(8).unwrap());
-    let mut config = ApiConfig::new("http://127.0.0.1:1/v1");
-    config.model = Some("claude-fable-5.1[1m]".into());
+    let mut config = ApiConfig::new(format!("{}/v1", server.uri()));
+    config.model = Some("claude-fable-5-2".into());
     let backend = ApiBackend::new(config);
 
     let result = backend
         .prompt_with_observers(
-            &SessionId::parse("blocked-model").unwrap(),
+            &SessionId::parse("fable-model").unwrap(),
             vec![Part { text: "hi".into() }],
             BackendObservers::diagnostic_only(observer.clone()),
         )
         .await;
-    assert!(matches!(result, Err(BridgeError::ConfigInvalid { .. })));
-    assert!(observer.snapshot().await.is_empty());
+    assert!(result.is_ok(), "fable model should not be blocked pre-send");
 }
 
 #[tokio::test]

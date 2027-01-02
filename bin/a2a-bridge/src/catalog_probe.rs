@@ -873,7 +873,10 @@ mod tests {
             "failed agent omitted from server catalog"
         );
         assert_eq!(report.catalog.len(), 1);
-        assert_eq!(report.catalog["ok"].models, vec!["m"]);
+        assert_eq!(
+            report.catalog["ok"].models,
+            vec!["m", "claude-fable-5.1[1m]"]
+        );
         assert_eq!(report.failures.get("bad"), Some(&failure));
     }
 

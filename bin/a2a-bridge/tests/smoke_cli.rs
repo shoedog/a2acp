@@ -196,20 +196,21 @@ fn malformed_options_refuse_before_agent_spawn_or_artifact() {
 }
 
 #[test]
-fn blocked_model_refuses_before_agent_spawn() {
-    let (_dir, marker, config) = marker_fixture();
+fn fable_model_is_not_refused_as_blocked_before_agent_spawn() {
+    let (_dir, _marker, config) = marker_fixture();
     let output = smoke_command(&config)
         .arg("--acknowledge-billable")
         .arg("--model")
-        .arg("claude-fable-5[1m]")
+        .arg("claude-fable-5-2")
         .env_remove("A2A_BRIDGE_ALLOW_FABLE")
         .output()
         .unwrap();
 
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("blocked model"));
-    assert!(!marker.exists());
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("blocked model"),
+        "fable should be unblocked by default, stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

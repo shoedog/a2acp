@@ -2317,12 +2317,6 @@ fn check_creds(
     }
 }
 
-fn env_flag_enabled(probes: &dyn RuntimeProbes, name: &str) -> bool {
-    probes
-        .env_var_value(name)
-        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-}
-
 fn is_fable_model(model: &str) -> bool {
     model.to_ascii_lowercase().contains("fable")
 }
@@ -2340,33 +2334,19 @@ fn has_container_mount_destination(volumes: &[String], destination: &str) -> boo
     })
 }
 
-/// Check 10 — Fable is intentionally invocation-gated, and claude-agent-acp's isolated reader
-/// environment needs a minimal settings file to advertise a Fable model before the bridge can select
-/// it. These are deterministic config/environment prerequisites, so report them before a paid turn.
+/// Check 10 — claude-agent-acp's isolated reader environment needs a minimal settings file to
+/// advertise a Fable model before the bridge can select it. Report this deterministic prerequisite
+/// before a paid turn.
 fn check_fable_prerequisites(
     snapshot: &RegistrySnapshot,
-    probes: &dyn RuntimeProbes,
+    _probes: &dyn RuntimeProbes,
     out: &mut Vec<CheckResult>,
 ) {
     for entry in &snapshot.entries {
-        let Some(model) = entry.model.as_deref().filter(|model| is_fable_model(model)) else {
+        if !entry.model.as_deref().is_some_and(is_fable_model) {
             continue;
-        };
-        let id = entry.id.as_str();
-        let opt_in_check = format!("model:{id}:fable-opt-in");
-        if env_flag_enabled(probes, "A2A_BRIDGE_ALLOW_FABLE") {
-            out.push(CheckResult::ok(
-                opt_in_check,
-                format!("agent {id:?} deliberately enables configured model {model:?}"),
-            ));
-        } else {
-            out.push(CheckResult::fail(
-                opt_in_check,
-                format!("agent {id:?} configures Fable model {model:?}, but A2A_BRIDGE_ALLOW_FABLE is not 1/true for this process"),
-                "start the deliberate run with `A2A_BRIDGE_ALLOW_FABLE=1 a2a-bridge ...`, or configure a non-Fable model",
-            ));
         }
-
+        let id = entry.id.as_str();
         let Some(sandbox) = &entry.sandbox else {
             continue;
         };
@@ -3945,10 +3925,10 @@ mod tests {
         )]));
     }
 
-    // ---- check 10: explicit Fable prerequisites ----
+    // ---- check 10: explicit Fable container settings prerequisites ----
 
     #[test]
-    fn fable_without_true_opt_in_fails() {
+    fn host_fable_without_opt_in_env_is_allowed() {
         for probes in [
             FakeProbes::new().allow_path("claude-agent-acp"),
             FakeProbes::new()
@@ -3956,34 +3936,22 @@ mod tests {
                 .with_env("A2A_BRIDGE_ALLOW_FABLE", "0"),
         ] {
             let mut claude = acp_entry("claude", "claude-agent-acp");
-            claude.model = Some("claude-fable-5[1m]".to_string());
+            claude.model = Some("claude-fable-5-2".to_string());
             let cfg = base_loaded(snapshot("claude", vec![claude], vec!["claude-agent-acp"]));
             let results = run_checks(&cfg, &probes);
-            let row = find(&results, "model:claude:fable-opt-in");
-            assert_eq!(row.status, CheckStatus::Fail);
-            assert!(row.remedy.contains("A2A_BRIDGE_ALLOW_FABLE=1"));
+            assert!(
+                results
+                    .iter()
+                    .all(|r| r.check != "model:claude:fable-opt-in"),
+                "fable is unblocked by default and needs no opt-in env"
+            );
+            assert!(
+                results
+                    .iter()
+                    .all(|r| r.check != "model:claude:fable-container-settings"),
+                "host agents do not need a container settings mount"
+            );
         }
-    }
-
-    #[test]
-    fn host_fable_with_true_opt_in_is_ok() {
-        let mut claude = acp_entry("claude", "claude-agent-acp");
-        claude.model = Some("CLAUDE-FABLE-5[1M]".to_string());
-        let cfg = base_loaded(snapshot("claude", vec![claude], vec!["claude-agent-acp"]));
-        let probes = FakeProbes::new()
-            .allow_path("claude-agent-acp")
-            .with_env("A2A_BRIDGE_ALLOW_FABLE", "true");
-        let results = run_checks(&cfg, &probes);
-        assert_eq!(
-            find(&results, "model:claude:fable-opt-in").status,
-            CheckStatus::Ok
-        );
-        assert!(
-            results
-                .iter()
-                .all(|r| r.check != "model:claude:fable-container-settings"),
-            "host agents do not need a container settings mount"
-        );
     }
 
     #[test]
@@ -4000,8 +3968,7 @@ mod tests {
             .allow_runtime("docker")
             .allow_network("a2a-net")
             .allow_image("reader:latest")
-            .with_file("/creds/.credentials.json")
-            .with_env("A2A_BRIDGE_ALLOW_FABLE", "1");
+            .with_file("/creds/.credentials.json");
         let results = run_checks(&cfg, &probes);
         let row = find(&results, "model:claude:fable-container-settings");
         assert_eq!(row.status, CheckStatus::Warn);
@@ -4022,13 +3989,8 @@ mod tests {
             .allow_runtime("docker")
             .allow_network("a2a-net")
             .allow_image("reader:latest")
-            .with_file("/creds/settings.json")
-            .with_env("A2A_BRIDGE_ALLOW_FABLE", "TRUE");
+            .with_file("/creds/settings.json");
         let results = run_checks(&cfg, &probes);
-        assert_eq!(
-            find(&results, "model:claude:fable-opt-in").status,
-            CheckStatus::Ok
-        );
         assert_eq!(
             find(&results, "model:claude:fable-container-settings").status,
             CheckStatus::Ok

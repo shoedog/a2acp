@@ -771,7 +771,7 @@ done
     for (model, mode, allow_fable, succeeds, error) in [
         ("missing", "code", false, false, "not advertised"),
         ("good", "missing", false, false, "mode"),
-        ("claude-fable-5", "code", false, false, "blocked"),
+        ("claude-fable-5", "code", false, true, ""),
         ("claude-fable-5", "code", true, true, ""),
         (
             "claude-fable-missing",

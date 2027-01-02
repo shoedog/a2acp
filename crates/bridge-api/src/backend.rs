@@ -2479,41 +2479,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn configure_session_rejects_blocked_fable_family_model() {
+    async fn configure_session_accepts_fable_family_model() {
         let be = ApiBackend::new(crate::config::ApiConfig::new("http://127.0.0.1:1"));
         let s = SessionId::parse("s1").unwrap();
-        let err = be
-            .configure_session(
-                &s,
-                &SessionSpec::from_config(EffectiveConfig {
-                    model: Some("claude-fable-5.1[1m]".into()),
-                    ..Default::default()
-                }),
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("api model=claude-fable-5.1[1m] is blocked by this bridge"),
-            "{err}"
-        );
-        assert!(be.session_model(&s).is_none());
-    }
-
-    #[tokio::test]
-    async fn prompt_rejects_static_blocked_fable_family_model_before_http() {
-        let mut cfg = crate::config::ApiConfig::new("http://127.0.0.1:1");
-        cfg.model = Some("claude-fable-5.1[1m]".into());
-        let be = ApiBackend::new(cfg);
-        let s = SessionId::parse("s1").unwrap();
-        match be.prompt(&s, vec![Part { text: "hi".into() }]).await {
-            Err(err) => assert!(
-                err.to_string()
-                    .contains("api model=claude-fable-5.1[1m] is blocked by this bridge"),
-                "{err}"
-            ),
-            Ok(_) => panic!("blocked API model must fail before creating a stream"),
-        }
+        be.configure_session(
+            &s,
+            &SessionSpec::from_config(EffectiveConfig {
+                model: Some("claude-fable-5-2".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("fable family model is unblocked by default");
+        assert_eq!(be.session_model(&s).as_deref(), Some("claude-fable-5-2"));
     }
 
     fn request_id(digit: char) -> DedicatedRemoteRequestIdV1 {

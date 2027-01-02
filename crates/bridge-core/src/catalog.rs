@@ -23,40 +23,16 @@ pub struct AgentCaps {
 pub type ModelCatalog = BTreeMap<String, AgentCaps>;
 
 /// Model-id markers intentionally blocked by this bridge even if an agent advertises them.
-/// Blocked because these families have strict usage limits / short availability — the bridge
-/// must not let them be pinned, defaulted, or (the real hazard) silently inherited from a
-/// `~/.claude/settings.json` current-model into a bridge agent, which would burn the quota
-/// unintentionally. See ADR-0029.
-pub const BLOCKED_MODEL_MARKERS: &[&str] = &["fable"];
-
-/// Master switch (default OFF): setting `A2A_BRIDGE_ALLOW_FABLE=1` (or `true`) at process start
-/// unblocks fable-family ids for that invocation, so a deliberate `model = "fable"` pin /
-/// `a2a-bridge.model=fable` override works and fable is advertised in the catalog. With the switch
-/// OFF (the default), fable stays blocked EVERYWHERE — so it can never be used by accident; you have
-/// to intentionally enable it. Read once (cached); the guard is invocation-level, not per-request.
-fn fable_allowed() -> bool {
-    use std::sync::OnceLock;
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    *ALLOWED.get_or_init(|| {
-        std::env::var("A2A_BRIDGE_ALLOW_FABLE")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
-    })
-}
+/// Currently empty: Fable-family models (e.g. `fable`, `claude-fable-5-2`) are exposed by default.
+pub const BLOCKED_MODEL_MARKERS: &[&str] = &[];
 
 pub fn is_blocked_model_id(model: &str) -> bool {
-    is_blocked_model_id_gated(model, fable_allowed())
+    is_blocked_model_id_with_markers(model, BLOCKED_MODEL_MARKERS)
 }
 
-/// The pure block decision, parameterized on the master switch (so it is testable without env state).
-/// The switch only lifts the `fable` marker — any OTHER marker added to `BLOCKED_MODEL_MARKERS`
-/// stays enforced regardless of the switch (codex review: don't disable the whole blocklist).
-fn is_blocked_model_id_gated(model: &str, fable_allowed: bool) -> bool {
+fn is_blocked_model_id_with_markers(model: &str, markers: &[&str]) -> bool {
     let model = model.to_ascii_lowercase();
-    BLOCKED_MODEL_MARKERS
-        .iter()
-        .filter(|marker| !(fable_allowed && **marker == "fable"))
-        .any(|marker| model.contains(marker))
+    markers.iter().any(|marker| model.contains(marker))
 }
 
 pub fn sanitize_model_caps(mut caps: AgentCaps) -> AgentCaps {
@@ -160,17 +136,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fable_gate_blocks_by_default_and_allows_when_switched_on() {
-        // Default (switch OFF): fable-family ids are blocked (identity of raw + `[1m]` variants).
-        assert!(is_blocked_model_id_gated("claude-fable-5", false));
-        assert!(is_blocked_model_id_gated("claude-fable-5.1[1m]", false));
-        assert!(is_blocked_model_id_gated("FABLE", false));
-        // Non-fable models are never blocked, switch either way.
-        assert!(!is_blocked_model_id_gated("claude-sonnet-4.5", false));
-        assert!(!is_blocked_model_id_gated("claude-sonnet-4.5", true));
-        // Switch ON: fable-family ids are permitted (the deliberate A2A_BRIDGE_ALLOW_FABLE window).
-        assert!(!is_blocked_model_id_gated("claude-fable-5", true));
-        assert!(!is_blocked_model_id_gated("claude-fable-5.1[1m]", true));
+    fn fable_models_are_unblocked_by_default_and_marker_matcher_works() {
+        assert!(!is_blocked_model_id("fable"));
+        assert!(!is_blocked_model_id("claude-fable-5"));
+        assert!(!is_blocked_model_id("claude-fable-5-2"));
+        assert!(!is_blocked_model_id("claude-fable-5.1[1m]"));
+        assert!(!is_blocked_model_id("claude-sonnet-5-6"));
+        assert!(!is_blocked_model_id("claude-opus-5-6"));
+
+        assert!(is_blocked_model_id_with_markers(
+            "custom-blocked-1",
+            &["blocked"]
+        ));
+        assert!(is_blocked_model_id_with_markers(
+            "CUSTOM-BLOCKED",
+            &["blocked"]
+        ));
+        assert!(!is_blocked_model_id_with_markers(
+            "claude-opus-5-6",
+            &["blocked"]
+        ));
     }
 
     #[test]
@@ -182,11 +167,16 @@ mod tests {
 
     #[test]
     fn parses_kiro_list_models() {
-        let out = "Available models (* = default):\n\n* auto                 1.00x credits      Models chosen by task\n  claude-sonnet-4.5    1.30x credits      The Claude Sonnet 4.5 model\n  claude-fable-5.1     1.00x credits      Blocked model\n  claude-haiku-4.5     0.40x credits      The latest Claude Haiku model\n";
+        let out = "Available models (* = default):\n\n* auto                 1.00x credits      Models chosen by task\n  claude-sonnet-4.5    1.30x credits      The Claude Sonnet 4.5 model\n  claude-fable-5.2     1.00x credits      Fable model\n  claude-haiku-4.5     0.40x credits      The latest Claude Haiku model\n";
         let caps = parse_kiro_list_models(out);
         assert_eq!(
             caps.models,
-            vec!["auto", "claude-sonnet-4.5", "claude-haiku-4.5"]
+            vec![
+                "auto",
+                "claude-sonnet-4.5",
+                "claude-fable-5.2",
+                "claude-haiku-4.5"
+            ]
         );
         assert_eq!(caps.current_model.as_deref(), Some("auto"));
         assert!(!caps.model_configurable);
@@ -195,16 +185,19 @@ mod tests {
 
     #[test]
     fn parses_ollama_models_list() {
-        let body = r#"{"object":"list","data":[{"id":"qwen2.5-coder:7b","object":"model"},{"id":"claude-fable-5.1[1m]","object":"model"},{"id":"llama3.1:8b","object":"model"}]}"#;
+        let body = r#"{"object":"list","data":[{"id":"qwen2.5-coder:7b","object":"model"},{"id":"claude-fable-5-2","object":"model"},{"id":"llama3.1:8b","object":"model"}]}"#;
         let caps = parse_ollama_models(body).expect("valid list");
-        assert_eq!(caps.models, vec!["qwen2.5-coder:7b", "llama3.1:8b"]);
+        assert_eq!(
+            caps.models,
+            vec!["qwen2.5-coder:7b", "claude-fable-5-2", "llama3.1:8b"]
+        );
         assert!(caps.model_configurable);
         assert!(caps.current_model.is_none() && caps.effort_levels.is_empty());
     }
 
     #[test]
-    fn parse_ollama_models_all_blocked_disables_model_configurable() {
-        let body = r#"{"object":"list","data":[{"id":"claude-fable-5.1[1m]","object":"model"}]}"#;
+    fn parse_ollama_models_empty_list_disables_model_configurable() {
+        let body = r#"{"object":"list","data":[]}"#;
         let caps = parse_ollama_models(body).expect("valid list");
         assert!(caps.models.is_empty());
         assert!(!caps.model_configurable);
@@ -219,11 +212,7 @@ mod tests {
     fn caps_to_json_emits_present_keys_and_omits_empty() {
         let caps = AgentCaps {
             current_model: Some("sonnet".into()),
-            models: vec![
-                "default".into(),
-                "claude-fable-5.1[1m]".into(),
-                "sonnet".into(),
-            ],
+            models: vec!["default".into(), "claude-fable-5-2".into(), "sonnet".into()],
             model_configurable: true,
             effort_levels: vec!["low".into(), "high".into()],
             modes: vec![],
@@ -232,7 +221,10 @@ mod tests {
         };
         let value = caps_to_json(&caps);
         assert_eq!(value["current"], serde_json::json!("sonnet"));
-        assert_eq!(value["models"], serde_json::json!(["default", "sonnet"]));
+        assert_eq!(
+            value["models"],
+            serde_json::json!(["default", "claude-fable-5-2", "sonnet"])
+        );
         assert_eq!(value["model_configurable"], serde_json::json!(true));
         assert_eq!(value["effort"], serde_json::json!(["low", "high"]));
         assert!(value.get("modes").is_none(), "empty modes omitted");

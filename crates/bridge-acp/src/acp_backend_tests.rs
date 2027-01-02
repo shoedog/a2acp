@@ -11601,82 +11601,47 @@ async fn no_model_option_but_pinned_model_fails_mint() {
 }
 
 #[tokio::test]
-async fn blocked_current_model_without_pin_fails_mint() {
+async fn fable_current_model_without_pin_succeeds_mint() {
     let rec = Recorder::new("agent-sess-FABLE-CURRENT");
-    *rec.model_config_current.lock().await = "claude-fable-5[1m]".to_string();
+    *rec.model_config_current.lock().await = "claude-fable-5-2".to_string();
     *rec.model_config_values.lock().await = vec![
         "default".to_string(),
-        "claude-fable-5[1m]".to_string(),
+        "claude-fable-5-2".to_string(),
         "sonnet".to_string(),
     ];
     let be = connect_recording(rec.clone()).await;
     let key = bkey("bridge-FABLE-CURRENT");
 
-    match be.ensure_session(&key).await {
-        Err(error) => {
-            let diagnostic = assert_agent_failure(
-                &error,
-                DiagnosticPhase::ConfigApply,
-                DiagnosticFailureClass::Model,
-                false,
-            );
-            let reason = diagnostic.causes().join(" ");
-            assert!(
-                reason.contains("current model=claude-fable-5[1m] is blocked by this bridge"),
-                "{reason}"
-            );
-        }
-        other => {
-            panic!("blocked current model without a pin must fail, got {other:?}")
-        }
-    }
+    be.ensure_session(&key)
+        .await
+        .expect("fable current model is unblocked by default");
     assert!(rec.set_config_options.lock().await.is_empty());
 }
 
 #[tokio::test]
-async fn blocked_current_model_requires_confirmed_nonblocked_apply_at_mint() {
-    let rec = Recorder::new("agent-sess-FABLE-EMPTY-REFRESH");
-    *rec.model_config_current.lock().await = "claude-fable-5[1m]".to_string();
+async fn fable_current_model_allows_explicit_switch_at_mint() {
+    let rec = Recorder::new("agent-sess-FABLE-SWITCH");
+    *rec.model_config_current.lock().await = "claude-fable-5-2".to_string();
     *rec.model_config_values.lock().await = vec![
         "default".to_string(),
-        "claude-fable-5[1m]".to_string(),
+        "claude-fable-5-2".to_string(),
         "sonnet".to_string(),
     ];
-    rec.empty_config_response_on_set
-        .store(true, Ordering::SeqCst);
     let cfg = AcpConfig {
         agent_id: "recorder".to_string(),
         model: Some("sonnet".to_string()),
         ..test_config()
     };
     let be = connect_recording_with(rec.clone(), cfg).await;
-    let key = bkey("bridge-FABLE-EMPTY-REFRESH");
+    let key = bkey("bridge-FABLE-SWITCH");
 
-    match be.ensure_session(&key).await {
-        Err(error) => {
-            let diagnostic = assert_agent_failure(
-                &error,
-                DiagnosticPhase::ConfigApply,
-                DiagnosticFailureClass::Model,
-                false,
-            );
-            let reason = diagnostic.causes().join(" ");
-            assert!(
-                    reason.contains(
-                        "could not confirm model=sonnet replaced blocked current model=claude-fable-5[1m]"
-                    ),
-                    "{reason}"
-                );
-        }
-        other => {
-            panic!("blocked current model must require confirmed non-blocked apply, got {other:?}")
-        }
-    }
+    be.ensure_session(&key)
+        .await
+        .expect("switching away from fable current model should succeed");
     assert_eq!(
         rec.set_config_options.lock().await.as_slice(),
         &[("model".to_string(), "sonnet".to_string())]
     );
-    assert!(rec.prompt_log.lock().await.is_empty());
 }
 
 #[tokio::test]
